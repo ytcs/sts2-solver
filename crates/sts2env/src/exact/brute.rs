@@ -11,6 +11,9 @@ use super::objective::{end_of, End, Outcome, Price, Root};
 pub enum Enum {
     /// Every legal action, `DiscardPotion` and every pick order included: the reference.
     Raw,
+    /// Raw minus picks that deselect: a deselect only returns to a state reachable by picking the rest in order (tested), and
+    /// its toggle paths are exponential in the selection size.
+    Ordered,
     /// `exact_turn`'s reductions (no `DiscardPotion`, picks in increasing view order, `interchangeable` duplicates dropped).
     Reduced,
 }
@@ -49,6 +52,8 @@ pub struct Stats {
     pub cycles: u64,
     /// Abort leaves: sim errors, depth cap, budget, dead ends with no legal action.
     pub aborts: u64,
+    /// States with legal actions that delivered no line (every child pruned by the reduced enumeration or refused).
+    pub pruned: u64,
     /// `dedup`: states whose key was expanded before.
     pub hits: u64,
     pub max_depth: usize,
@@ -70,6 +75,8 @@ struct Frame {
     acts: Vec<Action>,
     next: usize,
     key: u128,
+    // had legal actions: with no line delivered it is a pruned duplicate (reduced picks out of order), not a dead end
+    legal: bool,
     // value, outcome, line reversed
     best: Option<(f32, Outcome, Vec<Action>)>,
 }
@@ -90,6 +97,10 @@ pub fn actions(cx: &Combat, e: Enum, buf: &mut ActionBuf) -> Vec<Action> {
         return buf.iter().copied().collect();
     }
     let view = cx.decision.as_ref().map(|d| (cx.decision_view(d), d));
+    if e == Enum::Ordered {
+        let selects = |idx: u8| view.as_ref().is_none_or(|(v, d)| v.get(idx as usize).is_some_and(|i| !d.selected.contains(i)));
+        return buf.iter().copied().filter(|a| !matches!(a, Action::Pick { idx } if !selects(*idx))).collect();
+    }
     let adds = |idx: u8| view.as_ref().is_none_or(|(v, d)| v.get(idx as usize).is_some_and(|i| d.selected.len() < d.max as usize && d.selected.iter().all(|&s| s < i)));
     let mut acts: Vec<Action> = Vec::new();
     for &a in buf.iter() {
@@ -132,7 +143,7 @@ pub fn solve(cx: &Combat, cfg: &BruteCfg) -> Solution {
         st.branch_sum += acts.len() as u64;
         path.insert(k);
         seen.insert(k);
-        stack.push(Frame { cx: c, acts, next: 0, key: k, best: None });
+        stack.push(Frame { cx: c, acts, next: 0, key: k, legal: !buf.is_empty(), best: None });
     }
     loop {
         let depth = stack.len();
@@ -140,12 +151,20 @@ pub fn solve(cx: &Combat, cfg: &BruteCfg) -> Solution {
         if f.next == f.acts.len() {
             let f = stack.pop().expect("the frame just checked");
             path.remove(&f.key);
-            let (v, o, line) = f.best.unwrap_or_else(|| {
-                st.aborts += 1;
-                let (v, o) = leaf(&f.cx, End::Abort);
-                (v, o, Vec::new())
-            });
+            let best = match f.best {
+                Some(b) => Some(b),
+                None if f.legal && !stack.is_empty() => {
+                    st.pruned += 1;
+                    None
+                }
+                None => {
+                    st.aborts += 1;
+                    let (v, o) = leaf(&f.cx, End::Abort);
+                    Some((v, o, Vec::new()))
+                }
+            };
             pool.push(f.cx);
+            let Some((v, o, line)) = best else { continue };
             match stack.last_mut() {
                 Some(parent) => {
                     let a = parent.acts[parent.next - 1];
@@ -216,7 +235,7 @@ pub fn solve(cx: &Combat, cfg: &BruteCfg) -> Solution {
                 if cfg.dedup {
                     seen.insert(k);
                 }
-                stack.push(Frame { cx: c, acts, next: 0, key: k, best: None });
+                stack.push(Frame { cx: c, acts, next: 0, key: k, legal: !buf.is_empty(), best: None });
             }
         }
     }

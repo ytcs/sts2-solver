@@ -1,3 +1,4 @@
+use sts2env::exact::finders::{find, Finder};
 use sts2env::exact::{key, solve, BruteCfg, End, Enum, Outcome, Price, Root};
 use sts2sim::engine::{ActionBuf, DamageResult, HistEntry, HIST_CAP};
 use sts2sim::hooks::{CardPlay, Kind, Me};
@@ -92,7 +93,7 @@ fn brute_force_tiny_scenarios() {
             red.stats.nodes,
             red.value
         );
-        assert!(raw.proved && red.proved, "{name}");
+        assert!(raw.proved && red.proved, "{name}: aborts {} {}", raw.stats.aborts, red.stats.aborts);
         assert_eq!(raw.value, red.value, "{name}: reduced enumeration changed the root value");
         let p = cfg(cap, Enum::Raw).price;
         assert_eq!(replay(&cx, &raw.line, &p), raw.out, "{name}");
@@ -541,6 +542,12 @@ fn key_repeats_after_pick_toggle() {
     assert_ne!(key(&c), k0);
     assert!(c.step(Action::Pick { idx: 0 }));
     assert_eq!(key(&c), k0, "deselect returns to the same state");
+    let mut direct = c.clone();
+    assert!(direct.step(Action::Pick { idx: 1 }));
+    for a in [Action::Pick { idx: 0 }, Action::Pick { idx: 1 }, Action::Pick { idx: 0 }] {
+        assert!(c.step(a));
+    }
+    assert_eq!(key(&c), key(&direct), "a deselect leaves the remaining picks in order");
 }
 
 #[test]
@@ -553,4 +560,63 @@ fn any_abort_unproves() {
     let mut broken = cx.clone();
     broken.overflow |= 1;
     assert!(!solve(&broken, &cfg(cap, Enum::Raw)).proved);
+}
+
+// Fights whose optimum needs a multi-card selection: Purity exhausting two Burns, Prepared+ discarding two Burns.
+fn multi_pick_fights() -> Vec<(&'static str, Combat, i32)> {
+    let burns = |mut v: serde_json::Value| {
+        v["max_hp"] = 20.into();
+        v
+    };
+    let prepared = serde_json::json!([{"id": "PREPARED", "upgrade": 1}, "BURN", "BURN", "STRIKE_SILENT", "STRIKE_SILENT", "STRIKE_SILENT"]);
+    let mut silent_v = burns(silent(&[], 12, "p"));
+    silent_v["deck"] = prepared;
+    vec![
+        ("purity_burns", tiny(burns(ironclad(&["PURITY", "BURN", "BURN", "STRIKE_IRONCLAD", "STRIKE_IRONCLAD"], &[], 12, "o")), 18), 2),
+        ("prepared_burns", tiny(silent_v, 20), 2),
+    ]
+}
+
+fn has_multi_pick(line: &[Action]) -> bool {
+    line.windows(2).any(|w| matches!(w, [Action::Pick { .. }, Action::Pick { .. }]))
+}
+
+#[test]
+fn multi_pick_optimum_raw_equals_reduced() {
+    for (name, cx, cap) in multi_pick_fights() {
+        let raw = solve(&cx, &cfg(cap, Enum::Ordered));
+        let red = solve(&cx, &cfg(cap, Enum::Reduced));
+        println!("{name}: raw {:.4} ({} nodes) reduced {:.4} ({} nodes) lines {:?} {:?}", raw.value, raw.stats.nodes, red.value, red.stats.nodes, raw.line, red.line);
+        assert!(raw.proved && red.proved, "{name}: aborts {} {}", raw.stats.aborts, red.stats.aborts);
+        assert_eq!(raw.value, red.value, "{name}");
+        assert!(has_multi_pick(&raw.line) && has_multi_pick(&red.line), "{name}: optimum without a multi-pick");
+    }
+}
+
+pub const FINDERS: [(&str, Finder); 4] = [
+    ("random", Finder::Random),
+    ("nrpa", Finder::Nrpa { level: 2, iters: 32 }),
+    ("go-explore", Finder::GoExplore { explore: 20 }),
+    ("beam", Finder::Beam { width: 4, turn_cap: 2000, rollouts: 2 }),
+];
+
+#[test]
+fn finders_reach_the_optimum_on_tiny_fights() {
+    let mut misses = Vec::new();
+    for (name, cx, cap) in scenarios().into_iter().chain(multi_pick_fights()) {
+        let c = cfg(cap, Enum::Reduced);
+        let opt = solve(&cx, &c).value;
+        for (fname, f) in FINDERS {
+            let r = find(&cx, f, &c.price, 100_000, 1);
+            if !r.line.is_empty() {
+                assert_eq!(replay(&cx, &r.line, &c.price).price(&c.price), r.value, "{name} {fname}: line does not replay to its value");
+            }
+            assert!(r.value <= opt, "{name} {fname} beats the brute-force optimum");
+            println!("{name:<16} {fname:<10} {:.4} / {:.4} steps {}", r.value, opt, r.steps);
+            if r.value < opt {
+                misses.push(format!("{name} {fname}"));
+            }
+        }
+    }
+    assert!(misses.iter().all(|m| m.ends_with("random")), "missed optimum: {misses:?}");
 }
