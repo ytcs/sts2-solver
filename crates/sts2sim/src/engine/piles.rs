@@ -461,12 +461,10 @@ impl Combat {
         intro_sort(list.as_mut_slice(), |a, b| me.card_cmp(a, b));
         self.rng.shuffle.shuffle(list.as_mut_slice());
         self.modify_shuffle_order(list.as_mut_slice(), false);
-        // Perfect Fit puts its card on top after every shuffle but the first.
-        self.player.known_top = if self.listen.has(hookbit::modify_shuffle_order) && self.hooks_enabled() {
-            list.iter().filter(|&&c| self.cards[c as usize].enchant as u16 == crate::ids::enchantment::PERFECT_FIT).count().min(KNOWN_TOP_MAX) as u8
-        } else {
-            0
-        };
+        // Perfect Fit puts its card on top after every shuffle but the first; counted only when every one landed there.
+        let pf = |c: &CardIdx| self.cards[*c as usize].enchant as u16 == crate::ids::enchantment::PERFECT_FIT + 1;
+        let lead = list.iter().take_while(|c| pf(c)).count();
+        self.player.known_top = if lead == list.iter().filter(|c| pf(c)).count() { lead.min(KNOWN_TOP_MAX) as u8 } else { 0 };
         let from_discard = self.player.discard;
         self.player.discard.clear();
         self.player.draw.clear();

@@ -15,7 +15,7 @@ check "search v3" "$(cargo run --profile fast -q -p sts2env --features obs_v3 --
 check "env v3" "$(cargo run --profile fast -q -p sts2env --features obs_v3 --example envprof -- data/train/eval.json 256 100 600 2>/dev/null | sum)" 599ba8b6e4ef01b0
 if cargo test --profile fast -q -p sts2sim --features obs_v3 --test observe >/dev/null 2>&1; then echo "ok   cargo sts2sim/observe v3"; else echo "FAIL cargo sts2sim/observe v3"; fail=1; fi
 # observation v4 (feature obs_v4: the v3 row + the enemy death block; MAX_POTIONS 9, action space 322)
-check "search v4" "$(cargo run --profile fast -q -p sts2env --features obs_v4 --example searchprof -- data/bench/mix.json 128 8 64 5 32 2>/dev/null | sum)" 161ce55a7e397660
+check "search v4" "$(cargo run --profile fast -q -p sts2env --features obs_v4 --example searchprof -- data/bench/mix.json 128 8 64 5 32 2>/dev/null | sum)" a2a820418a457660
 check "env v4" "$(cargo run --profile fast -q -p sts2env --features obs_v4 --example envprof -- data/train/eval.json 256 100 600 2>/dev/null | sum)" 0159be5c225adf3a
 if cargo test --profile fast -q -p sts2sim --features obs_v4 --test observe >/dev/null 2>&1; then echo "ok   cargo sts2sim/observe v4"; else echo "FAIL cargo sts2sim/observe v4"; fail=1; fi
 

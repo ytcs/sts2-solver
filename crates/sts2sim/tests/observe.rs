@@ -274,6 +274,43 @@ fn determinize_changes_only_hidden_state() {
     assert!(changed > 10, "the draw order was resampled in only {changed} of 40 fights");
 }
 
+/// Headbutt through the engine: the picked discard card goes on top and is known; Perfect Fit is known after a shuffle.
+#[test]
+fn known_top_from_content() {
+    let mut cx = Combat::new(&scenario(5));
+    let hb = cx.new_card(ids::card::HEADBUTT, 0).unwrap();
+    cx.move_card(hb, PileType::Hand, CardPilePosition::Bottom);
+    let d = cx.player.hand.iter().copied().find(|&c| c != hb).unwrap();
+    cx.move_card(d, PileType::Discard, CardPilePosition::Bottom);
+    let pos = cx.player.hand.iter().position(|&c| c == hb).unwrap() as u8;
+    let target = cx.enemies[0];
+    assert!(cx.step(Action::PlayCard { hand_pos: pos, target }));
+    if cx.stage == Stage::AwaitChoice {
+        let mut buf = engine::ActionBuf::new();
+        cx.legal_actions(&mut buf);
+        let pick = buf.iter().copied().find(|a| matches!(a, Action::Pick { .. })).unwrap();
+        assert!(cx.step(pick));
+        if cx.stage == Stage::AwaitChoice {
+            assert!(cx.step(Action::Confirm));
+        }
+    }
+    assert_eq!(cx.player.draw.first(), Some(d));
+    assert_eq!(cx.known_top(), 1);
+    let mut a = cx.clone();
+    assert!(a.determinize(9));
+    assert_eq!(a.player.draw.first(), Some(d));
+
+    let mut cx = Combat::new(&scenario(6));
+    let pf = cx.player.hand.first().unwrap();
+    assert!(cx.enchant_card(pf, ids::enchantment::PERFECT_FIT, 1));
+    for &c in cx.player.draw.clone().iter() {
+        cx.move_card(c, PileType::Discard, CardPilePosition::Bottom);
+    }
+    cx.move_card(pf, PileType::Discard, CardPilePosition::Bottom);
+    cx.shuffle_discard_into_draw();
+    assert_eq!((cx.player.draw.first(), cx.known_top()), (Some(pf), 1));
+}
+
 /// Cards the player saw put on top of the draw pile stay there through `determinize`; the count follows public events only.
 #[test]
 fn known_top_block() {
