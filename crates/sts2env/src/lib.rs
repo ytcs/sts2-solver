@@ -1,3 +1,4 @@
+pub mod exact;
 pub mod search;
 
 use rayon::prelude::*;
