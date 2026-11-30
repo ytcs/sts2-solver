@@ -164,10 +164,18 @@ fn relic(cx: &Combat, r: &Relic) -> Value {
 /// fight-start deck card's end state (deck card `i` = `cx.cards[i]`).
 fn run_end(cx: &Combat) -> Value {
     let r = &cx.run;
+    // War Hammer (elite) / Fishing Rod (every 3rd monster fight) upgrade deck cards after the fight: not modelled (fixed by
+    // the encounter, macro's), so the deck upgrades are not compared when one fired
+    let relic_upgrades = cx.player.relics.iter().any(|q| {
+        (q.id == ids::relic::WAR_HAMMER && cx.room_type == 1) || (q.id == ids::relic::FISHING_ROD && cx.room_type == 0 && q.counter % sts2sim::content::gen_relics::fishing_rod::COMBATS == 0)
+    });
     let deck: Vec<Value> = (0..(cx.deck_len as usize).min(MAX_DECK))
         .map(|i| {
             let k = &cx.cards[i];
-            let mut m = json!({"id": ids::card::NAMES[k.id as usize], "in_deck": (r.lost | r.returned) & 1u128 << i == 0, "upgrade": cx.deck_upgrade[i], "enchant_inc": cx.deck_enchant_inc[i]});
+            let mut m = json!({"id": ids::card::NAMES[k.id as usize], "in_deck": (r.lost | r.returned) & 1u128 << i == 0, "enchant_inc": cx.deck_enchant_inc[i]});
+            if !relic_upgrades {
+                m["upgrade"] = json!(cx.deck_upgrade[i]);
+            }
             let grown = match k.id {
                 ids::card::GENETIC_ALGORITHM => Some("IncreasedBlock"),
                 ids::card::THE_SCYTHE => Some("IncreasedDamage"),

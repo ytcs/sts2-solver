@@ -56,7 +56,7 @@ listener!(ImprovementPower {
         let amount = cx.my_amount(me);
         let mut list: crate::util::ArrayVec<u8, 80> = crate::util::ArrayVec::new();
         for i in 0..cx.deck_len {
-            if cx.deck_upgrade[i as usize] < crate::content::card_def(cx.cards[i as usize].id).max_upgrade {
+            if cx.deck_card_upgradable(i as usize) {
                 list.push(i);
             }
         }

@@ -148,8 +148,13 @@ impl Combat {
         }
     }
 
+    /// Deck card `i` is in the deck pile and upgradable (a stolen card is out of the deck).
+    pub fn deck_card_upgradable(&self, i: usize) -> bool {
+        (self.run.lost | self.run.returned) & 1u128 << i == 0 && self.deck_upgrade[i] < crate::content::card_def(self.cards[i].id).max_upgrade
+    }
+
     pub fn deck_upgradable_count(&self) -> usize {
-        (0..self.deck_len as usize).filter(|&i| self.deck_upgrade[i] < crate::content::card_def(self.cards[i].id).max_upgrade).count()
+        (0..self.deck_len as usize).filter(|&i| self.deck_card_upgradable(i)).count()
     }
 
     pub fn is_upgradable(&self, c: CardIdx) -> bool {
