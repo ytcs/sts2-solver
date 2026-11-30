@@ -3,7 +3,7 @@ Channel: https://www.youtube.com/channel/UCYZwLfdwKJjIm_JFYCEWULw. A top StS pla
 - Every claim is `[expert]`: a hypothesis with a proposed test, never a rule. Notes compare each claim with `.claude/skills/*` and `docs/research/evidence.md` and propose a test. Tested so far: unknown-room fight odds (supported `[code]`, `docs/research/game_code.md` C5); the rest untested.
 - One note per video, `<upload_date>_<id>.md`. Each claim has a key, a timestamp, a context read from frames, an assessment and a test; reconstructable fights are marked `sim state:` (candidate solver test states).
 - Git-ignored, local only (creator content): `transcripts/` (deduped en auto-captions, 30 s paragraphs) and `frames/<id>/<mmss>.jpg` (the stills each claim's context was read from). Videos were not kept.
-- Caveats: auto-captions mangle names (fixes listed per note); timestamps are 30 s paragraph starts. Our pinned build is v0.111.0 (2026-08-14), and older uploads may carry stale card numbers. Spire Cast is a panel whose speakers are not marked in the captions.
+- Caveats: auto-captions mangle names (fixes listed per note); timestamps are 30 s paragraph starts. The notes were written against v0.111.0 (2026-08-14); the simulator now targets v0.113.1, and older uploads may carry stale card numbers. Spire Cast is a panel whose speakers are not marked in the captions.
 
 ## Processed (11)
 | date | id | title | char / build | claims | top 3 claims |

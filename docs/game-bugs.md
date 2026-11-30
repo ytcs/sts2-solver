@@ -1,6 +1,6 @@
-# STS2 game-code bugs (v0.111.0)
+# STS2 game-code bugs
 
-Found while porting the game bit-exactly. Not fixable from our side; the simulator guards against each.
+Found while porting the game bit-exactly (v0.111.0; not re-checked on v0.113.1). Not fixable from our side; the simulator guards against each.
 
 ## 1. Soft-lock: Pillage + Hellraiser + Velvet Choker
 **Effect:** the game hangs mid-turn; the fight never ends.
@@ -8,7 +8,7 @@ Found while porting the game bit-exactly. Not fixable from our side; the simulat
 **Loop:** Pillage draws a Strike -> Hellraiser auto-plays it -> Choker refuses the 7th play -> `CardCmd.AutoPlay` discards it unplayed -> Pillage drew an Attack, draws again -> empty draw pile reshuffles the same Strike -> repeat.
 **Cause:** `Pillage.OnPlay` loops `do { Draw } while (drawn is Attack && hand < MaxCardsInHand)` and a refused auto-play never fills the hand; `VelvetChoker` refuses at 6 plays and counts auto-plays; `CardPileCmd.ShuffleIfNecessary` has no per-draw limit; `HellraiserPower._infiniteAutoPlayCap = 9` applies only vs infinite-HP enemies.
 **Fix:** stop the loop when a drawn card leaves the hand unplayed, or cap draws per play.
-**Simulator:** `engine/budget.rs` cuts the step (`ov::LOOP`) and scores it as a loss (evidence E6). Observed in a training fight vs KNIGHTS_ELITE (full dump: git history of this file).
+**Simulator:** `engine/budget.rs` cuts the step (`ov::LOOP`) and scores it as a loss (evidence E6). Observed in a training fight vs KNIGHTS_ELITE.
 
 ## 2. Random move roll can throw (float rounding)
 **Effect:** exception in an enemy's move roll, ~1 in millions.

@@ -34,81 +34,81 @@ One character-dependent combat rule: Channel with no orb slots. Stars, Osty/Summ
 - C11. Port status: RNG, card rewards, potions, unknown rooms, rest, act transitions, shop, event selection done (`agent/runmodel.py`, `agent/tracker.py`); map = real current map + library maps for later acts (template only without the library); event bodies partial; open: boss/treasure relic bag order, encounter tag rule (`AddWithoutRepeatingTags`, needs pool tags).
 
 ## D. Event and ancient-relic data vs decomp (`data/events.json`, `data/ancient_relics.json`, `agent/events.py`)
-Rows only where the data is approximate or incomplete (ok and fixed rows omitted; history in git). Status: ok* = data matches, approximation or run-model gap noted; fixed = corrected; unmodelled = effect the vocabulary cannot express (an `unmodelled` note: -0.5 in the scripted event policy, skipped by `default_choose`; not shown in `price` output). Combat effects are the sim's (`content/relics/*.rs`). Run-model gaps not fixed: relic counters reset per fight (teas, Iron Club, Pumpkin Candle KindleCount), max HP gained in combat (Chosen Cheese) and in-combat gold are not carried back.
+Rows only where the data is approximate or incomplete. Status: ok* = data matches, approximation or run-model gap noted; unmodelled = effect the vocabulary cannot express (an `unmodelled` note: -0.5 in the scripted event policy, skipped by `default_choose`; not shown in `price` output). Combat effects are the sim's (`content/relics/*.rs`). Run-model gaps: relic counters reset per fight (teas, Iron Club, Pumpkin Candle KindleCount), max HP gained in combat (Chosen Cheese) and in-combat gold are not carried back.
 
-| event / relic | option | status | what was wrong | file:line |
+| event / relic | option | status | gap | file:line |
 |---|---|---|---|---|
-| AbyssalBaths | IMMERSE > LINGER | unmodelled | further lingers (existing note) | data/events.json:11; Models.Events/AbyssalBaths.cs:11-106 |
-| BattlewornDummy | SETTING_1 | unmodelled | turn limit (existing note) | data/events.json:160; Models.Events/BattlewornDummy.cs:20-119 |
+| AbyssalBaths | IMMERSE > LINGER | unmodelled | further lingers | data/events.json:11; Models.Events/AbyssalBaths.cs:11-106 |
+| BattlewornDummy | SETTING_1 | unmodelled | turn limit | data/events.json:160; Models.Events/BattlewornDummy.cs:20-119 |
 | BrainLeech | RIP | ok* | colorless offer skips the rarity roll | data/events.json:230; Models.Events/BrainLeech.cs:19-73 |
 | ByrdonisNest | TAKE | unmodelled | Byrdonis Egg's Hatch rest option (Byrdpip) and Byrdpip's Evolve (Byrdine, God Byrd) not modelled; note | data/events.json:312; Models.Events/ByrdonisNest.cs:15-51 |
-| ColorfulPhilosophers | IRONCLAD | ok* | game offers 3 of the other unlocked colours (own colour excluded); data lists all 6 incl. FOOL (Yellow, unmodelled: no Fool cards in the sim); `events.CHARACTERS` (others pools) has no FOOL | data/events.json:352; Models.Events/ColorfulPhilosophers.cs:16-68 |
-| CrystalSphere | UNCOVER_FUTURE | unmodelled | minigame (existing note) | data/events.json:658; Models.Events/CrystalSphere.cs:16-82 |
-| CrystalSphere | PAYMENT_PLAN | unmodelled | minigame (existing note); Debt's gold loss not simulated, added to note | data/events.json:658; Models.Events/CrystalSphere.cs:16-82 |
-| DollRoom | TAKE_SOME_TIME > BING_BONG | unmodelled | Bing Bong clones every later card added to the deck; note added | data/events.json:752; Models.Events/DollRoom.cs:21-173 |
-| DollRoom | EXAMINE > BING_BONG | unmodelled | Bing Bong clones every later card added to the deck; note added | data/events.json:752; Models.Events/DollRoom.cs:21-173 |
-| DrowningBeacon | CLIMB | unmodelled | Fresnel Lens (Nimble 2 on later cards) not modelled; note added | data/events.json:917; Models.Events/DrowningBeacon.cs:14-57 |
-| EndlessConveyor | CAVIAR > GRAB_AGAIN | unmodelled | further grabs (existing note) | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
-| EndlessConveyor | SPICY_SNAPPY > GRAB_AGAIN | unmodelled | further grabs (existing note) | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
-| EndlessConveyor | JELLY_LIVER > GRAB_AGAIN | unmodelled | further grabs (existing note) | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
-| EndlessConveyor | FRIED_EEL > GRAB_AGAIN | unmodelled | further grabs (existing note) | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
-| EndlessConveyor | SUSPICIOUS_CONDIMENT > GRAB_AGAIN | unmodelled | further grabs (existing note) | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
-| EndlessConveyor | CLAM_ROLL > GRAB_AGAIN | unmodelled | further grabs (existing note) | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
-| EndlessConveyor | GOLDEN_FYSH > GRAB_AGAIN | unmodelled | further grabs (existing note) | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
-| EndlessConveyor | SEAPUNK_SALAD > GRAB_AGAIN | unmodelled | further grabs (existing note) | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
-| FakeMerchant | SHOP | unmodelled | fake-relic shop and Foul Potion fight (existing note); condition stricter than the game (Foul Potion also allows < 100 gold) | data/events.json:1241; Models.Events/FakeMerchant.cs:21-171 |
-| RoomFullOfCheese | SEARCH | ok* | data ok; Chosen Cheese's +1 max HP per combat is lost: runmodel fight() writes only hp (not fixed) | data/events.json:1974; Models.Events/RoomFullOfCheese.cs:19-53 |
+| ColorfulPhilosophers | IRONCLAD | ok* | game offers 3 of the other unlocked colours (own colour excluded); data lists all 6 incl. FOOL (Yellow); the run model's `events.CHARACTERS` (others' pools) has no FOOL, so its offer is unmodelled | data/events.json:352; Models.Events/ColorfulPhilosophers.cs:16-68 |
+| CrystalSphere | UNCOVER_FUTURE | unmodelled | minigame | data/events.json:658; Models.Events/CrystalSphere.cs:16-82 |
+| CrystalSphere | PAYMENT_PLAN | unmodelled | minigame; Debt's gold loss not simulated | data/events.json:658; Models.Events/CrystalSphere.cs:16-82 |
+| DollRoom | TAKE_SOME_TIME > BING_BONG | unmodelled | Bing Bong clones every later card added to the deck | data/events.json:752; Models.Events/DollRoom.cs:21-173 |
+| DollRoom | EXAMINE > BING_BONG | unmodelled | Bing Bong clones every later card added to the deck | data/events.json:752; Models.Events/DollRoom.cs:21-173 |
+| DrowningBeacon | CLIMB | unmodelled | Fresnel Lens (Nimble 2 on later cards) not modelled | data/events.json:917; Models.Events/DrowningBeacon.cs:14-57 |
+| EndlessConveyor | CAVIAR > GRAB_AGAIN | unmodelled | further grabs | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
+| EndlessConveyor | SPICY_SNAPPY > GRAB_AGAIN | unmodelled | further grabs | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
+| EndlessConveyor | JELLY_LIVER > GRAB_AGAIN | unmodelled | further grabs | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
+| EndlessConveyor | FRIED_EEL > GRAB_AGAIN | unmodelled | further grabs | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
+| EndlessConveyor | SUSPICIOUS_CONDIMENT > GRAB_AGAIN | unmodelled | further grabs | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
+| EndlessConveyor | CLAM_ROLL > GRAB_AGAIN | unmodelled | further grabs | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
+| EndlessConveyor | GOLDEN_FYSH > GRAB_AGAIN | unmodelled | further grabs | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
+| EndlessConveyor | SEAPUNK_SALAD > GRAB_AGAIN | unmodelled | further grabs | data/events.json:957; Models.Events/EndlessConveyor.cs:25-289 |
+| FakeMerchant | SHOP | unmodelled | fake-relic shop and Foul Potion fight; condition stricter than the game (Foul Potion also allows < 100 gold) | data/events.json:1241; Models.Events/FakeMerchant.cs:21-171 |
+| RoomFullOfCheese | SEARCH | ok* | data ok; Chosen Cheese's +1 max HP per combat is lost: runmodel fight() writes only hp | data/events.json:1974; Models.Events/RoomFullOfCheese.cs:19-53 |
 | ShrineOfTheWarlord | (condition) | ok* | not_ancient TANX: the run state does not know the act's ancient, so rollouts allow it | data/events.json:2187; Models.Events/ShrineOfTheWarlord.cs:24-27 |
-| SlipperyBridge | HOLD_ON_0 > HOLD_ON_1 | unmodelled | further hold-ons (existing note) | data/events.json:2236; Models.Events/SlipperyBridge.cs:19-162 |
-| SunkenStatue | GRAB_SWORD | unmodelled | Sword of Stone -> Sword of Jade after 5 elites; note added | data/events.json:2447; Models.Events/SunkenStatue.cs:13-54 |
-| TeaMaster | BONE_TEA | ok* | data ok; runmodel rebuilds relics per fight, so the tea's one-fight effect repeats every fight (code gap, not fixed) | data/events.json:2708; Models.Events/TeaMaster.cs:15-85 |
-| TeaMaster | EMBER_TEA | ok* | same per-fight counter reset (not fixed) | data/events.json:2708; Models.Events/TeaMaster.cs:15-85 |
-| TeaMaster | TEA_OF_DISCOURTESY | ok* | same per-fight counter reset (not fixed) | data/events.json:2708; Models.Events/TeaMaster.cs:15-85 |
-| TheLanternKey | KEEP_THE_KEY | unmodelled | Lantern Key's act-3 ?-room / Repy effect; note added | data/events.json:2856; Models.Events/TheLanternKey.cs:14-57 |
-| TheLegendsWereTrue | NAB_THE_MAP | unmodelled | Spoils Map (+600 gold act-2 treasure map); note added | data/events.json:2900; Models.Events/TheLegendsWereTrue.cs:19-63 |
+| SlipperyBridge | HOLD_ON_0 > HOLD_ON_1 | unmodelled | further hold-ons | data/events.json:2236; Models.Events/SlipperyBridge.cs:19-162 |
+| SunkenStatue | GRAB_SWORD | unmodelled | Sword of Stone -> Sword of Jade after 5 elites | data/events.json:2447; Models.Events/SunkenStatue.cs:13-54 |
+| TeaMaster | BONE_TEA | ok* | data ok; runmodel rebuilds relics per fight, so the tea's one-fight effect repeats every fight (code gap) | data/events.json:2708; Models.Events/TeaMaster.cs:15-85 |
+| TeaMaster | EMBER_TEA | ok* | same per-fight counter reset | data/events.json:2708; Models.Events/TeaMaster.cs:15-85 |
+| TeaMaster | TEA_OF_DISCOURTESY | ok* | same per-fight counter reset | data/events.json:2708; Models.Events/TeaMaster.cs:15-85 |
+| TheLanternKey | KEEP_THE_KEY | unmodelled | Lantern Key's act-3 ?-room / Repy effect | data/events.json:2856; Models.Events/TheLanternKey.cs:14-57 |
+| TheLegendsWereTrue | NAB_THE_MAP | unmodelled | Spoils Map (+600 gold act-2 treasure map) | data/events.json:2900; Models.Events/TheLegendsWereTrue.cs:19-63 |
 | TheLegendsWereTrue | SLOWLY_FIND_AN_EXIT | ok* | game draws the potion uniformly; draws.potion() weights by rarity | data/events.json:2900; Models.Events/TheLegendsWereTrue.cs:19-63 |
 | ThermaeNonupeipe | (condition) | ok* | not_ancient NONUPEIPE: the run state does not know the act's ancient, so rollouts allow it | data/events.json:2944; Models.Events/ThermaeNonupeipe.cs:57-64 |
 | ThermaeNonupeipe | PRIVATE_OASIS | unmodelled | Bath Robes: one full heal at the next Boss fight (used up) | data/events.json:2944; Models.Events/ThermaeNonupeipe.cs:18-118 |
 | ThermaeNonupeipe | DRINK_WATERS | unmodelled | Guilty x3 leaves after 5 combats; relic drawn from unowned only (game allows a duplicate) | data/events.json:2944; Models.Events/ThermaeNonupeipe.cs:18-118 |
-| TinkerTime | CHOOSE_CARD_TYPE | unmodelled | card crafting (existing note) | data/events.json:3071; Models.Events/TinkerTime.cs:17-205 |
-| TrashHeap | DIVE_IN | unmodelled | Darkstone Periapt / Dream Catcher / Maw Bank ongoing effects; note added | data/events.json:3099; Models.Events/TrashHeap.cs:17-77 |
-| Trial | REJECT > DOUBLE_DOWN | unmodelled | abandons the run (existing note) | data/events.json:3162; Models.Events/Trial.cs:26-218 |
+| TinkerTime | CHOOSE_CARD_TYPE | unmodelled | card crafting | data/events.json:3071; Models.Events/TinkerTime.cs:17-205 |
+| TrashHeap | DIVE_IN | unmodelled | Darkstone Periapt / Dream Catcher / Maw Bank ongoing effects | data/events.json:3099; Models.Events/TrashHeap.cs:17-77 |
+| Trial | REJECT > DOUBLE_DOWN | unmodelled | abandons the run | data/events.json:3162; Models.Events/Trial.cs:26-218 |
 | WaterfallOfObviousSecrets | ENTER > BEAT_UP | unmodelled | Guilty x2 leaves after 5 combats | data/events.json:3525; Models.Events/WaterfallOfObviousSecrets.cs:19-86 |
 | WaterfallOfObviousSecrets | ENTER > NEGOTIATE | ok* | nested choice ignores the 70-gold lock | data/events.json:3525; Models.Events/WaterfallOfObviousSecrets.cs:19-86 |
 | WelcomeToWongos | BARGAIN_BIN | ok* | game restricts to shop-allowed relics | data/events.json:3675; Models.Events/WelcomeToWongos.cs:21-198 |
 | WelcomeToWongos | FEATURED_ITEM | ok* | game restricts to shop-allowed relics | data/events.json:3675; Models.Events/WelcomeToWongos.cs:21-198 |
-| WelcomeToWongos | MYSTERY_BOX | unmodelled | Wongo's Mystery Ticket (3 relics after 5 combats); note added | data/events.json:3675; Models.Events/WelcomeToWongos.cs:21-198 |
+| WelcomeToWongos | MYSTERY_BOX | unmodelled | Wongo's Mystery Ticket (3 relics after 5 combats) | data/events.json:3675; Models.Events/WelcomeToWongos.cs:21-198 |
 | Wellspring | BOTTLE | ok* | game draws the potion uniformly; draws.potion() weights by rarity | data/events.json:3767; Models.Events/Wellspring.cs:15-56 |
-| Wellspring | BATHE | unmodelled | Guilty leaves after 5 combats; note added | data/events.json:3767; Models.Events/Wellspring.cs:15-56 |
+| Wellspring | BATHE | unmodelled | Guilty leaves after 5 combats | data/events.json:3767; Models.Events/Wellspring.cs:15-56 |
 | WuppyInTrouble | HELP_IMMEDIATELY | unmodelled | Wuppy pet HP carried between fights, Restore rest option | data/events.json:3917; Models.Events/WuppyInTrouble.cs:22-121 |
 | WuppyInTrouble | BE_CAUTIOUS | unmodelled | same Wuppy note; damage is 5% of current HP, data uses 5% of max HP | data/events.json:3917; Models.Events/WuppyInTrouble.cs:22-121 |
 | WuppyInTrouble | IGNORE | ok* | game draws the potion uniformly; draws.potion() weights by rarity | data/events.json:3917; Models.Events/WuppyInTrouble.cs:22-121 |
-| ancient BLACK_STAR |  | unmodelled | existing note: elite fights drop an extra relic reward | data/ancient_relics.json:115; Models.Relics/BlackStar.cs:13-24 |
-| ancient DRIFTWOOD |  | unmodelled | existing note: card rewards can be rerolled | data/ancient_relics.json:320; Models.Relics/Driftwood.cs:14-24 |
-| ancient ECTOPLASM |  | unmodelled | existing note: gold can no longer be gained | data/ancient_relics.json:359; Models.Relics/Ectoplasm.cs:18-39 |
-| ancient FISHING_ROD |  | unmodelled | existing note: every 3rd monster fight upgrades a random deck card | data/ancient_relics.json:411; Models.Relics/FishingRod.cs:40-59 |
-| ancient FUR_COAT |  | unmodelled | existing note: marks 8 monster / elite rooms of the current act; their enemies start at 1 HP | data/ancient_relics.json:423; Models.Relics/FurCoat.cs:62-157 |
-| ancient GLITTER |  | unmodelled | existing note: card reward cards come Glam-enchanted | data/ancient_relics.json:490; Models.Relics/Glitter.cs:18-35 |
-| ancient GOLDEN_COMPASS |  | unmodelled | existing note: regenerates the current act's map as the Golden Path; its unknown rooms are all events | data/ancient_relics.json:502; Models.Relics/GoldenCompass.cs:33-54 |
+| ancient BLACK_STAR |  | unmodelled | elite fights drop an extra relic reward | data/ancient_relics.json:115; Models.Relics/BlackStar.cs:13-24 |
+| ancient DRIFTWOOD |  | unmodelled | card rewards can be rerolled | data/ancient_relics.json:320; Models.Relics/Driftwood.cs:14-24 |
+| ancient ECTOPLASM |  | unmodelled | gold can no longer be gained | data/ancient_relics.json:359; Models.Relics/Ectoplasm.cs:18-39 |
+| ancient FISHING_ROD |  | unmodelled | every 3rd monster fight upgrades a random deck card | data/ancient_relics.json:411; Models.Relics/FishingRod.cs:40-59 |
+| ancient FUR_COAT |  | unmodelled | marks 8 monster / elite rooms of the current act; their enemies start at 1 HP | data/ancient_relics.json:423; Models.Relics/FurCoat.cs:62-157 |
+| ancient GLITTER |  | unmodelled | card reward cards come Glam-enchanted | data/ancient_relics.json:490; Models.Relics/Glitter.cs:18-35 |
+| ancient GOLDEN_COMPASS |  | unmodelled | regenerates the current act's map as the Golden Path; its unknown rooms are all events | data/ancient_relics.json:502; Models.Relics/GoldenCompass.cs:33-54 |
 | ancient IRON_CLUB |  | ok* | CardsPlayed resets per fight in rollouts | data/ancient_relics.json:548; Models.Relics/IronClub.cs:83-92 |
-| ancient LAVA_ROCK |  | unmodelled | existing note: the act 1 boss drops 2 extra relic rewards | data/ancient_relics.json:624; Models.Relics/LavaRock.cs:36-63 |
-| ancient LORDS_PARASOL |  | unmodelled | existing note: entering a merchant buys its whole stock (cards, relics, potions, removal) for free | data/ancient_relics.json:693; Models.Relics/LordsParasol.cs:21-110 |
-| ancient MASSIVE_SCROLL |  | unmodelled | existing note: multiplayer only: choose 1 of 3 multiplayer-only cards | data/ancient_relics.json:725; Models.Relics/MassiveScroll.cs:19-45 |
-| ancient MEAT_CLEAVER |  | unmodelled | existing note: rest sites gain a Cook option | data/ancient_relics.json:739; Models.Relics/MeatCleaver.cs:15-22 |
-| ancient NEOWS_SACRIFICE |  | unmodelled | Guilty leaves after 5 combats; note added | data/ancient_relics.json:818; Models.Relics/NeowsSacrifice.cs:29-33 |
-| ancient PAELS_GROWTH |  | unmodelled | existing note: rest sites gain a Clone option | data/ancient_relics.json:959; Models.Relics/PaelsGrowth.cs:22-38 |
-| ancient PAELS_TOOTH |  | unmodelled | existing note: the 5 chosen upgradable cards leave the deck and come back upgraded, one after each combat | data/ancient_relics.json:1012; Models.Relics/PaelsTooth.cs:81-112 |
-| ancient PAELS_WING |  | unmodelled | existing note: a card reward can be sacrificed instead; every 2nd sacrifice gives a relic | data/ancient_relics.json:1028; Models.Relics/PaelsWing.cs:73-90 |
-| ancient PRISMATIC_GEM |  | unmodelled | existing note: card rewards draw from every character's pool | data/ancient_relics.json:1139; Models.Relics/PrismaticGem.cs:19-46 |
-| ancient PUMPKIN_CANDLE |  | unmodelled | run model passes no KindleCount, so sim energy is 0 in rollouts (code gap, not fixed); note extended | data/ancient_relics.json:1152; Models.Relics/PumpkinCandle.cs:52-90 |
+| ancient LAVA_ROCK |  | unmodelled | the act 1 boss drops 2 extra relic rewards | data/ancient_relics.json:624; Models.Relics/LavaRock.cs:36-63 |
+| ancient LORDS_PARASOL |  | unmodelled | entering a merchant buys its whole stock (cards, relics, potions, removal) for free | data/ancient_relics.json:693; Models.Relics/LordsParasol.cs:21-110 |
+| ancient MASSIVE_SCROLL |  | unmodelled | multiplayer only: choose 1 of 3 multiplayer-only cards | data/ancient_relics.json:725; Models.Relics/MassiveScroll.cs:19-45 |
+| ancient MEAT_CLEAVER |  | unmodelled | rest sites gain a Cook option | data/ancient_relics.json:739; Models.Relics/MeatCleaver.cs:15-22 |
+| ancient NEOWS_SACRIFICE |  | unmodelled | Guilty leaves after 5 combats | data/ancient_relics.json:818; Models.Relics/NeowsSacrifice.cs:29-33 |
+| ancient PAELS_GROWTH |  | unmodelled | rest sites gain a Clone option | data/ancient_relics.json:959; Models.Relics/PaelsGrowth.cs:22-38 |
+| ancient PAELS_TOOTH |  | unmodelled | the 5 chosen upgradable cards leave the deck and come back upgraded, one after each combat | data/ancient_relics.json:1012; Models.Relics/PaelsTooth.cs:81-112 |
+| ancient PAELS_WING |  | unmodelled | a card reward can be sacrificed instead; every 2nd sacrifice gives a relic | data/ancient_relics.json:1028; Models.Relics/PaelsWing.cs:73-90 |
+| ancient PRISMATIC_GEM |  | unmodelled | card rewards draw from every character's pool | data/ancient_relics.json:1139; Models.Relics/PrismaticGem.cs:19-46 |
+| ancient PUMPKIN_CANDLE |  | unmodelled | run model passes no KindleCount, so sim energy is 0 in rollouts (code gap) | data/ancient_relics.json:1152; Models.Relics/PumpkinCandle.cs:52-90 |
 | ancient SCROLL_BOXES |  | ok* | approximation: random bundle vs 1 of 2 chosen (note) | data/ancient_relics.json:1203; Models.Relics/ScrollBoxes.cs:32-103 |
 | ancient SEAL_OF_GOLD |  | ok* | gold spent in combat not carried back to the run model | data/ancient_relics.json:1231; Models.Relics/SealOfGold.cs:25-31 |
 | ancient SEA_GLASS |  | ok* | approximation: 1 card per rarity vs any of 15 (note) | data/ancient_relics.json:1243; Models.Relics/SeaGlass.cs:74-91 |
-| ancient SILKEN_TRESS |  | unmodelled | existing note: the next card reward's cards come Glam-enchanted | data/ancient_relics.json:1313; Models.Relics/SilkenTress.cs:42-82 |
-| ancient SILVER_CRUCIBLE |  | unmodelled | existing note: the next 3 card rewards come upgraded; the first treasure room holds no chest | data/ancient_relics.json:1328; Models.Relics/SilverCrucible.cs:94-146 |
+| ancient SILKEN_TRESS |  | unmodelled | the next card reward's cards come Glam-enchanted | data/ancient_relics.json:1313; Models.Relics/SilkenTress.cs:42-82 |
+| ancient SILVER_CRUCIBLE |  | unmodelled | the next 3 card rewards come upgraded; the first treasure room holds no chest | data/ancient_relics.json:1328; Models.Relics/SilverCrucible.cs:94-146 |
 | ancient SMALL_CAPSULE |  | ok* | relic_random skips the drawn relic's pickup effect | data/ancient_relics.json:1341; Models.Relics/SmallCapsule.cs:13-18 |
 | ancient SOZU |  | ok* | run model rewards() still grants potions | data/ancient_relics.json:1363; Models.Relics/Sozu.cs:17-28 |
-| ancient STONE_HUMIDIFIER |  | unmodelled | rest +5 max HP (existing note) | data/ancient_relics.json:1385; Models.Relics/StoneHumidifier.cs:18-24 |
+| ancient STONE_HUMIDIFIER |  | unmodelled | rest +5 max HP | data/ancient_relics.json:1385; Models.Relics/StoneHumidifier.cs:18-24 |
 | ancient TOY_BOX |  | ok* | relic_random skips the drawn relic's pickup effect | data/ancient_relics.json:1458; Models.Relics/ToyBox.cs:87-116 |
-| ancient WAR_HAMMER |  | unmodelled | existing note: each elite win upgrades 4 random deck cards | data/ancient_relics.json:1522; Models.Relics/WarHammer.cs:19-32 |
-| ancient WINGED_BOOTS |  | unmodelled | existing note: free travel: may ignore map paths 3 times | data/ancient_relics.json:1543; Models.Relics/WingedBoots.cs:47-92 |
+| ancient WAR_HAMMER |  | unmodelled | each elite win upgrades 4 random deck cards | data/ancient_relics.json:1522; Models.Relics/WarHammer.cs:19-32 |
+| ancient WINGED_BOOTS |  | unmodelled | free travel: may ignore map paths 3 times | data/ancient_relics.json:1543; Models.Relics/WingedBoots.cs:47-92 |

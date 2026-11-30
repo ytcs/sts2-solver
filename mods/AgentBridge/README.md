@@ -1,6 +1,6 @@
 # AgentBridge: drive the real game from an agent
 
-In-process mod for STS2 v0.111.0. Serves the current decision as compact text with numbered legal actions on `127.0.0.1:15555` (`STS2_BRIDGE_PORT`). Each `a` runs one action on the game's main thread, waits for the next decision, returns the new state. Agents go through the harness (`python -m agent`, `README.md`), not the bridge directly.
+In-process mod for STS2 v0.113.1. Serves the current decision as compact text with numbered legal actions on `127.0.0.1:15555` (`STS2_BRIDGE_PORT`). Each `a` runs one action on the game's main thread, waits for the next decision, returns the new state. Agents go through the harness (`python -m agent`, `README.md`), not the bridge directly.
 
 ## Commands (`python -m agent.bridge <cmd>`)
 | cmd | what |
