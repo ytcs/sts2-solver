@@ -8,28 +8,6 @@ __pycache__/
 bin/
 obj/
 *.egg-info/
-.claude/worktrees/
 runs/
 data/corpus/
-
-# regenerable experiment output (summaries *.json / *.jsonl stay)
-evals/**/*.log
-evals/*.out
-evals/_*
-evals/fidelity_fights/
-
-# expert video transcripts (creator content; notes only are committed)
-data/expert/japaneseexport/transcripts/
-data/expert/japaneseexport/frames/
-data/expert/baalorlord/transcripts/
-data/expert/baalorlord/frames/
-data/expert/*/replay/
-data/expert/navegreed/transcripts/
-data/expert/navegreed/frames/
-data/expert/*/fights/
-data/expert/navegreed/rxMGDepYyy8.json
-data/expert/navegreed/rxMGDepYyy8_*.json
-data/expert/*/frames/
-data/expert/*/transcripts/
-data/expert/*/work/
-data/expert/work/
+data/expert/

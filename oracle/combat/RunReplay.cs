@@ -266,7 +266,7 @@ public sealed class RunReplay
         Emit("treasure", new JsonObject { ["floor"] = (int)st["floor"], ["gold"] = _player.Gold - goldBefore, ["relics"] = relics, ["pick"] = pick, ["state"] = State() });
     }
 
-    // Same rule as agent/reenact.py map_paths: a map point is allowed if its type fits the room the record visited at that act floor.
+    // Map paths: a map point is allowed if its type fits the room the record visited at that act floor.
     private static readonly Dictionary<string, string[]> RoomAllows = new()
     {
         ["Monster"] = new[] { "Monster", "Unknown" }, ["Elite"] = new[] { "Elite" }, ["Boss"] = new[] { "Boss" }, ["RestSite"] = new[] { "RestSite" },
@@ -425,7 +425,7 @@ public sealed class RunReplay
                         bool up = tok.EndsWith("+");
                         string id = CardId(tok);
                         var hand = _player.PlayerCombatState.Hand.Cards;
-                        // agent/reenact.py _hand_index: exact (id, upgraded, enchanted); a plain token may take an enchanted copy
+                        // Hand index: exact (id, upgraded, enchanted); a plain token may take an enchanted copy
                         bool Ok(int j, bool e) => hand[j].Id.Entry == id && (hand[j].CurrentUpgradeLevel > 0) == up && (hand[j].Enchantment != null) == e;
                         int pos = at ?? Enumerable.Range(0, hand.Count).FirstOrDefault(j => Ok(j, ench), -1);
                         if (pos < 0 && at == null && !ench) pos = Enumerable.Range(0, hand.Count).FirstOrDefault(j => Ok(j, true), -1);
