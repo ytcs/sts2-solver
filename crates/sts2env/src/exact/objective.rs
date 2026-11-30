@@ -1,7 +1,7 @@
 use sts2sim::ids::{card, encounter, power::SWIPE_POWER, relic};
 use sts2sim::state::{Stage, MAX_DECK, MAX_POTIONS, PLAYER};
 use sts2sim::types::Outcome as Res;
-use sts2sim::Combat;
+use sts2sim::{Action, Combat};
 
 /// Macro price vector. Equal to `search.rs` `terminal` + `spent_cost` for the same fields (time-out included); aborts are priced as losses here.
 #[derive(Clone, Copy, Debug)]
@@ -254,16 +254,24 @@ impl Outcome {
     /// Weakly better on every axis (more HP, max HP, gold, root potions kept, potions gained as a multiset of ids,
     /// upgrades, growth, rewards, gold share, pet HP; a subset of cards lost; Lizard Tail unused), equal relic state,
     /// the same end. Death / defeat / abort is below every survived end and never above anything; Win and Timeout are incomparable.
-    fn weakly_above(&self, o: &Outcome) -> bool {
-        let dead = |e: End| matches!(e, End::Loss | End::Abort);
-        if dead(self.end) {
+    pub fn weakly_above(&self, o: &Outcome) -> bool {
+        self.above(o, true)
+    }
+
+    /// `weakly_above` with the relic state ignored.
+    pub fn weakly_above_no_relics(&self, o: &Outcome) -> bool {
+        self.above(o, false)
+    }
+
+    fn above(&self, o: &Outcome, relics: bool) -> bool {
+        if self.dead() {
             return false;
         }
-        if dead(o.end) {
+        if o.dead() {
             return true;
         }
         self.end == o.end
-            && self.relics == o.relics
+            && (!relics || self.relics == o.relics)
             && self.hp >= o.hp
             && self.max_hp_delta >= o.max_hp_delta
             && self.gold_delta >= o.gold_delta
@@ -316,6 +324,91 @@ impl Outcome {
     /// Pareto dominance: weakly above on every axis and not the reverse. `turns` is not an axis.
     pub fn dominates(&self, o: &Outcome) -> bool {
         self.weakly_above(o) && !o.weakly_above(self)
+    }
+
+    /// Death / defeat / abort.
+    pub fn dead(&self) -> bool {
+        matches!(self.end, End::Loss | End::Abort)
+    }
+}
+
+/// A terminal end vector with the line reaching it from the root and the finder steps spent when it was found.
+#[derive(Clone, Debug)]
+pub struct Point {
+    pub out: Outcome,
+    pub line: Vec<Action>,
+    pub steps: u64,
+}
+
+// Past it, points off the relic-blind frontier (relic-state variants) are evicted, lowest price first.
+const MAX_FRONT: usize = 2048;
+
+/// Non-dominated end vectors (plan stage 1 step 6) under weak dominance: a point weakly below a member is not added (equal
+/// vectors keep the first). Losses are mutually incomparable, so one dead point stands for them, only while nothing survived.
+#[derive(Clone, Debug, Default)]
+pub struct Front {
+    pub pts: Vec<Point>,
+    /// Relic-state variants dropped by the cap; the relic-blind frontier is never capped.
+    pub evicted: u64,
+    // Size that triggers the next compaction (0: `MAX_FRONT`); grows when the relic-blind frontier alone fills the cap.
+    limit: usize,
+}
+
+impl Front {
+    pub fn insert(&mut self, out: &Outcome, line: &[Action], steps: u64, p: &Price) -> bool {
+        if out.dead() {
+            if !self.pts.is_empty() {
+                return false;
+            }
+        } else if self.pts.iter().any(|q| q.out.weakly_above(out)) {
+            return false;
+        }
+        self.pts.retain(|q| !out.weakly_above(&q.out));
+        self.pts.push(Point { out: *out, line: line.to_vec(), steps });
+        if self.pts.len() > self.limit.max(MAX_FRONT) {
+            self.compact(p);
+        }
+        true
+    }
+
+    pub fn merge(&mut self, o: &Front, p: &Price) {
+        for q in &o.pts {
+            self.insert(&q.out, &q.line, q.steps, p);
+        }
+        self.evicted += o.evicted;
+    }
+
+    /// Some member weakly above `o` (`relics` false: the relic state ignored).
+    pub fn covers(&self, o: &Outcome, relics: bool) -> bool {
+        self.pts.iter().any(|q| if relics { q.out.weakly_above(o) } else { q.out.weakly_above_no_relics(o) })
+    }
+
+    /// Indices of the relic-blind frontier (equal vectors once, the first).
+    pub fn no_relic_front(&self) -> Vec<usize> {
+        let v = &self.pts;
+        (0..v.len())
+            .filter(|&i| !(0..v.len()).any(|j| j != i && v[j].out.weakly_above_no_relics(&v[i].out) && (j < i || !v[i].out.weakly_above_no_relics(&v[j].out))))
+            .collect()
+    }
+
+    fn compact(&mut self, p: &Price) {
+        let keep = self.no_relic_front();
+        let mut off: Vec<usize> = (0..self.pts.len()).filter(|i| keep.binary_search(i).is_err()).collect();
+        off.sort_by(|&a, &b| self.pts[a].out.price(p).total_cmp(&self.pts[b].out.price(p)));
+        let n = self.pts.len().saturating_sub(MAX_FRONT * 3 / 4).min(off.len());
+        let mut drop = vec![false; self.pts.len()];
+        off[..n].iter().for_each(|&i| drop[i] = true);
+        let mut k = 0;
+        self.pts.retain(|_| {
+            k += 1;
+            !drop[k - 1]
+        });
+        self.evicted += n as u64;
+        self.limit = 2 * self.pts.len();
+    }
+
+    pub fn best(&self, p: &Price) -> Option<&Point> {
+        self.pts.iter().max_by(|a, b| a.out.price(p).total_cmp(&b.out.price(p)))
     }
 }
 

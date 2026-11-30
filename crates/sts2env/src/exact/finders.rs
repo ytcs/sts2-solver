@@ -9,7 +9,7 @@ use sts2sim::types::Outcome as Res;
 use sts2sim::{Action, Combat};
 
 use super::brute::{actions, Enum};
-use super::objective::{end_of, Outcome, Price, Root};
+use super::objective::{end_of, End, Front, Outcome, Price, Root};
 
 const MAX_LINE: usize = 4000;
 // Memory cap: an archived cell holds a full `Combat` (~26 KB).
@@ -79,16 +79,54 @@ pub struct Ends {
     /// Fewest enemy HP left at a non-win end, with its turn.
     pub closest: Option<(i32, i32)>,
     pub closest_line: Vec<Action>,
+    /// Every terminal it offered, non-dominated (lines from the root, steps when found).
+    pub front: Front,
+}
+
+fn plain_win(o: &Outcome) -> bool {
+    o.end == End::Win
+}
+
+/// Plan stage 1 step 6 hook: which actions a line may take, and which terminal outcomes count as a win (GeWin explores
+/// until one, then seeds NRPA with the best of them).
+#[derive(Clone, Copy)]
+pub struct Hook<'a> {
+    /// `None`: every reduced action.
+    pub allow: Option<&'a dyn Fn(&Combat, Action) -> bool>,
+    pub win: &'a dyn Fn(&Outcome) -> bool,
+}
+
+impl Default for Hook<'_> {
+    fn default() -> Self {
+        Hook { allow: None, win: &plain_win }
+    }
+}
+
+/// Potion-slot bit of `potion_mask` for potions gained in the fight (not in their root slot).
+pub const GAINED: u16 = 1 << 15;
+
+/// An `allow` that lets a line use or discard root potion `k` only with bit `k` of `mask`, a gained potion only with `GAINED`.
+pub fn potion_mask(root: Root, mask: u16) -> impl Fn(&Combat, Action) -> bool {
+    move |c, a| match a {
+        Action::UsePotion { slot, .. } | Action::DiscardPotion { slot } => {
+            let k = slot as usize;
+            mask & if c.player.potions[k].is_some_and(|p| p.id == root.pots[k]) { 1 << k } else { GAINED } != 0
+        }
+        _ => true,
+    }
 }
 
 struct Ctx<'a> {
     p: &'a Price,
+    hook: Hook<'a>,
     root: Root,
     steps: u64,
     budget: u64,
     best: f32,
     line: Vec<Action>,
     buf: ActionBuf,
+    // Best line satisfying `hook.win`.
+    won: Option<(f32, Vec<Action>)>,
     rng: Rng,
     // Spare states: a `Combat` (~26 KB) is past the Windows low-fragmentation heap, so fresh boxes serialise threads on the heap lock.
     pool: Vec<Box<Combat>>,
@@ -122,7 +160,11 @@ impl Ctx<'_> {
         c.step(a)
     }
     fn acts(&mut self, c: &Combat) -> Vec<Action> {
-        actions(c, Enum::Reduced, &mut self.buf)
+        let mut a = actions(c, Enum::Reduced, &mut self.buf);
+        if let Some(f) = self.hook.allow {
+            a.retain(|&b| f(c, b));
+        }
+        a
     }
     fn take(&mut self, src: &Combat) -> Box<Combat> {
         match self.pool.pop() {
@@ -156,7 +198,12 @@ impl Ctx<'_> {
                 self.ends.closest_line = line.to_vec();
             }
         }
-        let v = Outcome::of(c, &self.root, e).price(self.p);
+        let o = Outcome::of(c, &self.root, e);
+        let v = o.price(self.p);
+        self.ends.front.insert(&o, line, self.steps, self.p);
+        if (self.hook.win)(&o) && self.won.as_ref().is_none_or(|w| v > w.0) {
+            self.won = Some((v, line.to_vec()));
+        }
         if v > self.best {
             self.best = v;
             self.line = line.to_vec();
@@ -197,16 +244,23 @@ pub fn find(cx: &Combat, f: Finder, p: &Price, budget: u64, seed: u64) -> Found 
 /// One run to the last of the increasing `marks`, returning what a run with each mark as its budget returns (identical
 /// trajectories up to the mark), and the terminal states it offered. `GeNrpa` splits the last mark, so it takes one mark.
 pub fn find_at(cx: &Combat, f: Finder, p: &Price, marks: &[u64], seed: u64) -> (Vec<Found>, Ends) {
+    find_hooked(cx, f, p, marks, seed, Hook::default())
+}
+
+/// `find_at` under `hook`.
+pub fn find_hooked(cx: &Combat, f: Finder, p: &Price, marks: &[u64], seed: u64, hook: Hook) -> (Vec<Found>, Ends) {
     assert!(marks.windows(2).all(|w| w[0] < w[1]) && !(matches!(f, Finder::GeNrpa { .. }) && marks.len() != 1));
     let budget = *marks.last().expect("a mark");
     let mut x = Ctx {
         p,
+        hook,
         root: Root::of(cx),
         steps: 0,
         budget,
         best: f32::NEG_INFINITY,
         line: Vec::new(),
         buf: ActionBuf::new(),
+        won: None,
         rng: Rng::new(seed),
         pool: POOL.take(),
         marks,
@@ -329,13 +383,13 @@ fn trace_of(x: &mut Ctx, cx: &Combat, line: &[Action]) -> Trace {
     trace
 }
 
-// NRPA restarts for the rest of the budget, each starting with the current incumbent line.
+// NRPA restarts for the rest of the budget, each starting with the best win (else the incumbent).
 fn seeded_nrpa(x: &mut Ctx, cx: &Combat, level: u32, iters: u32) {
     if x.out() {
         return;
     }
-    let line = x.line.clone();
-    let inc = (x.best, line.clone(), trace_of(x, cx, &line));
+    let (v, line) = x.won.clone().unwrap_or_else(|| (x.best, x.line.clone()));
+    let inc = (v, line.clone(), trace_of(x, cx, &line));
     while !x.out() {
         nrpa(x, cx, level, iters, HashMap::new(), inc.clone());
     }
@@ -384,7 +438,7 @@ fn go_explore(x: &mut Ctx, cx: &Combat, explore: u32, until_win: bool) {
     let mut cells = vec![Cell { cx: Box::new(cx.clone()), line: Vec::new(), visits: 0, score: progress(cx) }];
     let mut ws = vec![1.0f64];
     let mut line = Vec::new();
-    while !x.out() && !(until_win && x.ends.n[EndKind::Win as usize] > 0) {
+    while !x.out() && !(until_win && x.won.is_some()) {
         let mut u = x.rng.next_double() * ws.iter().sum::<f64>();
         let mut i = 0;
         while i + 1 < ws.len() && u >= ws[i] {

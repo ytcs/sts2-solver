@@ -1,5 +1,5 @@
-use sts2env::exact::finders::{find, find_at, Finder};
-use sts2env::exact::{key, solve, BruteCfg, End, Enum, Outcome, Price, Root};
+use sts2env::exact::finders::{find, find_at, find_hooked, potion_mask, Finder, Hook};
+use sts2env::exact::{key, solve, BruteCfg, End, Enum, Front, Outcome, Price, Root};
 use sts2sim::engine::{ActionBuf, DamageResult, HistEntry, HIST_CAP};
 use sts2sim::hooks::{CardPlay, Kind, Me};
 use sts2sim::rng::Rng;
@@ -894,6 +894,40 @@ fn find_at_marks_equal_separate_budgets() {
                 let r = find(&cx, f, &p, m, 7);
                 assert_eq!((at[k].value, &at[k].line), (r.value, &r.line), "{name} {fname} mark {m}");
             }
+        }
+    }
+}
+
+#[test]
+fn front_keeps_non_dominated() {
+    let p = Price::default();
+    let w = Outcome { end: End::Win, hp: 30, max_hp: 40, pots_root: 0b11, pots_kept: 0b11, ..Outcome::default() };
+    let mut f = Front::default();
+    assert!(f.insert(&Outcome::default(), &[Action::EndTurn], 1, &p), "a death while nothing survived");
+    assert!(!f.insert(&Outcome { turns: 2, ..Outcome::default() }, &[], 2, &p), "one death stands for all");
+    assert!(f.insert(&Outcome { hp: 20, ..w }, &[], 3, &p));
+    assert_eq!(f.pts.len(), 1, "a survive evicts the death");
+    assert!(f.insert(&Outcome { hp: 35, pots_kept: 0b01, ..w }, &[], 4, &p), "trade-off kept");
+    assert!(!f.insert(&Outcome { hp: 20, turns: 5, ..w }, &[], 5, &p), "an equal vector keeps the first");
+    assert!(f.insert(&Outcome { hp: 36, ..w }, &[], 6, &p));
+    assert_eq!((f.pts.len(), f.pts[0].steps), (1, 6), "dominated points evicted");
+    assert!(f.insert(&Outcome { hp: 36, relics: 1, ..w }, &[], 7, &p), "relic state: equal or incomparable");
+    assert_eq!((f.pts.len(), f.no_relic_front().len()), (2, 1));
+}
+
+#[test]
+fn hooked_finder_keeps_forbidden_potions() {
+    let (_, cx, cap) = scenarios().into_iter().find(|s| s.0 == "potion").unwrap();
+    let p = Price { turn_cap: cap, ..Price::default() };
+    let root = Root::of(&cx);
+    for mask in [0u16, 0b01, 0b10, u16::MAX] {
+        let allow = potion_mask(root, mask);
+        let hook = Hook { allow: Some(&allow), ..Hook::default() };
+        let (_, ends) = find_hooked(&cx, Finder::GeWin { explore: 20, level: 2, iters: 32 }, &p, &[100_000], 1, hook);
+        assert!(!ends.front.pts.is_empty());
+        for q in &ends.front.pts {
+            assert_eq!(replay(&cx, &q.line, &p), q.out, "kept point replays");
+            assert_eq!(q.out.pots_root & !q.out.pots_kept & !mask, 0, "mask {mask:b}: a forbidden root potion spent");
         }
     }
 }

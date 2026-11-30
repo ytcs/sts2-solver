@@ -7,4 +7,4 @@ pub mod okey;
 
 pub use brute::{solve, BruteCfg, Enum, Solution, Stats};
 pub use key::key;
-pub use objective::{End, Outcome, Price, Root};
+pub use objective::{End, Front, Outcome, Point, Price, Root};
