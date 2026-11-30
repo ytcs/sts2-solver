@@ -593,11 +593,12 @@ fn multi_pick_optimum_raw_equals_reduced() {
     }
 }
 
-pub const FINDERS: [(&str, Finder); 4] = [
+pub const FINDERS: [(&str, Finder); 5] = [
     ("random", Finder::Random),
     ("nrpa", Finder::Nrpa { level: 2, iters: 32 }),
     ("go-explore", Finder::GoExplore { explore: 20 }),
     ("ge-nrpa", Finder::GeNrpa { explore: 20, level: 2, iters: 32 }),
+    ("ge-win", Finder::GeWin { explore: 20, level: 2, iters: 32 }),
 ];
 
 #[test]

@@ -12,7 +12,12 @@ use sts2sim::state::{Stage, PLAYER};
 use sts2sim::types::NO;
 use sts2sim::{Action, Combat};
 
-const FINDERS: [(&str, Finder); 3] = [("random", Finder::Random), ("nrpa", Finder::Nrpa { level: 2, iters: 32 }), ("go-explore", Finder::GoExplore { explore: 20 })];
+const FINDERS: [(&str, Finder); 4] = [
+    ("random", Finder::Random),
+    ("nrpa", Finder::Nrpa { level: 2, iters: 32 }),
+    ("go-explore", Finder::GoExplore { explore: 20 }),
+    ("ge-win", Finder::GeWin { explore: 20, level: 2, iters: 32 }),
+];
 const COMBO: Finder = Finder::GeNrpa { explore: 20, level: 2, iters: 32 };
 // Aggregate steps/s on 16 threads measured on these finders (random 2.0M, NRPA 1.5M, Go-Explore 0.9M).
 const RATE: f64 = 1.3e6;
@@ -91,6 +96,8 @@ fn main() {
     let combo = list(args.get(3));
     let only: Vec<u64> = list(std::env::var("FIGHTS").ok().as_ref());
     let use_f = std::env::var("USE").unwrap_or_default();
+    let from: usize = std::env::var("FROM").map_or(0, |s| s.parse().unwrap());
+    let skip = std::env::var("EXCLUDE").unwrap_or_default();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/train/eval.json");
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let fights: Vec<(usize, Value, Combat)> = v
@@ -98,7 +105,7 @@ fn main() {
         .unwrap()
         .iter()
         .enumerate()
-        .filter(|(i, _)| only.is_empty() || only.contains(&(*i as u64)))
+        .filter(|(i, sj)| (only.is_empty() || only.contains(&(*i as u64))) && *i >= from && (skip.is_empty() || !sj["encounter"].as_str().unwrap_or("").contains(&skip)))
         .filter_map(|(i, sj)| {
             let (sc, ex) = sts2diff::convert::scenario_ex(sj).ok()?;
             sc.validate().ok()?;
@@ -186,9 +193,36 @@ fn main() {
         pair(&format!("nrpa@{m}"), &format!("random@{m}"));
         pair(&format!("go-explore@{m}"), &format!("random@{m}"));
     }
+    for &m in &marks {
+        pair(&format!("ge-win@{m}"), &format!("go-explore@{m}"));
+        pair(&format!("ge-win@{m}"), &format!("ge-nrpa@{m}"));
+    }
     for &m in &combo {
         pair(&format!("ge-nrpa@{m}"), &format!("nrpa@{m}"));
         pair(&format!("ge-nrpa@{m}"), &format!("go-explore@{m}"));
+    }
+    // per fight and column at its last budget: seeds won, value spread over the winning seeds
+    let last = *marks.last().unwrap();
+    let mut seed_cols: Vec<(String, usize, u64)> = FINDERS.iter().enumerate().filter(|(f, _)| done.iter().any(|j| j.finder == *f)).map(|(f, (n, _))| (format!("{n}@{last}"), f, 0)).collect();
+    seed_cols.extend(combo.iter().map(|&m| (format!("ge-nrpa@{m}"), FINDERS.len(), m)));
+    for (name, f, m) in &seed_cols {
+        let (mut always, mut never, mut spread) = (0, 0, Vec::new());
+        let mut split = Vec::new();
+        for (fi, (idx, _, _)) in fights.iter().enumerate() {
+            let vs: Vec<f32> = done.iter().filter(|j| j.fight == fi && j.finder == *f && j.mark == *m).map(|j| *j.v.last().unwrap()).collect();
+            let wins: Vec<f32> = vs.iter().copied().filter(|&x| x > 0.0).collect();
+            if wins.len() == vs.len() {
+                always += 1;
+                spread.push((wins.iter().fold(f32::MIN, |a, &b| a.max(b)) - wins.iter().fold(f32::MAX, |a, &b| a.min(b))) as f64);
+            } else if wins.is_empty() {
+                never += 1;
+            } else {
+                split.push(format!("f{idx} {}/{}", wins.len(), vs.len()));
+            }
+        }
+        let (ms, _) = mean_se(&spread);
+        let mx = spread.iter().fold(0.0f64, |a, &b| a.max(b));
+        println!("{name}: won by every seed {always}, by none {never}, split {} [{}] | value spread on always-won: mean {ms:.4} max {mx:.4}", split.len(), split.join(", "));
     }
     for (name, _) in FINDERS {
         for w in marks.windows(2) {
@@ -202,22 +236,28 @@ fn main() {
         let mine: Vec<&Job> = done.iter().filter(|j| j.fight == fi).collect();
         let best = mine.iter().max_by(|a, b| a.v.last().unwrap().total_cmp(b.v.last().unwrap())).unwrap();
         let (bv, end) = replayed(cx, &best.line, &p);
-        if bv > 0.0 {
-            if let Some(dir) = &lines_dir {
-                let mut sc = sj.clone();
-                sc.as_object_mut().unwrap().remove("policy");
-                match script(cx, &best.line) {
-                    Ok(s) => {
-                        sc["script"] = Value::Array(s);
-                        sc["name"] = json!(format!("line_{idx}"));
-                        std::fs::write(format!("{dir}/line_{idx}.scenario.json"), serde_json::to_string(&sc).unwrap()).unwrap();
-                    }
-                    Err(e) => println!("f{idx}: no oracle script ({e})"),
+        let write = |name: String, line: &[Action]| {
+            let Some(dir) = &lines_dir else { return };
+            let mut sc = sj.clone();
+            sc.as_object_mut().unwrap().remove("policy");
+            match script(cx, line) {
+                Ok(s) => {
+                    sc["script"] = Value::Array(s);
+                    sc["name"] = json!(name);
+                    std::fs::write(format!("{dir}/{name}.scenario.json"), serde_json::to_string(&sc).unwrap()).unwrap();
                 }
+                Err(e) => println!("{name}: no oracle script ({e})"),
             }
+        };
+        if bv > 0.0 {
+            write(format!("line_{idx}"), &best.line);
             continue;
         }
         lost += 1;
+        write(format!("lost_{idx}"), &best.line);
+        if let Some(j) = mine.iter().filter(|j| j.ends.closest.is_some()).min_by_key(|j| j.ends.closest.unwrap().0) {
+            write(format!("closest_{idx}"), &j.ends.closest_line);
+        }
         let mut tally = [0u64; 7];
         let mut closest: Option<(i32, i32)> = None;
         let mut missing = None;
@@ -241,7 +281,7 @@ fn main() {
             _ => id.to_string(),
         })).unwrap_or_default();
         println!(
-            "lost f{idx}: best line {kind} turn {} player hp {} enemy hp left {enemy_left} (start {}) | all ends: {} | closest enemy hp {:?}{miss}",
+            "not won f{idx} at budget {last}: best line {kind} turn {} player hp {} enemy hp left {enemy_left} (start {}) | all ends: {} | closest enemy hp {:?}{miss}",
             end.player.turn_number,
             end.cr(PLAYER).hp,
             cx.enemies.iter().map(|&e| cx.cr(e).hp).sum::<i32>(),
@@ -249,5 +289,5 @@ fn main() {
             closest
         );
     }
-    println!("{lost} of {nf} fights lost by every run");
+    println!("{lost} of {nf} fights not won by any run at budget {last}");
 }

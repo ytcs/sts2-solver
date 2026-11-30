@@ -25,6 +25,9 @@ pub enum Finder {
     /// Go-Explore on half the budget, then NRPA restarts that each start with Go-Explore's best line as the incumbent their
     /// policy adapts toward.
     GeNrpa { explore: u32, level: u32, iters: u32 },
+    /// Go-Explore until a win is on offer, then NRPA restarts seeded with the incumbent for the rest of the budget (unwon:
+    /// Go-Explore throughout). The switch does not depend on the budget, so marks read it exactly.
+    GeWin { explore: u32, level: u32, iters: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +78,7 @@ pub struct Ends {
     pub missing: Option<(Kind, u16)>,
     /// Fewest enemy HP left at a non-win end, with its turn.
     pub closest: Option<(i32, i32)>,
+    pub closest_line: Vec<Action>,
 }
 
 struct Ctx<'a> {
@@ -149,6 +153,7 @@ impl Ctx<'_> {
             let left = (c.enemies.iter().map(|&m| c.cr(m).hp.max(0)).sum::<i32>(), c.player.turn_number);
             if self.ends.closest.is_none_or(|b| left.0 < b.0) {
                 self.ends.closest = Some(left);
+                self.ends.closest_line = line.to_vec();
             }
         }
         let v = Outcome::of(c, &self.root, e).price(self.p);
@@ -220,16 +225,16 @@ pub fn find_at(cx: &Combat, f: Finder, p: &Price, marks: &[u64], seed: u64) -> (
                 nrpa(&mut x, cx, level, iters, HashMap::new(), none());
             }
         }
-        Finder::GoExplore { explore } => go_explore(&mut x, cx, explore),
+        Finder::GoExplore { explore } => go_explore(&mut x, cx, explore, false),
+        Finder::GeWin { explore, level, iters } => {
+            go_explore(&mut x, cx, explore, true);
+            seeded_nrpa(&mut x, cx, level, iters);
+        }
         Finder::GeNrpa { explore, level, iters } => {
             x.budget = budget / 2;
-            go_explore(&mut x, cx, explore);
+            go_explore(&mut x, cx, explore, false);
             x.budget = budget;
-            let line = x.line.clone();
-            let inc = (x.best, line.clone(), trace_of(&mut x, cx, &line));
-            while !x.out() {
-                nrpa(&mut x, cx, level, iters, HashMap::new(), inc.clone());
-            }
+            seeded_nrpa(&mut x, cx, level, iters);
         }
     }
     POOL.set(std::mem::take(&mut x.pool));
@@ -324,6 +329,18 @@ fn trace_of(x: &mut Ctx, cx: &Combat, line: &[Action]) -> Trace {
     trace
 }
 
+// NRPA restarts for the rest of the budget, each starting with the current incumbent line.
+fn seeded_nrpa(x: &mut Ctx, cx: &Combat, level: u32, iters: u32) {
+    if x.out() {
+        return;
+    }
+    let line = x.line.clone();
+    let inc = (x.best, line.clone(), trace_of(x, cx, &line));
+    while !x.out() {
+        nrpa(x, cx, level, iters, HashMap::new(), inc.clone());
+    }
+}
+
 /// `best` is the incumbent the policy adapts toward until a play-out matches it.
 fn nrpa(x: &mut Ctx, cx: &Combat, level: u32, iters: u32, mut pol: HashMap<u64, f32>, mut best: Best) -> Best {
     if level == 0 {
@@ -361,12 +378,13 @@ struct Cell {
     score: i32,
 }
 
-fn go_explore(x: &mut Ctx, cx: &Combat, explore: u32) {
+/// Stops early once a win is on offer when `until_win`.
+fn go_explore(x: &mut Ctx, cx: &Combat, explore: u32, until_win: bool) {
     let mut index: HashMap<u64, usize> = HashMap::from([(cell(cx), 0)]);
     let mut cells = vec![Cell { cx: Box::new(cx.clone()), line: Vec::new(), visits: 0, score: progress(cx) }];
     let mut ws = vec![1.0f64];
     let mut line = Vec::new();
-    while !x.out() {
+    while !x.out() && !(until_win && x.ends.n[EndKind::Win as usize] > 0) {
         let mut u = x.rng.next_double() * ws.iter().sum::<f64>();
         let mut i = 0;
         while i + 1 < ws.len() && u >= ws[i] {
