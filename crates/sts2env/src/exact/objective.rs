@@ -1,3 +1,4 @@
+use sts2sim::content::{gen_relics as g, relic_listener};
 use sts2sim::ids::{card, encounter, power::SWIPE_POWER, relic};
 use sts2sim::state::{Stage, MAX_DECK, MAX_POTIONS, PLAYER};
 use sts2sim::types::Outcome as Res;
@@ -120,7 +121,9 @@ pub struct Outcome {
     pub dummy: u8,
     /// Monster-room gold reward share (`CombatRoom.GoldProportion`; win only, else 0; the game reads it in monster rooms only).
     pub gold_share: f32,
-    /// Hash of the end relic state (id, counter, flags, aux), Lizard Tail and Wuppy excluded: no direction, equal or incomparable.
+    /// Hash of the relic state the next fight starts from: each relic's saved properties (`meta_props`, the game's
+    /// `[SavedProperty]`; every other slot is combat-local), counters the game reads modulo N reduced. Lizard Tail, Wuppy
+    /// and Lava Lamp (reset on room entry) are their own axes. No direction: equal or incomparable.
     pub relics: u64,
     pub lizard_used: bool,
     /// Wuppy's HP carried to the next fight (relic `CurrentHp`), 0 without.
@@ -213,10 +216,19 @@ impl Outcome {
                 relic::LIZARD_TAIL => o.lizard_used |= r.flag(0),
                 relic::WUPPY => o.pet_hp = r.counter,
                 relic::LAVA_LAMP => o.lava_lamp = win && !r.flag(0),
-                _ => {}
-            }
-            if !matches!(r.id, relic::LIZARD_TAIL | relic::WUPPY) {
-                h = mix(mix(mix(mix(h, r.id as u64), r.counter as u32 as u64), r.flags as u64), r.aux as u32 as u64);
+                _ => {
+                    // the game reads these saved counters only modulo N
+                    let n = match r.id {
+                        relic::NUNCHAKU => g::nunchaku::CARDS,
+                        relic::IRON_CLUB => g::iron_club::CARDS,
+                        relic::BOOK_OF_FIVE_RINGS => g::book_of_five_rings::CARDS,
+                        _ => 0,
+                    };
+                    for d in relic_listener(r.id).meta_props().iter().filter(|d| d.lit.is_empty()) {
+                        let v = r.get(d.slot);
+                        h = mix(mix(h, r.id as u64), if n > 0 { v.rem_euclid(n) } else { v } as u32 as u64);
+                    }
+                }
             }
         }
         o.relics = h;
@@ -251,7 +263,7 @@ impl Outcome {
         base - c
     }
 
-    /// Weakly better on every axis (more HP, max HP, gold, root potions kept, potions gained as a multiset of ids,
+    /// Weakly better on every axis (more HP, HP fraction (the default price reads it, so max over the set is its max), max HP, gold, root potions kept, potions gained as a multiset of ids,
     /// upgrades, growth, rewards, gold share, pet HP; a subset of cards lost; Lizard Tail unused), equal relic state,
     /// the same end. Death / defeat / abort is below every survived end and never above anything; Win and Timeout are incomparable.
     pub fn weakly_above(&self, o: &Outcome) -> bool {
@@ -273,6 +285,7 @@ impl Outcome {
         self.end == o.end
             && (!relics || self.relics == o.relics)
             && self.hp >= o.hp
+            && self.hp as i64 * o.max_hp as i64 >= o.hp as i64 * self.max_hp as i64
             && self.max_hp_delta >= o.max_hp_delta
             && self.gold_delta >= o.gold_delta
             && self.pots_kept & o.pots_kept == o.pots_kept

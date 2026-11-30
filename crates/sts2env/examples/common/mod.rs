@@ -18,13 +18,16 @@ pub fn eval_fights(n: usize, only: &[u64], from: usize, skip: &str) -> Vec<(usiz
         .iter()
         .enumerate()
         .filter(|(i, sj)| (only.is_empty() || only.contains(&(*i as u64))) && *i >= from && (skip.is_empty() || !sj["encounter"].as_str().unwrap_or("").contains(skip)))
-        .filter_map(|(i, sj)| {
-            let (sc, ex) = sts2diff::convert::scenario_ex(sj).ok()?;
-            sc.validate().ok()?;
-            Some((i, sj.clone(), Combat::try_new_with(&sc, &ex).ok()?))
-        })
+        .filter_map(|(i, sj)| Some((i, sj.clone(), combat_of(sj)?)))
         .take(n)
         .collect()
+}
+
+/// The fight a scenario json describes (`None`: it does not convert).
+pub fn combat_of(sj: &Value) -> Option<Combat> {
+    let (sc, ex) = sts2diff::convert::scenario_ex(sj).ok()?;
+    sc.validate().ok()?;
+    Combat::try_new_with(&sc, &ex).ok()
 }
 
 /// `line` replayed from `cx`: its end vector and end state (an empty line: a loss at the root).

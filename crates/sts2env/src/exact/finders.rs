@@ -81,6 +81,8 @@ pub struct Ends {
     pub closest_line: Vec<Action>,
     /// Every terminal it offered, non-dominated (lines from the root, steps when found).
     pub front: Front,
+    /// `front` as it stood at each mark.
+    pub fronts: Vec<Front>,
 }
 
 fn plain_win(o: &Outcome) -> bool {
@@ -94,11 +96,14 @@ pub struct Hook<'a> {
     /// `None`: every reduced action.
     pub allow: Option<&'a dyn Fn(&Combat, Action) -> bool>,
     pub win: &'a dyn Fn(&Outcome) -> bool,
+    /// The fight's root the end vector is measured against (`None`: the start state). A search from mid-fight passes the
+    /// fight's, or potions spent before it are free.
+    pub root: Option<Root>,
 }
 
 impl Default for Hook<'_> {
     fn default() -> Self {
-        Hook { allow: None, win: &plain_win }
+        Hook { allow: None, win: &plain_win, root: None }
     }
 }
 
@@ -155,6 +160,7 @@ impl Ctx<'_> {
         while self.marks.get(self.snaps.len()) == Some(&self.steps) {
             let s = self.snap();
             self.snaps.push(s);
+            self.ends.fronts.push(self.ends.front.clone());
         }
         self.steps += 1;
         c.step(a)
@@ -254,7 +260,7 @@ pub fn find_hooked(cx: &Combat, f: Finder, p: &Price, marks: &[u64], seed: u64, 
     let mut x = Ctx {
         p,
         hook,
-        root: Root::of(cx),
+        root: hook.root.unwrap_or_else(|| Root::of(cx)),
         steps: 0,
         budget,
         best: f32::NEG_INFINITY,
@@ -295,6 +301,7 @@ pub fn find_hooked(cx: &Combat, f: Finder, p: &Price, marks: &[u64], seed: u64, 
     while x.snaps.len() < marks.len() {
         let s = x.snap();
         x.snaps.push(s);
+        x.ends.fronts.push(x.ends.front.clone());
     }
     (x.snaps, x.ends)
 }
@@ -483,4 +490,46 @@ fn go_explore(x: &mut Ctx, cx: &Combat, explore: u32, until_win: bool) {
         x.give(c);
     }
     cells.into_iter().for_each(|c| x.give(c.cx));
+}
+
+/// The adopted label finder (plan stage 1 step 6).
+pub const LABEL: Finder = Finder::GeWin { explore: 20, level: 2, iters: 32 };
+
+/// A label run: no potion use (`Forbid`), potions at zero cost (`Free`), root-slot subset `potion_mask` bits at zero cost,
+/// or `Direct` under the default price.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum LabelRun {
+    Forbid,
+    Free,
+    Subset(u16),
+    Direct,
+}
+
+/// The default price with free potions.
+pub fn free_price() -> Price {
+    Price { pot_cost: 0.0, ..Price::default() }
+}
+
+/// `LABEL` from the fight's start `cx` as `run` asks.
+pub fn label_run(cx: &Combat, run: LabelRun, marks: &[u64], seed: u64) -> (Vec<Found>, Ends) {
+    let root = Root::of(cx);
+    let (p, mask) = match run {
+        LabelRun::Direct => (Price::default(), None),
+        LabelRun::Free => (free_price(), None),
+        LabelRun::Forbid => (free_price(), Some(0)),
+        LabelRun::Subset(m) => (free_price(), Some(m)),
+    };
+    let allow = potion_mask(root, mask.unwrap_or(u16::MAX));
+    let hook = Hook { allow: mask.map(|_| &allow as &dyn Fn(&Combat, Action) -> bool), ..Hook::default() };
+    find_hooked(cx, LABEL, &p, marks, seed, hook)
+}
+
+/// The label set of one (fight, seed): `Forbid`, `Free` and `Direct` at `budget`, pooled. Dominance reads every term the
+/// default price reads, so under it the set's best >= `Direct`'s.
+pub fn label_set(cx: &Combat, budget: u64, seed: u64) -> Front {
+    let mut o = Front::default();
+    for run in [LabelRun::Forbid, LabelRun::Free, LabelRun::Direct] {
+        o.merge(&label_run(cx, run, &[budget], seed).1.front, &free_price());
+    }
+    o
 }

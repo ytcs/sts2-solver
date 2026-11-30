@@ -1,18 +1,16 @@
 //! Outcome-vector labels (plan stage 1 step 6) on `data/train/eval.json`. Per (fight, seed), GeWin runs at one budget and
 //! seed: root potions forbidden (A: no potion use at all), free (B: zero cost), then, where B adds a root-potion-spending
 //! point A does not cover and >= 2 root potions, subsets (singles, leave-one-out; gained potions allowed); and direct GeWin
-//! under the default price read at 1x and 2x the budget (plan gate: best of A + B >= direct at equal total budget). Every
-//! kept point is replayed from the root. `labels <n_fights> <seeds> <budget>`; FIGHTS= as `finders`; LINES=<dir> writes
+//! under the default price read at 1x, 2x, 3x the budget. Label set = A + B + direct at 1x (`label_set`; plan gate: its best
+//! >= direct, asserted; reported vs direct at equal total budget). Every kept point is replayed from the root. `labels <n_fights> <seeds> <budget>`; FIGHTS= as `finders`; LINES=<dir> writes
 //! sampled frontier lines (seed 0) as oracle scripts; OUT=<file> writes every kept point as JSON lines.
 mod common;
 use common::{eval_fights, mean_se, replay, replayed, write_line};
 use rayon::prelude::*;
 use serde_json::json;
 use std::io::Write;
-use sts2env::exact::finders::{find_hooked, potion_mask, Finder, Hook, GAINED};
+use sts2env::exact::finders::{free_price as free, label_run, LabelRun, GAINED};
 use sts2env::exact::{End, Front, Point, Price, Root};
-
-const GE: Finder = Finder::GeWin { explore: 20, level: 2, iters: 32 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -28,14 +26,13 @@ struct Run {
     fi: usize,
     s: u64,
     kind: Kind,
+    /// At the budget (direct: 1x).
     front: Front,
-    /// Direct: replayed value at 1x and 2x the budget.
+    /// Direct: replayed value at 1x, 2x, 3x the budget.
     v: Vec<f32>,
+    /// Whether the line behind each of `v` wins.
+    won_at: Vec<bool>,
     secs: f64,
-}
-
-fn free() -> Price {
-    Price { pot_cost: 0.0, ..Price::default() }
 }
 
 fn adds<'a>(b: &'a Front, a: &Front, relics: bool) -> Vec<&'a Point> {
@@ -60,28 +57,27 @@ fn run(fights: &[(usize, serde_json::Value, sts2sim::Combat)], fi: usize, s: u64
     let (idx, _, cx) = &fights[fi];
     let seed = ((*idx as u64) << 8 | s + if kind == Kind::Control { 128 } else { 0 }) + 1;
     let t0 = std::time::Instant::now();
-    let root = Root::of(cx);
-    let (p, marks, mask) = match kind {
-        Kind::Direct => (Price::default(), vec![budget, 2 * budget], None),
-        Kind::Forbid => (free(), vec![budget], Some(0)),
-        Kind::Free | Kind::Control => (free(), vec![budget], Some(u16::MAX)),
-        Kind::Subset(m) => (free(), vec![budget], Some(m)),
+    let (lr, marks) = match kind {
+        Kind::Direct => (LabelRun::Direct, vec![budget, 2 * budget, 3 * budget]),
+        Kind::Forbid => (LabelRun::Forbid, vec![budget]),
+        Kind::Free | Kind::Control => (LabelRun::Free, vec![budget]),
+        Kind::Subset(m) => (LabelRun::Subset(m), vec![budget]),
     };
-    let allow = potion_mask(root, mask.unwrap_or(u16::MAX));
-    let hook = Hook { allow: mask.map(|_| &allow as &dyn Fn(&sts2sim::Combat, sts2sim::Action) -> bool), ..Hook::default() };
-    let (found, ends) = find_hooked(cx, GE, &p, &marks, seed, hook);
-    for q in &ends.front.pts {
+    let p = if kind == Kind::Direct { Price::default() } else { free() };
+    let (found, mut ends) = label_run(cx, lr, &marks, seed);
+    let front = ends.fronts.swap_remove(0);
+    for q in &front.pts {
         assert_eq!(replay(cx, &q.line, &p).0, q.out, "fight {idx} {kind:?} s{s}: kept point differs from its replay");
     }
-    let v: Vec<f32> = found
+    let (v, won_at): (Vec<f32>, Vec<bool>) = found
         .iter()
         .map(|r| {
             let rv = replayed(cx, &r.line, &p).0;
             assert_eq!(rv, r.value, "fight {idx}: reported value differs from the replay");
-            rv
+            (rv, !r.line.is_empty() && replay(cx, &r.line, &p).0.end == End::Win)
         })
-        .collect();
-    let f = &ends.front;
+        .unzip();
+    let f = &front;
     println!(
         "job f{idx} s{s} {kind:?} v {v:?} front {} no-relic {} evicted {} win {} timeout {} at {:.0}s ({:.1}s)",
         f.pts.len(),
@@ -92,7 +88,7 @@ fn run(fights: &[(usize, serde_json::Value, sts2sim::Combat)], fi: usize, s: u64
         t.elapsed().as_secs_f64(),
         t0.elapsed().as_secs_f64()
     );
-    Run { fi, s, kind, front: ends.front, v, secs: t0.elapsed().as_secs_f64() }
+    Run { fi, s, kind, front, v, won_at, secs: t0.elapsed().as_secs_f64() }
 }
 
 fn frac(per_fight: &[Vec<bool>], keep: &dyn Fn(usize) -> bool) -> String {
@@ -122,7 +118,7 @@ fn main() {
         }
     }
     jobs.sort_by_key(|j| j.2 != Kind::Direct);
-    println!("{nf} fights x {seeds} seeds, budget {budget}: {} jobs (direct at {budget} and {})", jobs.len(), 2 * budget);
+    println!("{nf} fights x {seeds} seeds, budget {budget}: {} jobs (direct at 1x, 2x, 3x)", jobs.len());
     let t = std::time::Instant::now();
     let mut runs: Vec<Run> = jobs.par_iter().map(|&(fi, s, k)| run(&fights, fi, s, k, budget, &t)).collect();
     let phase1 = t.elapsed().as_secs_f64();
@@ -157,13 +153,15 @@ fn main() {
     let fp = free();
     // per fight, one entry per seed
     let mut pot_add = [vec![vec![]; nf], vec![vec![]; nf]];
+    // the label set (A + B + direct) holds a root-potion-spending point A does not cover (relic-blind, relic axis)
+    let mut set_add = [vec![vec![]; nf], vec![vec![]; nf]];
     let (mut noise_b, mut noise_a) = (vec![vec![]; nf], vec![vec![]; nf]);
     let (mut won_ab, mut won_a) = (vec![vec![]; nf], vec![vec![]; nf]);
     let mut matter = [0usize; 10];
-    let mut sizes: Vec<[usize; 4]> = Vec::new(); // A, B (relics, relic-blind)
-    let mut pool_sizes: Vec<[usize; 2]> = Vec::new();
-    let (mut d1, mut d2) = (vec![vec![]; nf], vec![vec![]; nf]);
-    let (mut below1, mut below2) = (0, 0);
+    let mut sizes: Vec<[usize; 6]> = Vec::new(); // A, B, direct (relics, relic-blind)
+    let mut pool_sizes: Vec<[usize; 4]> = Vec::new(); // A + B, label set
+    let (mut d1, mut d2, mut d3) = (vec![vec![]; nf], vec![vec![]; nf], vec![vec![]; nf]);
+    let (mut below2, mut below3) = (0, 0);
     let mut below: Vec<(f32, u32, u32, bool, bool)> = Vec::new();
     let mut a_spent = 0;
     let mut nopot_diff = 0;
@@ -203,19 +201,26 @@ fn main() {
             if k_of(fi) == 0 && (a.pts.len() != b.pts.len() || best(&[a], &fp) != best(&[b], &fp)) {
                 nopot_diff += 1;
             }
-            sizes.push([a.pts.len(), a.no_relic_front().len(), b.pts.len(), b.no_relic_front().len()]);
+            let df = &d.front;
+            sizes.push([a.pts.len(), a.no_relic_front().len(), b.pts.len(), b.no_relic_front().len(), df.pts.len(), df.no_relic_front().len()]);
             let ab = pooled(&[a, b], &fp);
-            pool_sizes.push([ab.pts.len(), ab.no_relic_front().len()]);
-            let pb = best(&[a, b], &dp);
-            d1[fi].push((pb - d.v[0]) as f64);
+            let set = pooled(&[a, b, df], &fp);
+            pool_sizes.push([ab.pts.len(), ab.no_relic_front().len(), set.pts.len(), set.no_relic_front().len()]);
+            for (rel, slot) in set_add.iter_mut().enumerate() {
+                slot[fi].push(adds(&set, a, rel == 1).iter().any(|q| q.out.pots_gone() > 0));
+            }
+            let (pb, ps) = (best(&[a, b], &dp), best(&[&set], &dp));
+            assert!(ps >= d.v[0], "fight {idx} s{s}: label set best {ps} < direct {}", d.v[0]);
+            d1[fi].push((ps - d.v[0]) as f64);
             d2[fi].push((pb - d.v[1]) as f64);
-            below1 += (pb < d.v[0]) as usize;
+            d3[fi].push((ps - d.v[2]) as f64);
             below2 += (pb < d.v[1]) as usize;
-            if pb < d.v[1] {
+            below3 += (ps < d.v[2]) as usize;
+            if ps < d.v[2] {
                 let gone = |q: Option<&Point>| q.map_or(0, |q| q.out.pots_gone());
-                let pq = a.best(&dp).into_iter().chain(b.best(&dp)).max_by(|x, y| x.out.price(&dp).total_cmp(&y.out.price(&dp)));
+                let pq = set.best(&dp);
                 let dq = d.front.best(&dp);
-                below.push((d.v[1] - pb, gone(pq), gone(dq), pq.map_or(false, |q| q.out.end == End::Win), dq.map_or(false, |q| q.out.end == End::Win)));
+                below.push((d.v[2] - ps, gone(pq), gone(dq), pq.map_or(false, |q| q.out.end == End::Win), d.won_at[2]));
             }
             if let (Some(dir), 0) = (&lines_dir, s) {
                 let mut w = |name: String, q: &Point| {
@@ -248,7 +253,8 @@ fn main() {
     println!("== {nf} fights x {seeds} seeds, budget {budget}; se over fights; adds = a B point no A point is weakly above");
     println!("B adds a root-potion-spending point, relic-blind: all {} | >= 1 root potion {} | won (A or B) {} | won by A {} | not Dummy {}",
         frac(&pot_add[0], &all), frac(&pot_add[0], &|fi| k_of(fi) > 0), frac_won(&pot_add[0], &won_ab), frac_won(&pot_add[0], &won_a), frac(&pot_add[0], &|fi| !dummy[fi]));
-    println!("  with the relic axis: all {} | won (A or B) {}", frac(&pot_add[1], &all), frac_won(&pot_add[1], &won_ab));
+    println!("  with the relic axis (saved relic properties): all {} | won (A or B) {}", frac(&pot_add[1], &all), frac_won(&pot_add[1], &won_ab));
+    println!("label set (A + B + direct) adds a root-potion-spending point over A: relic-blind {} | relic axis {}", frac(&set_add[0], &all), frac(&set_add[1], &all));
     println!("search noise (relic-blind, all root potions kept): B point A misses {} | A point B misses {}", frac(&noise_b, &all), frac(&noise_a, &all));
     println!("root potions spent by B's adding points (upper bound on those that matter): {:?} (index = count; (fight, seed) with any {})", &matter[1..4], matter.iter().sum::<usize>());
     println!("root potions per fight: {:?}", (0..4).map(|k| (0..nf).filter(|&fi| k_of(fi) == k).count()).collect::<Vec<_>>());
@@ -258,9 +264,10 @@ fn main() {
         v.sort_unstable();
         format!("mean {:.1} median {} p90 {} max {}", v.iter().sum::<usize>() as f64 / v.len() as f64, v[v.len() / 2], v[v.len() * 9 / 10], v[v.len() - 1])
     };
-    println!("set sizes per run: A {} / relic-blind {} | B {} / relic-blind {}", stat(sizes.iter().map(|x| x[0]).collect()), stat(sizes.iter().map(|x| x[1]).collect()),
-        stat(sizes.iter().map(|x| x[2]).collect()), stat(sizes.iter().map(|x| x[3]).collect()));
-    println!("pooled A + B per (fight, seed): {} / relic-blind {}; points evicted by the cap {evicted}", stat(pool_sizes.iter().map(|x| x[0]).collect()), stat(pool_sizes.iter().map(|x| x[1]).collect()));
+    let col = |v: &[[usize; 6]], i: usize| stat(v.iter().map(|x| x[i]).collect());
+    println!("set sizes per run: A {} / relic-blind {} | B {} / relic-blind {} | direct {} / relic-blind {}", col(&sizes, 0), col(&sizes, 1), col(&sizes, 2), col(&sizes, 3), col(&sizes, 4), col(&sizes, 5));
+    println!("pooled A + B per (fight, seed): {} / relic-blind {} | label set A + B + direct {} / relic-blind {}; points evicted by the cap {evicted}", stat(pool_sizes.iter().map(|x| x[0]).collect()),
+        stat(pool_sizes.iter().map(|x| x[1]).collect()), stat(pool_sizes.iter().map(|x| x[2]).collect()), stat(pool_sizes.iter().map(|x| x[3]).collect()));
     // pooled over seeds per fight
     let mut seed_pool = vec![];
     let mut seed_pool_sz = vec![];
@@ -279,20 +286,20 @@ fn main() {
         let (m, se) = mean_se(&xs);
         format!("{m:+.4} +- {se:.4}")
     };
-    println!("gate (default price): best of A + B ({} total) - direct GeWin at {budget}: {} ({below1} (fight, seed) below) | at {}: {} ({below2} below)",
-        2 * budget, gate(&d1), 2 * budget, gate(&d2));
+    println!("gate (default price): label set best - direct at {budget}: {} (>= 0 asserted per (fight, seed)) | equal total budget: set - direct at {}: {} ({below3} (fight, seed) below) | A + B - direct at {}: {} ({below2} below)",
+        gate(&d1), 3 * budget, gate(&d3), 2 * budget, gate(&d2));
     {
         let mut sh: Vec<f32> = below.iter().map(|x| x.0).collect();
         sh.sort_by(f32::total_cmp);
         let c = |f: &dyn Fn(&(f32, u32, u32, bool, bool)) -> bool| below.iter().filter(|x| f(x)).count();
         if !sh.is_empty() {
-            println!("below direct at {}: shortfall median {:.4} p90 {:.4} max {:.4}; root potions spent pooled best < direct {} = {} > {}; win pooled / direct: both {} only direct {} only pooled {} neither {}", 2 * budget, sh[sh.len() / 2], sh[sh.len() * 9 / 10], sh[sh.len() - 1],
+            println!("set below direct at {}: shortfall median {:.4} p90 {:.4} max {:.4}; root potions spent set best < direct {} = {} > {}; win set / direct: both {} only direct {} only set {} neither {}", 3 * budget, sh[sh.len() / 2], sh[sh.len() * 9 / 10], sh[sh.len() - 1],
                 c(&|x| x.1 < x.2), c(&|x| x.1 == x.2), c(&|x| x.1 > x.2), c(&|x| x.3 && x.4), c(&|x| !x.3 && x.4), c(&|x| x.3 && !x.4), c(&|x| !x.3 && !x.4));
         }
     }
     for fi in (0..nf).filter(|&fi| dummy[fi]) {
         let cnt = |k: Kind, e: End| (0..seeds).filter(|&s| runs[get(&runs, fi, s, k)].front.pts.iter().any(|q| q.out.end == e)).count();
-        let dk = (0..seeds).filter(|&s| runs[get(&runs, fi, s, Kind::Direct)].v[0] >= 1.0).count();
+        let dk = (0..seeds).filter(|&s| runs[get(&runs, fi, s, Kind::Direct)].won_at[0]).count();
         println!("Dummy f{} {}: kill A {}/{seeds} B {}/{seeds} direct@{budget} {dk}/{seeds}; time-out kept A {} B {}", fights[fi].0, fights[fi].1["encounter"].as_str().unwrap(),
             cnt(Kind::Forbid, End::Win), cnt(Kind::Free, End::Win), cnt(Kind::Forbid, End::Timeout), cnt(Kind::Free, End::Timeout));
     }
@@ -345,7 +352,7 @@ fn main() {
     println!("runs of A, B, subsets holding a point no other covers, per group: any {} | potion-spending {}", st(need_runs), st(need_pot));
     let secs = |k: &dyn Fn(Kind) -> bool| runs.iter().filter(|r| k(r.kind)).map(|r| r.secs).sum::<f64>();
     println!("cost: phase 1 {phase1:.0} s wall, phase 2 {phase2:.0} s wall; thread-seconds A {:.0} B {:.0} direct (to {}) {:.0} subsets {:.0} control {:.0}",
-        secs(&|k| k == Kind::Forbid), secs(&|k| k == Kind::Free), 2 * budget, secs(&|k| k == Kind::Direct), secs(&|k| matches!(k, Kind::Subset(_))), secs(&|k| k == Kind::Control));
+        secs(&|k| k == Kind::Forbid), secs(&|k| k == Kind::Free), 3 * budget, secs(&|k| k == Kind::Direct), secs(&|k| matches!(k, Kind::Subset(_))), secs(&|k| k == Kind::Control));
     if lines_dir.is_some() {
         println!("{written} oracle lines written");
     }
