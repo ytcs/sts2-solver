@@ -101,6 +101,7 @@ public sealed class Driver
     private readonly Pump _pump;
     private Player _player;
     private RunState _run;
+    private List<(CardModel card, int enchant)> _deck0 = new();
     private ChoiceSelector _sel = new();
     internal ChoiceSelector Sel { get => _sel; set => _sel = value; }
     internal string Tag;
@@ -171,6 +172,7 @@ public sealed class Driver
             bool anyEnemy = st != null && st.Enemies.Any(e => e.IsAlive);
             Result = _player.Creature.IsAlive && !anyEnemy ? "win" : (_player.Creature.IsDead ? "loss" : "over");
             rec["result"] = Result;
+            if (_player.Creature.IsAlive) rec["run"] = Dump.RunEnd(_player, _run, _deck0);
         }
         _out.WriteLine(rec.ToJsonString());
         return rec;
@@ -191,6 +193,7 @@ public sealed class Driver
     {
         var (player, run) = Setup.BuildRun(_sc);
         _player = player; _run = run;
+        _deck0 = player.Deck.Cards.Select(c => (c, c.Enchantment?.Amount ?? 0)).ToList();
         _selScope = MegaCrit.Sts2.Core.CardSelection.CardSelectorStack.SetTestSelector(_sel);
         int start = 0;
         while (start < _sc.Script.Count && _sc.Script[start].Kind == "choose") _sel.Scripted.Enqueue(_sc.Script[start++].Choose);

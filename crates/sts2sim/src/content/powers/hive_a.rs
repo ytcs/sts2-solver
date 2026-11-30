@@ -152,7 +152,19 @@ listener!(FlutterPower {
     }
 });
 
-listener!(SwipePower {});
+listener!(SwipePower {
+    // the thief dies: the stolen deck card comes back as a SpecialCardReward (not into the deck)
+    fn before_death(&self, cx: &mut Combat, me: Me, creature: Cid) {
+        if creature != me.owner {
+            return;
+        }
+        let Some(p) = cx.my_power(me) else { return };
+        let d = cx.cards[p.aux as usize].deck_idx;
+        if (d as usize) < MAX_DECK {
+            cx.run.returned |= 1u128 << d;
+        }
+    }
+});
 
 listener!(EscapeArtistPower {
     fn after_side_turn_end(&self, cx: &mut Combat, me: Me, side: Side) {

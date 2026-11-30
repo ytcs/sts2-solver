@@ -160,6 +160,34 @@ fn relic(cx: &Combat, r: &Relic) -> Value {
     Value::Object(m)
 }
 
+/// Fight-end run effects (the player survived; oracle `Dump.RunEnd`): extra rewards, gold share, time-out, and each
+/// fight-start deck card's end state (deck card `i` = `cx.cards[i]`).
+fn run_end(cx: &Combat) -> Value {
+    let r = &cx.run;
+    let deck: Vec<Value> = (0..(cx.deck_len as usize).min(MAX_DECK))
+        .map(|i| {
+            let k = &cx.cards[i];
+            let mut m = json!({"id": ids::card::NAMES[k.id as usize], "in_deck": (r.lost | r.returned) & 1u128 << i == 0, "upgrade": cx.deck_upgrade[i], "enchant_inc": cx.deck_enchant_inc[i]});
+            let grown = match k.id {
+                ids::card::GENETIC_ALGORITHM => Some("IncreasedBlock"),
+                ids::card::THE_SCYTHE => Some("IncreasedDamage"),
+                ids::card::SHOW_OFF => Some("IncreasedAim"),
+                _ => None,
+            };
+            if let Some(n) = grown {
+                m["props"] = json!({n: k.counter[0]});
+            }
+            m
+        })
+        .collect();
+    json!({
+        "extra_rewards": {"card": r.hunt, "removal": r.grimoire, "gold": r.royalties, "gold_stolen_back": r.heist, "special_card": r.returned.count_ones()},
+        "gold_share_e6": (cx.gold_share() as f64 * 1e6).round() as i64,
+        "ran_out_of_time": cx.ran_out_of_time,
+        "deck": deck,
+    })
+}
+
 pub fn snapshot(cx: &Combat) -> Value {
     let me = cx.cr(PLAYER);
     let over = cx.stage == Stage::Over;
@@ -236,6 +264,9 @@ pub fn snapshot(cx: &Combat) -> Value {
         "potions".into(),
         Value::Array(cx.player.potions.iter().enumerate().filter_map(|(i, p)| p.map(|p| json!({"slot": i, "id": ids::potion::NAMES[p.id as usize]}))).collect()),
     );
+    if over && cx.outcome == Outcome::Victory {
+        o.insert("run".into(), run_end(cx));
+    }
     let r = &cx.rng;
     o.insert(
         "rng".into(),

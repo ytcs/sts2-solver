@@ -311,6 +311,21 @@ fn hopper_escape_loses_the_card() {
 }
 
 #[test]
+fn hopper_killed_returns_the_card() {
+    let mut v = json_enc(ironclad(&["STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "BASH", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "STRIKE_IRONCLAD"], &[], 400, "t1"), "THIEVING_HOPPER_WEAK");
+    v["max_hp"] = 400.into();
+    let cx = tiny(v, 500);
+    let root = Root::of(&cx);
+    let mut c = cx.clone();
+    c.step(Action::EndTurn);
+    assert_eq!(c.enemies.iter().map(|&m| c.cr(m).power_amount(sts2sim::ids::power::SWIPE_POWER)).sum::<i32>(), 1, "stolen on the first move");
+    set_enemy_hp(&mut c, 1);
+    let e = play_out(&mut c, true);
+    let o = Outcome::of(&c, &root, e);
+    assert_eq!((o.end, o.lost, o.cards_held, c.run.returned.count_ones()), (End::Win, 0, 0, 1), "back as a SpecialCardReward");
+}
+
+#[test]
 fn lava_lamp_and_dummy() {
     let mut v = ironclad(&["STRIKE_IRONCLAD"; 5], &[], 30, "l1");
     v["relics"] = serde_json::json!(["LAVA_LAMP"]);
@@ -670,6 +685,7 @@ fn key_sees_every_included_field() {
         ("fat escaped", |c| c.run.fat_escaped ^= true),
         ("spawned types", |c| c.run.spawned ^= 1 << 100),
         ("cards lost", |c| c.run.lost ^= 1 << 70),
+        ("cards returned", |c| c.run.returned ^= 1 << 3),
         ("extra turn", |c| c.extra_turn ^= true),
         ("dmg card", |c| c.dmg_card ^= 1),
         ("dmg receiver", |c| c.dmg_result.receiver ^= 1),

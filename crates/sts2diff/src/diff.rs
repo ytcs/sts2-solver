@@ -12,6 +12,8 @@ pub fn compare(path: &str, rust: &Value, oracle: &Value, out: &mut Vec<String>) 
                 match o.get(k) {
                     Some(ov) => compare(&format!("{path}.{k}"), rv, ov, out),
                     None if (k == "keywords" || k == "enchantment") && [".draw[", ".discard[", ".exhaust[", ".play_pile["].iter().any(|p| path.starts_with(p)) => {}
+                    // the fight-end block (`Dump.RunEnd`) is absent from traces recorded before it (12 in oracle/regression)
+                    None if k == "run" && path.is_empty() => {}
                     None => out.push(format!("{path}.{k}: missing in oracle (rust = {rv})")),
                 }
             }

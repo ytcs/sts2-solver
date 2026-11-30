@@ -548,6 +548,8 @@ pub struct RunGains {
     pub spawned: u128,
     /// Deck indices of stolen cards carried off by an escaping thief.
     pub lost: u128,
+    /// Deck indices of stolen cards whose thief died: out of the deck, offered back as a SpecialCardReward.
+    pub returned: u128,
 }
 
 #[derive(Clone, Copy, Default, Debug)]

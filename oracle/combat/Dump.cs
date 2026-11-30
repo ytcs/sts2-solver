@@ -159,6 +159,41 @@ public static class Dump
         return new JsonObject { ["counter"] = s.counter, ["s0"] = s.state0, ["s1"] = s.state1, ["s2"] = s.state2, ["s3"] = s.state3 };
     }
 
+    /// Fight-end run effects (the player survived): the room's extra rewards, gold proportion, Battleworn Dummy time-out,
+    /// and each fight-start deck card's end state (still in the deck, upgrade, enchantment amount gained, props).
+    public static JsonObject RunEnd(Player player, RunState run, List<(CardModel card, int enchant)> deck0)
+    {
+        var room = run.CurrentRoom as MegaCrit.Sts2.Core.Rooms.CombatRoom;
+        int card = 0, removal = 0, gold = 0, stolen = 0, special = 0, other = 0;
+        if (room != null && room.ExtraRewards.TryGetValue(player, out var list))
+            foreach (var r in list)
+                switch (r)
+                {
+                    case MegaCrit.Sts2.Core.Rewards.GoldReward g:
+                        if (g.ToSerializable().WasGoldStolenBack) stolen += g.Amount; else gold += g.Amount;
+                        break;
+                    case MegaCrit.Sts2.Core.Rewards.CardReward: card++; break;
+                    case MegaCrit.Sts2.Core.Rewards.CardRemovalReward: removal++; break;
+                    case MegaCrit.Sts2.Core.Rewards.SpecialCardReward: special++; break;
+                    default: other++; break;
+                }
+        var o = new JsonObject
+        {
+            ["extra_rewards"] = new JsonObject { ["card"] = card, ["removal"] = removal, ["gold"] = gold, ["gold_stolen_back"] = stolen, ["special_card"] = special, ["other"] = other },
+            ["gold_share_e6"] = room == null ? null : (long)Math.Round((double)room.GoldProportion * 1e6, MidpointRounding.AwayFromZero),
+            ["ran_out_of_time"] = (room?.Encounter as MegaCrit.Sts2.Core.Models.Encounters.BattlewornDummyEventEncounter)?.RanOutOfTime ?? false,
+        };
+        var deck = new JsonArray();
+        foreach (var (c, e0) in deck0)
+        {
+            var d = new JsonObject { ["id"] = c.Id.Entry, ["in_deck"] = player.Deck.Cards.Contains(c), ["upgrade"] = c.CurrentUpgradeLevel, ["enchant_inc"] = (c.Enchantment?.Amount ?? 0) - e0 };
+            try { var pj = Props(SavedProperties.From(c)); if (pj != null) d["props"] = pj; } catch { }
+            deck.Add(d);
+        }
+        o["deck"] = deck;
+        return o;
+    }
+
     public static JsonObject Rngs(RunState run)
     {
         var o = new JsonObject();

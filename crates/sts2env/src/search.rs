@@ -1575,10 +1575,10 @@ fn state_key(cx: &Combat, clairvoyant: bool, h: &mut Fx) {
     h.add(*deck_upgradable as u64);
     h.add((*deck_upgradable >> 64) as u64);
     h.add(*gold as u32 as u64 | (*total_floor as u32 as u64) << 32);
-    let RunGains { encounter, hunt, grimoire, royalties, heist, merc_stole, fat_escaped, spawned, lost } = run;
+    let RunGains { encounter, hunt, grimoire, royalties, heist, merc_stole, fat_escaped, spawned, lost, returned } = run;
     h.add(*encounter as u64 | (*hunt as u64) << 16 | (*grimoire as u64) << 24 | (*merc_stole as u64) << 32 | (*fat_escaped as u64) << 33);
     h.add(*royalties as u32 as u64 | (*heist as u32 as u64) << 32);
-    for x in [*spawned, *lost] {
+    for x in [*spawned, *lost, *returned] {
         h.add(x as u64);
         h.add((x >> 64) as u64);
     }
