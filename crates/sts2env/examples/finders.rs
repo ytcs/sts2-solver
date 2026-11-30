@@ -2,7 +2,7 @@
 //! replays in the oracle). Each (fight, finder, seed) is one run to the last mark, read at every mark; `ge-nrpa` runs once
 //! per combo mark. Every reported value is the replay of its line from the root.
 //! `finders <n_fights> <seeds> <marks,..> [combo_marks,..]`; env FIGHTS=i,j,.. (eval indices) restricts the fights,
-//! LINES=<dir> writes each won fight's best line as an oracle scenario with a script. Threads from RAYON_NUM_THREADS.
+//! USE=name,.. restricts the finders, LINES=<dir> writes each won fight's best line as an oracle scenario with a script. Threads from RAYON_NUM_THREADS.
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use sts2env::exact::finders::{end_kind, find_at, Ends, Finder};
@@ -38,9 +38,6 @@ fn target(c: &Combat, t: u8) -> Result<Value, String> {
 
 /// The oracle script of `line`: picks in the game's option order, one `choose` per decision.
 fn script(cx: &Combat, line: &[Action]) -> Result<Vec<Value>, String> {
-    if cx.stage == Stage::AwaitChoice {
-        return Err("decision before the first action".into());
-    }
     let mut c = cx.clone();
     let mut out = Vec::new();
     let mut open: Option<Vec<u8>> = None;
@@ -93,6 +90,7 @@ fn main() {
     let marks = list(args.get(2));
     let combo = list(args.get(3));
     let only: Vec<u64> = list(std::env::var("FIGHTS").ok().as_ref());
+    let use_f = std::env::var("USE").unwrap_or_default();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/train/eval.json");
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let fights: Vec<(usize, Value, Combat)> = v
@@ -112,7 +110,7 @@ fn main() {
     let mut jobs: Vec<(usize, usize, u64, u64)> = Vec::new();
     for fi in 0..fights.len() {
         for s in 0..seeds {
-            for f in 0..FINDERS.len() {
+            for f in (0..FINDERS.len()).filter(|&f| use_f.is_empty() || use_f.split(',').any(|n| n == FINDERS[f].0)) {
                 jobs.push((fi, f, s, 0));
             }
             for &m in &combo {
@@ -157,6 +155,9 @@ fn main() {
     };
     let mut cols: Vec<(String, Vec<(f64, f64)>)> = Vec::new();
     for (f, (name, _)) in FINDERS.iter().enumerate() {
+        if !done.iter().any(|j| j.finder == f) {
+            continue;
+        }
         for (k, m) in marks.iter().enumerate() {
             cols.push((format!("{name}@{m}"), col(f, &|j: &Job| Some(j.v[k]))));
         }
