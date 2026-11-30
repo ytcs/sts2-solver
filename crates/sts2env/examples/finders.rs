@@ -3,14 +3,13 @@
 //! per combo mark. Every reported value is the replay of its line from the root.
 //! `finders <n_fights> <seeds> <marks,..> [combo_marks,..]`; env FIGHTS=i,j,.. (eval indices) restricts the fights,
 //! USE=name,.. restricts the finders, LINES=<dir> writes each won fight's best line as an oracle scenario with a script. Threads from RAYON_NUM_THREADS.
+mod common;
+use common::{eval_fights, mean_se, replayed, write_line};
 use rayon::prelude::*;
-use serde_json::{json, Value};
 use sts2env::exact::finders::{end_kind, find_at, Ends, Finder};
-use sts2env::exact::objective::end_of;
-use sts2env::exact::{Outcome, Price, Root};
-use sts2sim::state::{Stage, PLAYER};
-use sts2sim::types::NO;
-use sts2sim::{Action, Combat};
+use sts2env::exact::Price;
+use sts2sim::state::PLAYER;
+use sts2sim::Action;
 
 const FINDERS: [(&str, Finder); 4] = [
     ("random", Finder::Random),
@@ -22,53 +21,6 @@ const COMBO: Finder = Finder::GeNrpa { explore: 20, level: 2, iters: 32 };
 // Aggregate steps/s on 16 threads measured on these finders (random 2.0M, NRPA 1.5M, Go-Explore 0.9M).
 const RATE: f64 = 1.3e6;
 
-fn replayed(cx: &Combat, line: &[Action], p: &Price) -> (f32, Combat) {
-    let mut c = cx.clone();
-    if line.is_empty() {
-        return (p.loss, c);
-    }
-    for &a in line {
-        assert!(end_of(&c, p).is_none() && c.step(a), "line does not replay");
-    }
-    let e = end_of(&c, p).expect("line ends the fight");
-    (Outcome::of(&c, &Root::of(cx), e).price(p), c)
-}
-
-fn target(c: &Combat, t: u8) -> Result<Value, String> {
-    if t == NO {
-        return Ok(Value::Null);
-    }
-    c.enemies.iter().position(|&e| e == t).map(|i| json!(i)).ok_or_else(|| "ally target".to_string())
-}
-
-/// The oracle script of `line`: picks in the game's option order, one `choose` per decision.
-fn script(cx: &Combat, line: &[Action]) -> Result<Vec<Value>, String> {
-    let mut c = cx.clone();
-    let mut out = Vec::new();
-    let mut open: Option<Vec<u8>> = None;
-    for &a in line {
-        match a {
-            Action::Pick { idx } => {
-                let d = c.decision.as_ref().ok_or("pick without a decision")?;
-                open.get_or_insert_with(Vec::new).push(c.decision_view(d)[idx as usize]);
-            }
-            Action::Confirm => {
-                open.get_or_insert_with(Vec::new);
-            }
-            Action::EndTurn => out.push(json!({"end_turn": true})),
-            Action::PlayCard { hand_pos, target: t } => out.push(json!({"play": {"hand_pos": hand_pos, "target": target(&c, t)?}})),
-            Action::UsePotion { slot, target: t } => out.push(json!({"use_potion": {"slot": slot, "target": target(&c, t)?}})),
-            Action::DiscardPotion { .. } => return Err("potion discard".into()),
-        }
-        let seq = c.decision_seq;
-        assert!(c.step(a));
-        if open.is_some() && (c.stage != Stage::AwaitChoice || c.decision_seq != seq) {
-            out.push(json!({"choose": open.take()}));
-        }
-    }
-    Ok(out)
-}
-
 struct Job {
     fight: usize,
     finder: usize,
@@ -78,13 +30,6 @@ struct Job {
     v: Vec<f32>,
     line: Vec<Action>,
     ends: Ends,
-}
-
-fn mean_se(xs: &[f64]) -> (f64, f64) {
-    let n = xs.len() as f64;
-    let m = xs.iter().sum::<f64>() / n;
-    let var = xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
-    (m, (var / n).sqrt())
 }
 
 fn main() {
@@ -98,21 +43,7 @@ fn main() {
     let use_f = std::env::var("USE").unwrap_or_default();
     let from: usize = std::env::var("FROM").map_or(0, |s| s.parse().unwrap());
     let skip = std::env::var("EXCLUDE").unwrap_or_default();
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/train/eval.json");
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let fights: Vec<(usize, Value, Combat)> = v
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-        .filter(|(i, sj)| (only.is_empty() || only.contains(&(*i as u64))) && *i >= from && (skip.is_empty() || !sj["encounter"].as_str().unwrap_or("").contains(&skip)))
-        .filter_map(|(i, sj)| {
-            let (sc, ex) = sts2diff::convert::scenario_ex(sj).ok()?;
-            sc.validate().ok()?;
-            Some((i, sj.clone(), Combat::try_new_with(&sc, &ex).ok()?))
-        })
-        .take(n)
-        .collect();
+    let fights = eval_fights(n, &only, from, &skip);
     let p = Price::default();
     let mut jobs: Vec<(usize, usize, u64, u64)> = Vec::new();
     for fi in 0..fights.len() {
@@ -237,16 +168,8 @@ fn main() {
         let best = mine.iter().max_by(|a, b| a.v.last().unwrap().total_cmp(b.v.last().unwrap())).unwrap();
         let (bv, end) = replayed(cx, &best.line, &p);
         let write = |name: String, line: &[Action]| {
-            let Some(dir) = &lines_dir else { return };
-            let mut sc = sj.clone();
-            sc.as_object_mut().unwrap().remove("policy");
-            match script(cx, line) {
-                Ok(s) => {
-                    sc["script"] = Value::Array(s);
-                    sc["name"] = json!(name);
-                    std::fs::write(format!("{dir}/{name}.scenario.json"), serde_json::to_string(&sc).unwrap()).unwrap();
-                }
-                Err(e) => println!("{name}: no oracle script ({e})"),
+            if let Some(dir) = &lines_dir {
+                write_line(dir, &name, sj, cx, line);
             }
         };
         if bv > 0.0 {
