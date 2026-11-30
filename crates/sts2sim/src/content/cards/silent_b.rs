@@ -277,6 +277,7 @@ listener!(TheHunt {
         let fatal = cx.all_powers_trigger_fatal(p.target);
         let results = cx.execute_attack(&Attack::from_card(PLAYER, p.card, dmg, Targeting::Single(p.target)));
         if fatal && results.iter().any(|r| r.killed) {
+            cx.run.hunt = cx.run.hunt.saturating_add(1);
             cx.apply_power(ids::power::THE_HUNT_POWER, PLAYER, Dec::ONE, PLAYER, p.card);
         }
         Flow::Done

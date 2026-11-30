@@ -5,7 +5,7 @@ use sts2sim::engine::{with_look_cache, ActionBuf, LookCache, ACTION_SPACE, LOOK_
 use sts2sim::observe::OBS_SIZE;
 use sts2sim::engine::{DamageResult, HKind, HistEntry, HistLog, HIST_CAP};
 use sts2sim::hooks::{CardPlay, Me};
-use sts2sim::state::{ArrowSlot, AutoQueue, Card, Creature, Decision, DecisionSource, History, MonsterState, Orb, PlayAmount, PlayCtx, PlayStep, PlayerState, Potion, PotionCtx, Power, Relic, RemovedPower, Replay, RngSet, Stage, SuspPass};
+use sts2sim::state::{ArrowSlot, AutoQueue, Card, Creature, Decision, DecisionSource, History, MonsterState, Orb, PlayAmount, PlayCtx, PlayStep, PlayerState, Potion, PotionCtx, Power, Relic, RemovedPower, Replay, RngSet, RunGains, Stage, SuspPass};
 use sts2sim::types::Outcome;
 use sts2sim::util::ArrayVec;
 use sts2sim::{Action, Combat, Scenario, ScenarioExtras};
@@ -1358,6 +1358,7 @@ fn state_key(cx: &Combat, clairvoyant: bool, h: &mut Fx) {
         auto_select,
         held_deaths,
         total_floor,
+        run,
     } = cx;
     for c in rng_counters(rng) {
         h.add(c as u32 as u64);
@@ -1571,6 +1572,13 @@ fn state_key(cx: &Combat, clairvoyant: bool, h: &mut Fx) {
     h.add(*deck_upgradable as u64);
     h.add((*deck_upgradable >> 64) as u64);
     h.add(*gold as u32 as u64 | (*total_floor as u32 as u64) << 32);
+    let RunGains { encounter, hunt, grimoire, royalties, heist, merc_stole, fat_escaped, spawned, lost } = run;
+    h.add(*encounter as u64 | (*hunt as u64) << 16 | (*grimoire as u64) << 24 | (*merc_stole as u64) << 32 | (*fat_escaped as u64) << 33);
+    h.add(*royalties as u32 as u64 | (*heist as u32 as u64) << 32);
+    for x in [*spawned, *lost] {
+        h.add(x as u64);
+        h.add((x >> 64) as u64);
+    }
 }
 
 // Canonical form 2: this turn's log entries as a multiset (every reader counts, sums or tests them; `set_affliction`

@@ -61,6 +61,7 @@ impl Combat {
         cr.slot = slot;
         cr.monster = ms;
         self.creatures[cid as usize] = cr;
+        self.run.spawned |= 1u128 << monster_id;
         Some(cid)
     }
 

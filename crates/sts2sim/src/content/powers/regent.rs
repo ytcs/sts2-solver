@@ -303,7 +303,11 @@ listener!(ReflectPower {
     }
 });
 
-listener!(RoyaltiesPower {});
+listener!(RoyaltiesPower {
+    fn after_combat_end(&self, cx: &mut Combat, me: Me) {
+        cx.run.royalties += cx.my_amount(me);
+    }
+});
 
 listener!(OrbitPower {
     fn after_energy_spent(&self, cx: &mut Combat, me: Me, _card: CardIdx, spent: i32) {

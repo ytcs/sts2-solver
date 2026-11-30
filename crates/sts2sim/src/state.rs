@@ -527,6 +527,29 @@ impl History {
     }
 }
 
+/// Run-state effects a fight registers for after it (the game's `CombatRoom` extra rewards and gold-proportion inputs).
+/// Written when the game registers them, so they survive the victory clean-up; paid only on a win.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct RunGains {
+    /// Scenario encounter (Battleworn Dummy version, Gremlin Merc gold rule).
+    pub encounter: u16,
+    /// The Hunt fatal kills: one extra card reward each.
+    pub hunt: u8,
+    /// Forbidden Grimoire: card-removal rewards.
+    pub grimoire: u8,
+    /// Royalties: gold reward.
+    pub royalties: i32,
+    /// Heist: stolen gold returned as a reward when the Fat Gremlin dies.
+    pub heist: i32,
+    /// `GremlinMercNormal.GoldWasStolen` (Surprise moved > 0 stolen gold).
+    pub merc_stole: bool,
+    pub fat_escaped: bool,
+    /// `EncounterModel.SpawnedEnemies`: distinct enemy monster ids ever created (bit = monster id).
+    pub spawned: u128,
+    /// Deck indices of stolen cards carried off by an escaping thief.
+    pub lost: u128,
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct PlayAmount {
     pub uid: u16,
@@ -614,6 +637,7 @@ pub struct Combat {
     pub held_deaths: u16,
     /// `RunState.TotalFloor` (The Tower).
     pub total_floor: i32,
+    pub run: RunGains,
 }
 
 impl Creature {
@@ -751,6 +775,7 @@ impl Clone for Combat {
             auto_select,
             held_deaths,
             total_floor,
+            run,
         } = self;
         *character = src.character;
         *ascension = src.ascension;
@@ -840,6 +865,7 @@ impl Clone for Combat {
         *auto_select = src.auto_select;
         *held_deaths = src.held_deaths;
         *total_floor = src.total_floor;
+        *run = src.run;
     }
 }
 

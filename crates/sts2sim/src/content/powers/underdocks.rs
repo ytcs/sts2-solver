@@ -93,7 +93,13 @@ listener!(RavenousPower {
 });
 
 listener!(ThieveryPower {});
-listener!(HeistPower {});
+listener!(HeistPower {
+    fn before_death(&self, cx: &mut Combat, me: Me, creature: Cid) {
+        if creature == me.owner {
+            cx.run.heist += cx.my_amount(me);
+        }
+    }
+});
 
 listener!(SurprisePower {
     fn after_death(&self, cx: &mut Combat, me: Me, creature: Cid, was_removal_prevented: bool) {
@@ -110,9 +116,14 @@ listener!(SurprisePower {
             }
             v
         };
+        let mut total = 0;
         for &uid in thieves.iter() {
             let stolen = cx.power_idx(me.owner, uid).map_or(0, |i| cx.cr(me.owner).powers[i].aux);
+            total += stolen;
             cx.apply_power(ids::power::HEIST_POWER, fat, Dec::int(stolen as i64), me.owner, NO);
+        }
+        if total > 0 {
+            cx.run.merc_stole = true;
         }
         cx.summon_enemy(ids::monster::SNEAKY_GREMLIN, NO, [0, 0]);
         cx.attach_enemy(fat);

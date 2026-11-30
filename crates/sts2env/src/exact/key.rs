@@ -306,6 +306,7 @@ fn combat(h: &mut H, cx: &Combat) {
         auto_select,
         held_deaths,
         total_floor: _,
+        run,
     } = cx;
     let RngSet { shuffle, combat_card_generation, combat_potion_generation, combat_card_selection, combat_energy_costs, combat_targets, monster_ai, niche, combat_orbs, non_combat_generation } = rs;
     for r in [shuffle, combat_card_generation, combat_potion_generation, combat_card_selection, combat_energy_costs, combat_targets, monster_ai, niche, combat_orbs, non_combat_generation] {
@@ -442,4 +443,11 @@ fn combat(h: &mut H, cx: &Combat) {
     h.u(*end_turn_requested as u64 | (*auto_select as u64) << 1 | (*held_deaths as u64) << 16);
     h.u(*deck_upgradable as u64);
     h.u((*deck_upgradable >> 64) as u64);
+    let RunGains { encounter: _, hunt, grimoire, royalties, heist, merc_stole, fat_escaped, spawned, lost } = run;
+    h.u(*hunt as u64 | (*grimoire as u64) << 8 | (*merc_stole as u64) << 16 | (*fat_escaped as u64) << 17 | (*royalties as u32 as u64) << 32);
+    h.i(*heist as i64);
+    for x in [*spawned, *lost] {
+        h.u(x as u64);
+        h.u((x >> 64) as u64);
+    }
 }

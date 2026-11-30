@@ -379,7 +379,11 @@ listener!(EnfeeblingTouchPower {
     }
 });
 
-listener!(ForbiddenGrimoirePower {});
+listener!(ForbiddenGrimoirePower {
+    fn after_combat_end(&self, cx: &mut Combat, me: Me) {
+        cx.run.grimoire = cx.run.grimoire.saturating_add(cx.my_amount(me).clamp(0, 255) as u8);
+    }
+});
 
 listener!(CacophonyPower {
     fn after_card_drawn(&self, cx: &mut Combat, me: Me, _card: CardIdx, _from_hand_draw: bool) {

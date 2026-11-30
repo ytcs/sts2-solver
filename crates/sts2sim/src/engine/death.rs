@@ -251,6 +251,11 @@ impl Combat {
         self.dislodge_on_escape(c);
         let held = self.cr(c).power_amount(crate::ids::power::SWIPE_POWER).max(0);
         self.cards_escaped = self.cards_escaped.saturating_add(held as u8);
+        let lost = self.cr(c).powers.iter().filter(|p| p.id == crate::ids::power::SWIPE_POWER).map(|p| self.cards[p.aux as usize].deck_idx).filter(|&d| (d as usize) < MAX_DECK).fold(0u128, |m, d| m | 1u128 << d);
+        self.run.lost |= lost;
+        if self.cr(c).monster.id == crate::ids::monster::FAT_GREMLIN {
+            self.run.fat_escaped = true;
+        }
         let all = self.cr(c).powers;
         for p in all.iter() {
             self.record_removed_power(c, p);
@@ -261,5 +266,15 @@ impl Combat {
         content::listener(&me).before_removed_from_room(self, me);
         self.escaped += 1;
         self.detach_creature(c);
+    }
+
+    /// `CombatRoom.GoldProportion` (`EncounterModel.CalculateGoldProportion` at combat end, f32 as the game): the share of a
+    /// monster room's gold reward kept; distinct monster types spawned, escaped creatures counted one each.
+    pub fn gold_share(&self) -> f32 {
+        let r = &self.run;
+        if r.encounter == crate::ids::encounter::GREMLIN_MERC_NORMAL {
+            return if !r.fat_escaped { 1.0 } else if !r.merc_stole { 0.5 } else { 0.0 };
+        }
+        1.0 - self.escaped as f32 / r.spawned.count_ones() as f32
     }
 }

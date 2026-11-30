@@ -261,6 +261,7 @@ impl Combat {
             auto_select,
             held_deaths,
             total_floor,
+            run,
         } = self;
         *character = sc.character;
         *ascension = sc.ascension;
@@ -333,6 +334,7 @@ impl Combat {
         *auto_select = false;
         *held_deaths = 0;
         *total_floor = sc.total_floor;
+        *run = RunGains { encounter: sc.encounter, ..Default::default() };
         *deck_upgradable = sc.deck.iter().enumerate().take(128).fold(0u128, |m, (i, d)| {
             if d.upgrade < content::card_def(d.id).max_upgrade { m | (1u128 << i) } else { m }
         });
@@ -540,6 +542,7 @@ impl Combat {
             auto_select: false,
             held_deaths: 0,
             total_floor: 0,
+            run: RunGains::default(),
             deck_upgradable: 0,
         }
     }
