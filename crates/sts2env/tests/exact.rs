@@ -931,3 +931,14 @@ fn hooked_finder_keeps_forbidden_potions() {
         }
     }
 }
+
+#[test]
+fn ge_win_switches_on_the_win_predicate() {
+    for (name, cx, cap) in scenarios() {
+        let p = Price { turn_cap: cap, ..Price::default() };
+        let never = |_: &Outcome| false;
+        let (h, _) = find_hooked(&cx, Finder::GeWin { explore: 20, level: 2, iters: 32 }, &p, &[20_000], 3, Hook { win: &never, ..Hook::default() });
+        let (g, _) = find_at(&cx, Finder::GoExplore { explore: 20 }, &p, &[20_000], 3);
+        assert_eq!((h[0].value, &h[0].line), (g[0].value, &g[0].line), "{name}: no win on offer = Go-Explore throughout");
+    }
+}
