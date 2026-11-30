@@ -11,3 +11,4 @@ obj/
 runs/
 data/corpus/
 data/expert/
+.claude/worktrees/
