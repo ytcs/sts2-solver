@@ -29,8 +29,8 @@ In: deck, relics, potions, HP, encounter (A10). Out: play maximising the fight o
 - Precision: 32 attempts per deck ~ +-5.3 win points.
 
 ## Line finders (`crates/sts2env/src/exact/`)
-- Outcome vector `exact/objective.rs` `Outcome` (axes: `docs/plan.md` stage 1 step 6), `price` (same terms as `search.rs`), `dominates` (Pareto; death below every survive, Win / Timeout incomparable, relic state equal).
-- Clairvoyant label lines: `finders.rs` (`find_at`; `GeWin` = Go-Explore until a win, then NRPA seeded with it); bake-off `examples/finders.rs` (game seeding, `LINES=dir` writes won / not-won lines as oracle scripts); `tools/oracle_lines.sh DIR` replays those scripts in the oracle and diffs each trace with sts2diff.
+- Outcome vector `exact/objective.rs` `Outcome` (axes: `docs/plan.md` stage 1 step 6), `price` (same terms as `search.rs`), `dominates` (Pareto; death below every survive, Win / Timeout incomparable, relic state equal); `Front` (weak-dominance set of `Point`s: vector, line, steps found; relic-blind view `no_relic_front`).
+- Clairvoyant label lines: `finders.rs` (`find_at`, `find_hooked` with `Hook` = action filter (`potion_mask`) + win predicate (GeWin explores until one, then seeds NRPA with the best); `GeWin` = Go-Explore until a win, then NRPA seeded with it; `Ends.front` = every replayed terminal, non-dominated, with line and steps); bake-off `examples/finders.rs` (game seeding, `LINES=dir` writes won / not-won lines as oracle scripts); `examples/labels.rs` (potions forbidden / free / subsets per (fight, seed), plan gate vs direct GeWin; `LINES=` sampled frontier lines); `tools/oracle_lines.sh DIR` replays those scripts in the oracle and diffs each trace with sts2diff.
 
 ## Performance invariants (a perf change keeps all)
 - **Bit identity.** `bash tools/gate.sh` passes unchanged: `searchprof` and `envprof` checksums, cargo tests `sts2diff/regression`, `sts2sim/{observe,rng_golden,sync}`, `sts2env/lookahead_cache`. A deliberate behaviour change updates the checksum in the same commit. Net-side speedups are bitwise or switchable and adopted after a statistical equivalence check.
