@@ -8,7 +8,7 @@ sum() { grep -o "checksum [0-9a-f]*" | head -1 | cut -d' ' -f2; }
 
 check "search" "$(cargo run --profile fast -q -p sts2env --example searchprof -- data/bench/mix.json 128 8 64 5 32 2>/dev/null | sum)" 321052752032e5b1
 check "search cap" "$(STS2_HP_CAP=1 cargo run --profile fast -q -p sts2env --example searchprof -- data/bench/mix.json 128 8 64 5 32 2>/dev/null | sum)" c65e74bd9c88b63b
-check "search exact" "$(STS2_EXACT=0 cargo run --profile fast -q -p sts2env --example searchprof -- data/bench/mix.json 128 8 64 5 32 2>/dev/null | sum)" 55a3398448420ed8
+check "search exact" "$(STS2_EXACT=0 cargo run --profile fast -q -p sts2env --example searchprof -- data/bench/mix.json 128 8 64 5 32 2>/dev/null | sum)" 7f21b9f58913962a
 check "env" "$(cargo run --profile fast -q -p sts2env --example envprof -- data/train/eval.json 256 100 600 2>/dev/null | sum)" 1d174fa4693a2d7e
 # observation v3 (feature obs_v3: the v2 bytes + a tail; the stub policy hashes the whole row)
 check "search v3" "$(cargo run --profile fast -q -p sts2env --features obs_v3 --example searchprof -- data/bench/mix.json 128 8 64 5 32 2>/dev/null | sum)" 17521de8cbe728e1

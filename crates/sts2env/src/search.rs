@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use sts2sim::engine::{with_look_cache, ActionBuf, LookCache, ACTION_SPACE, LOOK_CACHE_ENTRIES};
 use sts2sim::observe::OBS_SIZE;
-use sts2sim::state::{RngSet, Stage};
+use sts2sim::engine::{DamageResult, HKind, HistEntry, HistLog, HIST_CAP};
+use sts2sim::hooks::{CardPlay, Me};
+use sts2sim::state::{ArrowSlot, AutoQueue, Card, Creature, Decision, DecisionSource, History, MonsterState, Orb, PlayAmount, PlayCtx, PlayStep, PlayerState, Potion, PotionCtx, Power, Relic, RemovedPower, Replay, RngSet, Stage, SuspPass};
 use sts2sim::types::Outcome;
 use sts2sim::util::ArrayVec;
 use sts2sim::{Action, Combat, Scenario, ScenarioExtras};
@@ -513,22 +515,16 @@ fn val_row(out: &Out, cx: &Combat) -> usize {
 }
 
 // Changes whenever a step consumes hidden information: a shared prefix must branch before such a step.
-fn hidden_sig(cx: &Combat) -> (i64, u64) {
-    let r = &cx.rng;
-    let c = r.shuffle.counter as i64
-        + r.combat_card_generation.counter as i64
-        + r.combat_potion_generation.counter as i64
-        + r.combat_card_selection.counter as i64
-        + r.combat_energy_costs.counter as i64
-        + r.combat_targets.counter as i64
-        + r.monster_ai.counter as i64
-        + r.niche.counter as i64
-        + r.combat_orbs.counter as i64;
+fn hidden_sig(cx: &Combat) -> ([i32; 9], u64) {
     let mut h = 0xcbf29ce484222325u64;
     for &x in cx.player.draw.as_slice() {
         h = (h ^ x as u64).wrapping_mul(0x100000001b3);
     }
-    (c, h)
+    (rng_counters(&cx.rng), h)
+}
+
+fn rng_counters(r: &RngSet) -> [i32; 9] {
+    [r.shuffle, r.combat_card_generation, r.combat_potion_generation, r.combat_card_selection, r.combat_energy_costs, r.combat_targets, r.monster_ai, r.niche, r.combat_orbs].map(|x| x.counter)
 }
 
 fn shows_draw_pile(cx: &Combat) -> bool {
@@ -1219,7 +1215,6 @@ struct Exact {
     pending: Vec<(u32, u32, i32, i32, [bool; POT])>,
     root: Vec<(Action, u32)>,
     ks: Vec<u64>,
-    obs: Vec<f32>,
     turn: i32,
     best: usize,
     gain: Option<i32>,
@@ -1240,6 +1235,379 @@ impl Fx {
     fn add(&mut self, x: u64) {
         self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517C_C1B7_2722_0A95);
     }
+}
+
+impl Fx {
+    fn me(&mut self, m: &Me) {
+        let Me { kind, owner, idx, id, amount } = m;
+        self.add(*kind as u64 | (*owner as u64) << 8 | (*idx as u64) << 16 | (*id as u64) << 32);
+        self.add(*amount as u32 as u64);
+    }
+    fn susp(&mut self, s: &SuspPass) {
+        let SuspPass { bit, me, pos, full, rest } = s;
+        self.add(*bit as u64 | (*pos as u64) << 32 | (*full as u64) << 40);
+        self.me(me);
+        self.add(rest.len() as u64);
+        for m in rest.iter() {
+            self.me(m);
+        }
+    }
+    fn dmg(&mut self, d: &DamageResult) {
+        let DamageResult { receiver, unblocked, overkill, killed, blocked, block_broken, fully_blocked, hit } = d;
+        self.add(*receiver as u64 | (*killed as u64) << 8 | (*block_broken as u64) << 9 | (*fully_blocked as u64) << 10 | (*hit as u64) << 16);
+        self.add(*unblocked as u32 as u64 | (*overkill as u32 as u64) << 32);
+        self.add(*blocked as u32 as u64);
+    }
+    fn power(&mut self, p: &Power) {
+        let Power { id, uid, amount, amount_on_turn_start, aux, applier, skip_next_tick } = p;
+        self.add(*id as u64 | (*uid as u64) << 16 | (*applier as u64) << 32 | (*skip_next_tick as u64) << 40);
+        self.add(*amount as u32 as u64 | (*amount_on_turn_start as u32 as u64) << 32);
+        self.add(*aux as u32 as u64);
+    }
+    fn slice<T: Copy + Into<u64>>(&mut self, xs: &[T]) {
+        self.add(xs.len() as u64);
+        for &x in xs {
+            self.add(x.into());
+        }
+    }
+    // Order-free.
+    fn set(&mut self, xs: &[u8]) {
+        let mut t = 0u64;
+        for &x in xs {
+            let mut s = x as u64;
+            t = t.wrapping_add(splitmix(&mut s));
+        }
+        self.add(xs.len() as u64);
+        self.add(t);
+    }
+}
+
+// Every field of the live state that can reach play (stale container slots excluded): equal keys play identically,
+// up to the two canonical forms below. A new field of a destructured struct fails to compile here until it is hashed.
+fn state_key(cx: &Combat, clairvoyant: bool, h: &mut Fx) {
+    let Combat {
+        character,
+        ascension,
+        rng,
+        round,
+        side,
+        in_progress,
+        is_starting,
+        pending_loss,
+        stage,
+        outcome,
+        creatures,
+        allies,
+        enemies,
+        next_power_uid,
+        removed_powers,
+        listen,
+        listen_cards,
+        player,
+        cards,
+        n_cards,
+        hist,
+        play_stack,
+        potion_ctx,
+        decision,
+        choice,
+        hook_ctx,
+        draw_resume,
+        drawing_hand,
+        draw_depth,
+        draw_nosuspend,
+        hook_shuffle,
+        strat_possible,
+        replay,
+        hook_after,
+        turn_cont,
+        susp,
+        draw_pass,
+        enemy_cont,
+        end_turn_resume,
+        missing,
+        overflow,
+        work: _,
+        work_limit: _,
+        hook_depth,
+        step_turns,
+        player_hooks_active,
+        escaped,
+        ran_out_of_time,
+        cards_escaped,
+        extra_turn,
+        dmg_card,
+        dmg_result,
+        attack_results,
+        attack_hit_sizes,
+        attack_unblocked_hits,
+        attack_player_hits,
+        autoplay_stack,
+        hist_log,
+        decision_seq,
+        deck_enchant_inc,
+        deck_upgrade,
+        deck_len,
+        play_serial,
+        gold,
+        act,
+        end_turn_requested,
+        room_type,
+        deck_upgradable,
+        cur_power_card,
+        auto_select,
+        held_deaths,
+        total_floor,
+    } = cx;
+    for c in rng_counters(rng) {
+        h.add(c as u32 as u64);
+    }
+    h.add(rng.non_combat_generation.counter as u32 as u64);
+    h.add(*character as u64 | (*ascension as u64) << 8 | (*side as u64) << 16 | (*in_progress as u64) << 24 | (*is_starting as u64) << 25 | (*pending_loss as u64) << 26 | (*stage as u64) << 28 | (*outcome as u64) << 32 | (*round as u32 as u64) << 40);
+    for (i, c) in creatures.iter().enumerate().filter(|(_, c)| c.active) {
+        let Creature { active: _, side, is_player, is_pet, in_combat, hp, max_hp, block, owner, slot, powers, secondary, is_attacking, monster, pristine } = c;
+        h.add(i as u64 | (*side as u64) << 4 | (*is_player as u64) << 8 | (*is_pet as u64) << 9 | (*in_combat as u64) << 10 | (*secondary as u64) << 11 | (*is_attacking as u64) << 12 | (*owner as u64) << 16 | (*slot as u64) << 24 | (*pristine as u64) << 32);
+        h.add(*hp as u32 as u64 | (*max_hp as u32 as u64) << 32);
+        h.add(*block as u32 as u64 | (powers.len() as u64) << 32);
+        for p in powers.iter() {
+            h.power(p);
+        }
+        let MonsterState { id, cur_state, next_move, performed_first, spawned_this_turn, is_performing, log, log_len, ever_logged, performed_once, performed, stun_follow_up, stunned, stun_performed, stun_move, vars } = monster;
+        h.add(*id as u64 | (*cur_state as u64) << 16 | (*next_move as u64) << 24 | (*performed_first as u64) << 32 | (*spawned_this_turn as u64) << 33 | (*is_performing as u64) << 34 | (*stunned as u64) << 35 | (*stun_performed as u64) << 36 | (*stun_follow_up as u64) << 40 | (*log_len as u64) << 48);
+        h.add(u64::from_le_bytes(*log));
+        h.add(*ever_logged);
+        h.add(*performed_once);
+        h.add(u32::from_le_bytes(*performed) as u64);
+        h.add(stun_move.map_or(0, |f| f as usize as u64));
+        for v in vars {
+            h.add(*v as u32 as u64);
+        }
+    }
+    h.slice(allies.as_slice());
+    h.slice(enemies.as_slice());
+    h.add(*next_power_uid as u64 | (removed_powers.len() as u64) << 16);
+    for r in removed_powers.iter() {
+        let RemovedPower { owner, p } = r;
+        h.add(*owner as u64);
+        h.power(p);
+    }
+    for m in [listen, listen_cards] {
+        for w in m.0 {
+            h.add(w);
+        }
+    }
+    let PlayerState { energy, max_energy, stars, turn_number, phase, hand, draw, discard, exhaust, play, relics, potions, potion_slots, orbs, orb_slots, next_orb_uid, effect_depth, arrows, arrow_seq } = player;
+    h.add(*energy as u32 as u64 | (*max_energy as u32 as u64) << 32);
+    h.add(*stars as u32 as u64 | (*turn_number as u32 as u64) << 32);
+    h.add(*phase as u64 | (*potion_slots as u64) << 8 | (*orb_slots as u64) << 16 | (*next_orb_uid as u64) << 24 | (*effect_depth as u64) << 40 | (*arrow_seq as u64) << 48);
+    h.slice(hand.as_slice());
+    h.slice(draw.as_slice());
+    h.slice(play.as_slice());
+    // Canonical form 1: discard / exhaust order reaches play only as the input order of a hidden-RNG shuffle or pick
+    // (reshuffle, random selections) or as hand order (a label). Kept ordered for a clairvoyant search, where the RNG is real.
+    if clairvoyant {
+        h.slice(discard.as_slice());
+        h.slice(exhaust.as_slice());
+    } else {
+        h.set(discard.as_slice());
+        h.set(exhaust.as_slice());
+    }
+    h.add(relics.len() as u64);
+    for r in relics.iter() {
+        let Relic { id, counter, flags, aux } = r;
+        h.add(*id as u64 | (*flags as u64) << 16 | (*counter as u32 as u64) << 32);
+        h.add(*aux as u32 as u64);
+    }
+    for p in potions {
+        h.add(p.map_or(u64::MAX, |Potion { id }| id as u64));
+    }
+    h.add(orbs.len() as u64);
+    for o in orbs.iter() {
+        let Orb { kind, uid, val } = o;
+        h.add(*kind as u64 | (*uid as u64) << 16 | (*val as u32 as u64) << 32);
+    }
+    h.add(arrows.len() as u64);
+    for a in arrows.iter() {
+        let ArrowSlot { status, impaled, detached, seq } = a;
+        h.add(*status as u64 | (*impaled as u64) << 8 | (*detached as u64) << 16 | (*seq as u64) << 32);
+    }
+    h.add(*n_cards as u64);
+    for k in &cards[..*n_cards as usize] {
+        let Card { id, pile, upgrade, flags, kw_add, kw_remove, kw_out_add, kw_out_remove, enchant, enchant_amount, enchant_status, enchant_aux, affliction, affliction_amount, base_replay, cost_base, x_value, mods, star_mods, counter, dmg_bonus, deck_idx, dupe_of, dampen_saved } = k;
+        h.add(*id as u64 | (*pile as u64) << 16 | (*upgrade as u64) << 24 | (*flags as u64) << 32 | (*kw_add as u64) << 40 | (*kw_remove as u64) << 48 | (*kw_out_add as u64) << 56);
+        h.add(*kw_out_remove as u64 | (*enchant as u64) << 8 | (*enchant_amount as u16 as u64) << 16 | (*enchant_status as u64) << 32 | (*enchant_aux as u16 as u64) << 40);
+        h.add(*affliction as u64 | (*affliction_amount as u16 as u64) << 8 | (*base_replay as u64) << 24 | (*cost_base as u8 as u64) << 32 | (*x_value as u16 as u64) << 40);
+        h.add(*dmg_bonus as u32 as u64 | (counter[0] as u16 as u64) << 32 | (counter[1] as u16 as u64) << 48);
+        h.add(*deck_idx as u64 | (*dupe_of as u64) << 8 | (*dampen_saved as u64) << 16 | (mods.len() as u64) << 24 | (star_mods.len() as u64) << 32);
+        // `CostMod` keeps its bits private: hashed through every accessor.
+        for m in mods.iter().chain(star_mods.iter()) {
+            h.add(m.amount as u8 as u64 | (m.relative() as u64) << 8 | (m.reduce_only() as u64) << 9 | (m.expire() as u64) << 16);
+        }
+    }
+    let History { cards_played_this_turn, attacks_played_this_turn, skills_played_this_turn, cards_exhausted_this_turn, cards_finished_this_turn, attacks_finished_this_turn, skills_finished_this_turn, shivs_finished_this_turn, melody_started_this_turn, finished_cards, play_amounts } = hist;
+    for x in [cards_played_this_turn, attacks_played_this_turn, skills_played_this_turn, cards_exhausted_this_turn, cards_finished_this_turn, attacks_finished_this_turn, skills_finished_this_turn, shivs_finished_this_turn] {
+        h.add(*x as u16 as u64);
+    }
+    h.add(*melody_started_this_turn as u64);
+    for w in finished_cards {
+        h.add(*w);
+    }
+    h.add(play_amounts.len() as u64);
+    for e in play_amounts.iter() {
+        let PlayAmount { uid, card, amount } = e;
+        h.add(*uid as u64 | (*card as u64) << 16 | (*amount as u32 as u64) << 32);
+    }
+    h.add(play_stack.len() as u64);
+    for p in play_stack.iter() {
+        let PlayCtx { play, step, count, result, hook_resume } = p;
+        let CardPlay { serial, card, target, is_auto, play_index, play_count, result_pile, energy_spent, stars_spent, energy_value } = play;
+        h.add(*serial as u64 | (*card as u64) << 16 | (*target as u64) << 24 | (*is_auto as u64) << 32 | (*play_index as u64) << 40 | (*play_count as u64) << 48 | (*result_pile as u64) << 56);
+        h.add(*energy_spent as u32 as u64 | (*stars_spent as u32 as u64) << 32);
+        h.add(*energy_value as u32 as u64);
+        let st = match step {
+            PlayStep::Before => 0,
+            PlayStep::OnPlay(i) => 0x100 | *i as u64,
+            PlayStep::After => 1,
+            PlayStep::AfterHooks => 2,
+        };
+        h.add(st | (*count as u64) << 16 | (result.pile as u64) << 24 | (result.pos as u64) << 32);
+        match hook_resume {
+            Some(s) => h.susp(s),
+            None => h.add(u64::MAX),
+        }
+    }
+    h.add(potion_ctx.map_or(u64::MAX, |PotionCtx { potion, target, phase }| potion as u64 | (target as u64) << 16 | (phase as u64) << 24));
+    match decision {
+        Some(d) => {
+            let Decision { source, min, max, cands, selected, confirm_required, can_skip, purpose } = d;
+            let src = match source {
+                DecisionSource::Hand => 0,
+                DecisionSource::Pile(p) => 0x100 | *p as u64,
+                DecisionSource::Options => 1,
+            };
+            h.add(src | (*min as u64) << 16 | (*max as u64) << 24 | (*confirm_required as u64) << 32 | (*can_skip as u64) << 33 | (*purpose as u64) << 40);
+            h.slice(cands.as_slice());
+            h.slice(selected.as_slice());
+            // Parameter registers: written right before each listener call / prompt answer that reads them, so dead
+            // at AwaitAction (no hook or prompt in flight) and live only under a prompt.
+            h.slice(choice.cards.as_slice());
+            h.add(*dmg_card as u64 | (*attack_unblocked_hits as u64) << 8 | (*attack_player_hits as u64) << 16 | (*cur_power_card as u64) << 24);
+            h.dmg(dmg_result);
+            h.add(attack_results.len() as u64);
+            for d in attack_results.iter() {
+                h.dmg(d);
+            }
+            h.slice(attack_hit_sizes.as_slice());
+        }
+        None => h.add(u64::MAX),
+    }
+    for x in [hook_ctx, hook_after] {
+        match x {
+            Some((m, b)) => {
+                h.me(m);
+                h.add(*b as u64);
+            }
+            None => h.add(u64::MAX),
+        }
+    }
+    h.add(draw_resume.map_or(u64::MAX, |(n, b)| n as u32 as u64 | (b as u64) << 32));
+    h.add(*drawing_hand as u64 | (*draw_depth as u64) << 8 | (*draw_nosuspend as u64) << 16 | (*hook_shuffle as u64) << 24 | (*strat_possible as u64) << 25 | (*turn_cont as u64) << 32 | (*hook_depth as u64) << 40);
+    match replay {
+        Some(r) => {
+            let Replay { s0, action, answers, pos, at_prompt, done, capture } = &**r;
+            state_key(s0, clairvoyant, h);
+            h.add(action.index() as u64 | (*pos as u64) << 16 | (*at_prompt as u64) << 24 | (*done as u64) << 25);
+            h.add(answers.len() as u64);
+            for a in answers.iter() {
+                h.slice(a.as_slice());
+            }
+            match capture {
+                Some(c) => state_key(c, clairvoyant, h),
+                None => h.add(u64::MAX),
+            }
+        }
+        None => h.add(u64::MAX),
+    }
+    h.add(susp.len() as u64);
+    for s in susp.iter() {
+        h.susp(s);
+    }
+    h.add(draw_pass.map_or(u64::MAX, |(c, b)| c as u64 | (b as u64) << 8));
+    match enemy_cont {
+        Some((l, a, b)) => {
+            h.slice(l.as_slice());
+            h.add(*a as u64 | (*b as u64) << 8);
+        }
+        None => h.add(u64::MAX),
+    }
+    match end_turn_resume {
+        Some(m) => h.me(m),
+        None => h.add(u64::MAX),
+    }
+    h.add(missing.map_or(u64::MAX, |(k, i)| k as u64 | (i as u64) << 8));
+    h.add(*overflow as u64 | (*step_turns as u64) << 16 | (*player_hooks_active as u64) << 32 | (*escaped as u64) << 40 | (*ran_out_of_time as u64) << 48 | (*extra_turn as u64) << 49 | (*end_turn_requested as u64) << 50 | (*auto_select as u64) << 51 | (*cards_escaped as u64) << 56);
+    h.add(*act as u64 | (*room_type as u64) << 8 | (*deck_len as u64) << 16 | (*held_deaths as u64) << 32);
+    h.add(autoplay_stack.len() as u64);
+    for q in autoplay_stack.iter() {
+        let AutoQueue { cards, force_exhaust, sly, plain, owner } = q;
+        h.slice(cards.as_slice());
+        h.add(*force_exhaust as u64 | (*sly as u64) << 1 | (*plain as u64) << 2 | (*owner as u8 as u64) << 8);
+    }
+    let HistLog { entries: _, n, total, ethereal_finished, player_hits_taken, generated_by_player, lightning_channeled, sadness_generated_by_player } = hist_log;
+    // Entries before this turn are a prefix shared by every state of one search (append-only; same `n` at the turn start).
+    h.add(*n as u64);
+    h.add(hist_turn_key(cx));
+    for x in total {
+        h.add(*x as u64);
+    }
+    h.add(*ethereal_finished as u64 | (*player_hits_taken as u64) << 16 | (*generated_by_player as u64) << 32 | (*lightning_channeled as u64) << 48);
+    h.add(*sadness_generated_by_player as u64 | (*decision_seq as u64) << 16 | (*play_serial as u64) << 48);
+    let d = *deck_len as usize;
+    for (a, b) in deck_enchant_inc[..d].iter().zip(&deck_upgrade[..d]) {
+        h.add(*a as u64 | (*b as u64) << 8);
+    }
+    h.add(*deck_upgradable as u64);
+    h.add((*deck_upgradable >> 64) as u64);
+    h.add(*gold as u32 as u64 | (*total_floor as u32 as u64) << 32);
+}
+
+// Canonical form 2: this turn's log entries as a multiset (every reader counts, sums or tests them). Play serials
+// (`BlockGained.id`, `CardPlayStarted.val`) are labels read only by equality, with each other and with the running play's:
+// each is hashed as the multiset of its entries.
+fn hist_turn_key(cx: &Combat) -> u64 {
+    let live = (!cx.play_stack.is_empty()).then_some(cx.play_serial);
+    let mut es: ArrayVec<(u32, u64), HIST_CAP> = ArrayVec::new();
+    for e in cx.hist_this_turn_iter() {
+        let HistEntry { kind, side, flags, props, round: _, turn: _, actor, other, card, aux, id, val } = *e;
+        let (serial, id, val) = match kind {
+            HKind::BlockGained => (Some(id), 0, val),
+            HKind::CardPlayStarted => (Some(val as u16), id, 0),
+            _ => (None, id, val),
+        };
+        let mut b = kind as u64 | (side as u64) << 8 | (flags as u64) << 16 | (props as u64) << 24 | (actor as u64) << 32 | (other as u64) << 40 | (card as u64) << 48 | (aux as u64) << 56;
+        let mut b = splitmix(&mut b) ^ (id as u64 | (val as u16 as u64) << 16);
+        let g = match serial {
+            Some(s) if Some(s) != live => s as u32,
+            Some(_) => u32::MAX - 1,
+            None => u32::MAX,
+        };
+        es.push((g, splitmix(&mut b)));
+    }
+    let es = es.as_mut_slice();
+    es.sort_unstable();
+    let mut total = 0u64;
+    let mut i = 0;
+    while i < es.len() {
+        let g = es[i].0;
+        let j = i + es[i..].iter().take_while(|e| e.0 == g).count();
+        let tag = if g >= u32::MAX - 1 { g as u64 } else { es[i..j].iter().fold(0u64, |a, e| a.wrapping_add(e.1)) };
+        for e in &es[i..j] {
+            let mut x = e.1 ^ tag.rotate_left(17);
+            total = total.wrapping_add(splitmix(&mut x));
+        }
+        i = j;
+    }
+    total
 }
 
 fn det_world(ks: &[u64], cx: &mut Combat, cfg: &SearchCfg, d: usize) {
@@ -1360,57 +1728,6 @@ impl Exact {
         self.pool.push(cx);
     }
 
-    fn key(&mut self, cx: &Combat, world: u32) -> u64 {
-        cx.observe_v2(&mut self.obs, None);
-        let mut h = Fx(world as u64);
-        for x in self.obs.iter() {
-            h.add(x.to_bits() as u64);
-        }
-        let (c, d) = hidden_sig(cx);
-        h.add(c as u64);
-        h.add(d);
-        let t = &cx.hist;
-        for x in [t.cards_played_this_turn, t.attacks_played_this_turn, t.skills_played_this_turn, t.cards_exhausted_this_turn, t.cards_finished_this_turn, t.attacks_finished_this_turn, t.skills_finished_this_turn, t.shivs_finished_this_turn] {
-            h.add(x as u16 as u64);
-        }
-        if !cx.player.arrows.is_empty() || t.melody_started_this_turn != 0 {
-            h.add(t.melody_started_this_turn as u64);
-            for a in cx.player.arrows.iter() {
-                h.add(a.status as u64 | (a.impaled as u64) << 16 | (a.detached as u64) << 24 | (a.seq as u64) << 32);
-            }
-        }
-        let mut fin = 0u64;
-        for (w, &bits) in t.finished_cards.iter().enumerate() {
-            let mut b = bits;
-            while b != 0 {
-                let k = &cx.cards[w * 64 + b.trailing_zeros() as usize];
-                b &= b - 1;
-                let mut s = k.id as u64 | (k.pile as u64) << 16 | (k.upgrade as u64) << 24 | (k.enchant as u64) << 32 | (k.flags as u64) << 40;
-                fin = fin.wrapping_add(splitmix(&mut s));
-            }
-        }
-        h.add(fin);
-        for e in t.play_amounts.as_slice() {
-            h.add(e.uid as u64 | (e.card as u64) << 16 | (e.amount as u32 as u64) << 32);
-        }
-        let l = &cx.hist_log;
-        for x in l.total {
-            h.add(x as u64);
-        }
-        h.add(l.ethereal_finished as u64 | (l.player_hits_taken as u64) << 16 | (l.generated_by_player as u64) << 32 | (l.lightning_channeled as u64) << 48);
-        if let Some(dc) = &cx.decision {
-            h.add(0xDEC0 | (dc.min as u64) << 16 | (dc.max as u64) << 24);
-            for &x in dc.selected.as_slice() {
-                h.add(x as u64);
-            }
-            h.add(u64::MAX);
-            for &x in dc.cands.as_slice() {
-                h.add(x as u64);
-            }
-        }
-        h.0
-    }
-
     // None: over the state cap or the depth cap.
     fn add(&mut self, mut cx: Box<Combat>, world: u32, cfg: &SearchCfg, w: &Worth, out: &Out, st: &mut SearchStats) -> Option<u32> {
         if terminal(&cx, 0, u32::MAX, cfg).is_some() || cx.player.turn_number != self.turn {
@@ -1419,7 +1736,9 @@ impl Exact {
             self.pool.push(cx);
             return Some(id);
         }
-        let k = self.key(&cx, world);
+        let mut h = Fx(world as u64);
+        state_key(&cx, cfg.clairvoyant, &mut h);
+        let k = h.0;
         if let Some(&id) = self.index.get(&k) {
             self.pool.push(cx);
             return Some(id);
@@ -1581,7 +1900,6 @@ impl Block {
         let mut s = self.ks.first().copied().unwrap_or(self.rng) ^ EXACT_SALT;
         let dets = cfg.exact.dets.clamp(1, slots(cfg));
         ex.ks.extend((0..dets).map(|_| splitmix(&mut s)));
-        ex.obs.resize(sts2sim::observe::OBS_SIZE_V2, 0.0);
         ex.turn = self.main.player.turn_number;
         ex.best = best;
         ex.gain = self.gain;

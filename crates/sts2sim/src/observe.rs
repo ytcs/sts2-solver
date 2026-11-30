@@ -378,7 +378,7 @@ impl Combat {
         self.observe_impl(out, hand_playable, OBS_VERSION >= 3)
     }
 
-    /// The v2 bytes only (search keys: the same under both builds).
+    /// The v2 bytes only.
     pub fn observe_v2(&self, out: &mut [f32], hand_playable: Option<u16>) -> usize {
         self.observe_impl(out, hand_playable, false)
     }
