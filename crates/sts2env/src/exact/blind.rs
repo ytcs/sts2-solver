@@ -45,6 +45,8 @@ pub struct Decision {
     pub legal: usize,
     /// The best mean value is shared (the enemy-HP tie-break decides).
     pub tie: bool,
+    /// Blind at a replayed prompt: no search (see `decide`).
+    pub replayed: bool,
     pub steps: u64,
 }
 
@@ -64,6 +66,11 @@ pub fn decide(cx: &Combat, root: Root, p: &Price, allow: Option<&dyn Fn(&Combat,
     if k <= 1 {
         return Decision { action: acts.first().copied(), legal: k, ..Decision::default() };
     }
+    // A replayed prompt (`engine/replay.rs`) holds its hidden state in the pre-action snapshot, which cannot be resampled
+    // without changing what is shown: the blind player takes the first action (a visible-only rule).
+    if cfg.blind && cx.replay.is_some() {
+        return Decision { action: Some(acts[0]), legal: k, replayed: true, ..Decision::default() };
+    }
     let budget = (cfg.s / k as u64).max(1);
     let hook = Hook { allow, root: Some(root), ..Hook::default() };
     let (mut val, mut left) = (vec![0f64; k], vec![0f64; k]);
@@ -80,8 +87,8 @@ pub fn decide(cx: &Combat, root: Root, p: &Price, allow: Option<&dyn Fn(&Combat,
             let enemy_hp = |c: &Combat| c.enemies.iter().map(|&m| c.cr(m).hp.max(0)).sum::<i32>();
             let (v, l) = match end_of(&c, p) {
                 Some(e) => (Outcome::of(&c, &root, e).price(p), enemy_hp(&c)),
-                // a pick no ascending completion can finish (the same selection is reachable in order): never chosen
-                None if legal(&c).is_empty() => (p.loss, i32::MAX / 2),
+                // a pick no ascending completion can finish (the same selection is reachable in order): below every end, never chosen
+                None if legal(&c).is_empty() => (f32::NEG_INFINITY, i32::MAX / 2),
                 None => {
                     let (f, ends) = find_hooked(&c, LABEL, p, &[budget], mix(si, 1), hook);
                     steps += budget;
@@ -95,16 +102,17 @@ pub fn decide(cx: &Combat, root: Root, p: &Price, allow: Option<&dyn Fn(&Combat,
     let top = val.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let tied: Vec<usize> = (0..k).filter(|&j| val[j] == top).collect();
     let j = *tied.iter().min_by(|&&a, &&b| left[a].total_cmp(&left[b])).unwrap();
-    Decision { action: Some(acts[j]), legal: k, tie: tied.len() > 1, steps }
+    Decision { action: Some(acts[j]), legal: k, tie: tied.len() > 1, replayed: false, steps }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Played {
     pub line: Vec<Action>,
     pub out: Outcome,
-    /// Decisions with >= 2 legal actions, those settled by the tie-break, finder steps.
+    /// Decisions with >= 2 legal actions, those settled by the tie-break, blind ones at a replayed prompt, finder steps.
     pub decisions: u32,
     pub ties: u32,
+    pub replayed: u32,
     pub steps: u64,
 }
 
@@ -119,6 +127,7 @@ pub fn play(cx: &Combat, p: &Price, allow: Option<&dyn Fn(&Combat, Action) -> bo
         let Some(a) = d.action else { break };
         o.decisions += (d.legal > 1) as u32;
         o.ties += d.tie as u32;
+        o.replayed += d.replayed as u32;
         o.steps += d.steps;
         assert!(c.step(a), "legal action refused");
         o.line.push(a);

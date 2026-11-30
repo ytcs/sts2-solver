@@ -137,7 +137,7 @@ fn main() {
                     }
                     let r = (o.price(&p) as f64, o.end == End::Win);
                     (vec![vec![r]], json!({"value": r.0, "win": r.1, "end": format!("{:?}", o.end), "hp": o.hp, "pots_gone": o.pots_gone(), "len": pl.line.len(),
-                        "decisions": pl.decisions, "ties": pl.ties, "steps": pl.steps}))
+                        "decisions": pl.decisions, "ties": pl.ties, "replayed": pl.replayed, "steps": pl.steps}))
                 }
             };
             let mut rec = rec;

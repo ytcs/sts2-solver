@@ -1019,3 +1019,35 @@ fn dead_end_start_returns_and_is_never_chosen() {
         assert!(r.legal > 1 && r.action != Some(Action::Pick { idx: last }));
     }
 }
+
+#[test]
+fn blind_at_a_replayed_prompt_takes_the_first_action() {
+    use sts2env::exact::blind::{decide, Pimc};
+    // Stratagem's shuffle prompt inside a card's draw cannot pause: the sim replays it (`engine/replay.rs`), and a state
+    // at that prompt cannot be determinized
+    let deck = ["STRATAGEM", "POMMEL_STRIKE", "SHRUG_IT_OFF", "BATTLE_TRANCE", "POMMEL_STRIKE", "SHRUG_IT_OFF", "BURNING_PACT", "STRIKE_IRONCLAD"];
+    let p = Price::default();
+    let mut buf = ActionBuf::new();
+    let mut found = 0;
+    for seed in 0..200u64 {
+        let mut cx = tiny(ironclad(&deck, &[], 40, &format!("rp{seed}")), 300);
+        let root = Root::of(&cx);
+        let mut rng = Rng::new(seed);
+        for _ in 0..60 {
+            if sts2env::exact::objective::end_of(&cx, &p).is_some() {
+                break;
+            }
+            let acts = sts2env::exact::brute::actions(&cx, Enum::Reduced, &mut buf);
+            if cx.replay.is_some() && acts.len() > 1 {
+                let d = decide(&cx, root, &p, None, Pimc { n: 2, s: 400, blind: true }, seed);
+                assert!(d.replayed && d.steps == 0 && d.action == Some(acts[0]));
+                assert!(!decide(&cx, root, &p, None, Pimc { n: 2, s: 400, blind: false }, seed).replayed);
+                found += 1;
+                break;
+            }
+            let Some(&a) = acts.get(rng.next_int(acts.len() as i32) as usize) else { break };
+            assert!(cx.step(a));
+        }
+    }
+    assert!(found > 0, "no replayed prompt reached");
+}

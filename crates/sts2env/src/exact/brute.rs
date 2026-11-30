@@ -14,7 +14,7 @@ pub enum Enum {
     /// Raw minus picks that deselect: a deselect only returns to a state reachable by picking the rest in order (tested), and
     /// its toggle paths are exponential in the selection size.
     Ordered,
-    /// `exact_turn`'s reductions (no `DiscardPotion`, picks in increasing view order, `interchangeable` duplicates dropped).
+    /// `exact_turn`'s reductions (no `DiscardPotion`, picks in increasing view order that can still reach `min`, `interchangeable` duplicates dropped).
     Reduced,
 }
 
@@ -101,7 +101,15 @@ pub fn actions(cx: &Combat, e: Enum, buf: &mut ActionBuf) -> Vec<Action> {
         let selects = |idx: u8| view.as_ref().is_none_or(|(v, d)| v.get(idx as usize).is_some_and(|i| !d.selected.contains(i)));
         return buf.iter().copied().filter(|a| !matches!(a, Action::Pick { idx } if !selects(*idx))).collect();
     }
-    let adds = |idx: u8| view.as_ref().is_none_or(|(v, d)| v.get(idx as usize).is_some_and(|i| d.selected.len() < d.max as usize && d.selected.iter().all(|&s| s < i)));
+    // in increasing order, and leaving enough higher candidates to reach `min` (else a dead end: the selection is reachable in order)
+    let adds = |idx: u8| {
+        view.as_ref().is_none_or(|(v, d)| {
+            v.get(idx as usize).is_some_and(|i| {
+                let need = (d.min as usize).min(v.len()).saturating_sub(d.selected.len() + 1);
+                d.selected.len() < d.max as usize && d.selected.iter().all(|&s| s < i) && v.iter().filter(|&&j| j > i).count() >= need
+            })
+        })
+    };
     let mut acts: Vec<Action> = Vec::new();
     for &a in buf.iter() {
         let skip = match a {
