@@ -49,8 +49,8 @@ listener!(WahCho {
 
 listener!(WahChoKi {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
-        melody_block(cx, p);
         attack_single(cx, p, 1);
+        melody_block(cx, p);
         let n = cx.card_var(p.card, VarKind::Cards);
         cx.draw_cards(n, false);
         Flow::Done
@@ -71,19 +71,33 @@ listener!(WahHammer {
 });
 
 listener!(WahKi {
-    fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
-        let hits = cx.card_var(p.card, VarKind::Repeat);
-        attack_single(cx, p, hits);
-        let e = cx.card_var(p.card, VarKind::Energy);
-        apply_self(cx, p, ids::power::ENERGY_NEXT_TURN_POWER, e);
-        let n = cx.card_var(p.card, VarKind::Cards);
-        apply_self(cx, p, ids::power::DRAW_CARDS_NEXT_TURN_POWER, n);
-        Flow::Done
+    fn on_play(&self, cx: &mut Combat, p: &CardPlay, phase: u8) -> Flow {
+        match phase {
+            0 => {
+                let hits = cx.card_var(p.card, VarKind::Repeat);
+                attack_single(cx, p, hits);
+                match cx.ask_pile(ids::card::WAH_KI, PileType::Discard, 1, 1, |_, _| true) {
+                    Ask::Resolved(cards) => {
+                        if let Some(c) = cards.first() {
+                            cx.move_card(c, PileType::Draw, CardPilePosition::Top);
+                        }
+                        Flow::Done
+                    }
+                    Ask::Pending => Flow::Suspend(1),
+                }
+            }
+            _ => {
+                if let Some(c) = cx.choice.cards.first() {
+                    cx.move_card(c, PileType::Draw, CardPilePosition::Top);
+                }
+                Flow::Done
+            }
+        }
     }
 });
 
 fn melody_cards_in_combat(cx: &Combat, _card: CardIdx, _target: Cid) -> i32 {
-    cx.all_combat_cards().iter().filter(|&&c| cx.card_def(c).tags & tag::MELODY != 0).count() as i32
+    cx.all_combat_cards().iter().filter(|&&c| cx.card_def(c).tags & (tag::CHO | tag::KI) != 0).count() as i32
 }
 
 listener!(WahSymphony {
@@ -286,8 +300,8 @@ listener!(SongPath {
 
 listener!(Tune {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
-        let e = cx.card_var(p.card, VarKind::Energy);
-        apply_self(cx, p, ids::power::TUNE_POWER, e);
+        let n = cx.card_var(p.card, VarKind::Cards);
+        apply_self(cx, p, ids::power::TUNE_POWER, n);
         Flow::Done
     }
 });

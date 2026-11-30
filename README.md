@@ -1,5 +1,5 @@
 # STS2 self-play harness
-Claude plays Slay the Spire 2 (v0.113.1, A10) in the real game: Rust combat simulator + search for combat, run model and calculators for macro, an outer loop for skills and networks. Goal: win the run; tiebreak end HP. Spec `SPEC.md`, plan and live state `docs/plan.md`.
+Claude plays Slay the Spire 2 (v0.114.0, A10) in the real game: Rust combat simulator + search for combat, run model and calculators for macro, an outer loop for skills and networks. Goal: win the run; tiebreak end HP. Spec `SPEC.md`, plan and live state `docs/plan.md`.
 
 ```
 game + mods/AgentBridge :15555  <-  agent daemon :15556 (python -m agent <cmd>)  <-  Claude

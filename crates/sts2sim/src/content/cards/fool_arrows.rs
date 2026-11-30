@@ -2,7 +2,7 @@
 use crate::content::gen_cards::var_name;
 use crate::dec::Dec;
 use crate::defs::VarKind;
-use crate::engine::{calc_extra_with, Ask, Attack, DamageResult, Results, Targeting, DMG_HOOK_CAP};
+use crate::engine::{calc_extra_with, Attack, DamageResult, Results, Targeting, DMG_HOOK_CAP};
 use crate::hooks::*;
 use crate::ids;
 use crate::listener;
@@ -35,31 +35,11 @@ fn dislodge_all_from(cx: &mut Combat, target: Cid, source: CardIdx) {
 }
 
 listener!(ArrowStab {
-    fn on_play(&self, cx: &mut Combat, p: &CardPlay, phase: u8) -> Flow {
-        match phase {
-            0 => {
-                hit(cx, p);
-                if !cx.has_any_arrows() || cx.player.hand.len() >= MAX_HAND {
-                    return Flow::Done;
-                }
-                let shoot = |cx: &Combat, c: CardIdx| cx.card_def(c).tags & tag::SHOOT != 0;
-                match cx.ask_pile(ids::card::ARROW_STAB, PileType::Discard, 1, 1, shoot) {
-                    Ask::Resolved(cards) => {
-                        if let Some(c) = cards.first() {
-                            cx.move_card(c, PileType::Hand, CardPilePosition::Bottom);
-                        }
-                        Flow::Done
-                    }
-                    Ask::Pending => Flow::Suspend(1),
-                }
-            }
-            _ => {
-                if let Some(c) = cx.choice.cards.first() {
-                    cx.move_card(c, PileType::Hand, CardPilePosition::Bottom);
-                }
-                Flow::Done
-            }
-        }
+    fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
+        hit(cx, p);
+        let n = cx.card_power_var(p.card, ids::power::AIM_POWER);
+        apply_self(cx, ids::power::AIM_POWER, n, p);
+        Flow::Done
     }
 });
 
@@ -239,7 +219,7 @@ listener!(RainShot {
     }
 });
 
-listener!(RapidShot {
+listener!(TwinShot {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
         let n = cx.card_var(p.card, VarKind::Repeat);
         let a = shot(cx, p).hits(n);
@@ -249,30 +229,11 @@ listener!(RapidShot {
 });
 
 listener!(Recall {
-    fn on_play(&self, cx: &mut Combat, p: &CardPlay, phase: u8) -> Flow {
-        match phase {
-            0 => {
-                if !cx.is_impaled_by_player(p.target) {
-                    return Flow::Done;
-                }
-                dislodge_all_from(cx, p.target, p.card);
-                match cx.ask_pile(ids::card::RECALL, PileType::Discard, 1, 1, |_, _| true) {
-                    Ask::Resolved(cards) => {
-                        if let Some(c) = cards.first() {
-                            cx.move_card(c, PileType::Draw, CardPilePosition::Top);
-                        }
-                        Flow::Done
-                    }
-                    Ask::Pending => Flow::Suspend(1),
-                }
-            }
-            _ => {
-                if let Some(c) = cx.choice.cards.first() {
-                    cx.move_card(c, PileType::Draw, CardPilePosition::Top);
-                }
-                Flow::Done
-            }
+    fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
+        if cx.is_impaled_by_player(p.target) {
+            dislodge_all_from(cx, p.target, p.card);
         }
+        Flow::Done
     }
 });
 
@@ -306,11 +267,11 @@ listener!(SkyShot {
 listener!(TrickShot {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
         let a = shot(cx, p);
-        cx.shoot_arrow_attack(p.target, &a);
+        if cx.shoot_arrow_attack(p.target, &a) {
+            let n = cx.card_var(p.card, VarKind::Cards);
+            cx.draw_cards(n, false);
+        }
         Flow::Done
-    }
-    fn get_result_location_for_card_play(&self, cx: &Combat, _me: Me, _card: CardIdx, base: CardLocation) -> CardLocation {
-        if base.pile == PileType::Discard && cx.has_any_arrows() { CardLocation { pile: PileType::Hand, ..base } } else { base }
     }
 });
 

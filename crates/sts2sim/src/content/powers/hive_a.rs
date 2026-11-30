@@ -40,11 +40,11 @@ listener!(BurrowedPower {
 });
 
 listener!(HardToKillPower {
-    fn modify_damage_cap(&self, cx: &Combat, me: Me, q: &DmgQ) -> Dec {
-        if q.target != me.owner {
-            return Dec::MAX;
+    fn modify_hp_lost_before_osty_late(&self, cx: &Combat, me: Me, target: Cid, amount: Dec, _props: ValueProp, _dealer: Cid, _card: CardIdx) -> Dec {
+        if target != me.owner || amount.is_zero() {
+            return amount;
         }
-        Dec::int(cx.my_amount(me) as i64)
+        amount.min(Dec::int(cx.my_amount(me) as i64))
     }
 });
 

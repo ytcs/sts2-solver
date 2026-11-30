@@ -78,14 +78,17 @@ impl Combat {
                     teammates.push(t);
                 }
             }
+            let defer = self.cr(c).monster.is_performing || self.cr(c).is_attacking;
             if should_remove && side == Side::Enemy && self.enemies.contains(c) {
-                self.remove_creature_from_combat(c);
+                self.remove_creature_from_combat_defer(c, defer);
             }
             let is_primary = self.is_primary_enemy(c);
-            let removed = self.remove_all_powers_after_death(c);
-            for p in removed.iter() {
-                let me = Me { kind: Kind::Power, owner: c, idx: p.uid, id: p.id, amount: p.amount };
-                content::listener(&me).after_removed(self, me, c);
+            if !defer {
+                let removed = self.remove_all_powers_after_death(c);
+                for p in removed.iter() {
+                    let me = Me { kind: Kind::Power, owner: c, idx: p.uid, id: p.id, amount: p.amount };
+                    content::listener(&me).after_removed(self, me, c);
+                }
             }
             if side == Side::Enemy {
                 if is_primary && !teammates.is_empty() && teammates.iter().all(|&t| !self.is_primary_enemy(t)) {
@@ -99,7 +102,9 @@ impl Combat {
                         self.kill(&[o]);
                     }
                 }
-                self.player_hooks_active = false;
+                if !self.cr(c).is_attacking {
+                    self.player_hooks_active = false;
+                }
             }
         } else {
             assert!(recursion < 10, "Combat is ending, but something is continually preventing the last creature from being killed!");
@@ -180,7 +185,7 @@ impl Combat {
         true
     }
 
-    fn remove_all_powers_after_death(&mut self, c: Cid) -> ArrayVec<Power, MAX_POWERS> {
+    pub(crate) fn remove_all_powers_after_death(&mut self, c: Cid) -> ArrayVec<Power, MAX_POWERS> {
         let mut removed: ArrayVec<Power, MAX_POWERS> = ArrayVec::new();
         let mut kept: ArrayVec<Power, MAX_POWERS> = ArrayVec::new();
         let all = self.cr(c).powers;
@@ -200,11 +205,16 @@ impl Combat {
     }
 
     pub fn remove_creature_from_combat(&mut self, c: Cid) {
+        let defer = self.cr(c).monster.is_performing || self.cr(c).is_attacking;
+        self.remove_creature_from_combat_defer(c, defer);
+    }
+
+    fn remove_creature_from_combat_defer(&mut self, c: Cid, defer: bool) {
         if !self.cr(c).is_player && self.cr(c).side == Side::Enemy {
             let me = Me { kind: Kind::Monster, owner: c, idx: 0, id: self.cr(c).monster.id, amount: 0 };
             content::listener(&me).before_removed_from_room(self, me);
         }
-        if self.cr(c).monster.is_performing {
+        if defer {
             return;
         }
         self.detach_creature(c);

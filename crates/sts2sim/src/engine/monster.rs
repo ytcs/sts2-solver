@@ -369,8 +369,15 @@ impl Combat {
         }
         self.hist_push(crate::engine::HKind::MonsterPerformedMove, c, NO, nm as u16, NO, 0, 0, 0, 0);
         self.creatures[c as usize].monster.is_performing = false;
-        if self.cr(c).is_dead() && self.cr(c).in_combat && self.should_creature_be_removed_after_death(c) {
-            self.detach_creature(c);
+        if self.cr(c).is_dead() {
+            if self.cr(c).in_combat && self.should_creature_be_removed_after_death(c) {
+                self.detach_creature(c);
+            }
+            let removed = self.remove_all_powers_after_death(c);
+            for p in removed.iter() {
+                let me = Me { kind: Kind::Power, owner: c, idx: p.uid, id: p.id, amount: p.amount };
+                content::listener(&me).after_removed(self, me, c);
+            }
         }
     }
 

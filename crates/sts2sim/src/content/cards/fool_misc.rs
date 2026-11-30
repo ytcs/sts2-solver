@@ -80,8 +80,7 @@ listener!(Anguish {
 
 listener!(BlotOutTheSky {
     fn on_play(&self, cx: &mut Combat, _p: &CardPlay, _phase: u8) -> Flow {
-        let pool = cx.character_pool();
-        let got = cx.get_distinct_for_combat(pool, 1, |d| d.tags & tag::SHOOT != 0);
+        let got = cx.get_distinct_for_combat(&crate::content::gen_pools::FOOL, 1, |d| d.tags & tag::SHOOT != 0);
         if let Some(c) = got.first() {
             cx.set_to_free_this_turn(c);
             cx.add_generated_card_by(c, PileType::Hand, CardPilePosition::Bottom, true);
@@ -160,55 +159,42 @@ listener!(Enrapture {
 });
 
 listener!(Florescence {
-    fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
-        let mut list: crate::util::ArrayVec<CardIdx, MAX_CARDS> = crate::util::ArrayVec::new();
-        for &c in cx.all_cards().iter() {
-            if cx.card_def(c).tags & tag::SHOOT != 0 && cx.card_pile_type(c) != PileType::Exhaust {
-                list.push(c);
-            }
-        }
-        for &c in list.iter() {
-            cx.exhaust_card(c, false);
-        }
-        if let Some(shot) = cx.new_card(ids::card::THE_SHOT, 0) {
-            if upgraded(cx, p.card) {
-                cx.upgrade_in_combat(shot);
-            }
-            let k = &mut cx.cards[shot as usize];
-            k.counter[0] = k.counter[0].saturating_add(list.len() as i16);
-            cx.add_generated_card_by(shot, PileType::Hand, CardPilePosition::Bottom, true);
+    fn on_play(&self, cx: &mut Combat, p: &CardPlay, phase: u8) -> Flow {
+        let picked = match phase {
+            0 => match cx.ask_hand(ids::card::FLORESCENCE, 1, 1, |_, _| true) {
+                Ask::Resolved(cards) => cards.first(),
+                Ask::Pending => return Flow::Suspend(1),
+            },
+            _ => cx.choice.cards.first(),
+        };
+        if let Some(c) = picked {
+            let up = upgraded(cx, p.card) as u8;
+            cx.transform_cards(&[c], &[Some((ids::card::THE_SHOT, up))]);
         }
         Flow::Done
     }
 });
 
-// counter[0] = `CardsExhaustedByFlorescence`.
-fn the_shot_mult(cx: &Combat, c: CardIdx, _t: Cid) -> i32 {
-    cx.cards[c as usize].counter[0] as i32
-}
-
 listener!(TheShot {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
-        cx.shoot_arrow_attack(p.target, &Attack::from_card_calc(PLAYER, p.card, Targeting::Single(p.target), the_shot_mult).from_arrow());
+        let dmg = cx.card_var(p.card, VarKind::Damage);
+        cx.shoot_arrow_attack(p.target, &Attack::from_card(PLAYER, p.card, dmg, Targeting::Single(p.target)).from_arrow());
         Flow::Done
-    }
-    fn calculated_damage(&self, cx: &Combat, card: CardIdx, target: Cid) -> Option<Dec> {
-        Some(calc_damage(cx, card, the_shot_mult(cx, card, target)))
     }
 });
 
 listener!(Growth {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
-        let list = sadness_in_hand(cx);
-        for &c in list.iter() {
-            cx.exhaust_card(c, false);
+        let b = cx.card_var(p.card, VarKind::Block);
+        cx.gain_block(PLAYER, Dec::int(b as i64), ValueProp::MOVE, p.card);
+        let mut list = sadness_in_hand(cx);
+        if !list.is_empty() {
+            cx.stable_shuffle_selection(list.as_mut_slice());
+            if let Some(clone) = cx.clone_card(p.card) {
+                cx.transform_card_into(list[0], clone);
+            }
         }
-        let extra = cx.card_var(p.card, VarKind::CalcExtra);
-        apply_self(cx, p, ids::power::STRETCH_POWER, extra * list.len() as i32);
         Flow::Done
-    }
-    fn calculated_value(&self, cx: &Combat, card: CardIdx, _target: Cid) -> Option<Dec> {
-        Some(crate::engine::calc_extra_with(cx, card, sadness_in_hand(cx).len() as i32))
     }
 });
 
@@ -280,11 +266,19 @@ listener!(MourningBlow {
 
 listener!(MythicForm {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
-        if let Some(uid) = apply_self(cx, p, ids::power::MYTHIC_FORM_POWER, 1) {
-            if upgraded(cx, p.card) {
-                let a = cx.power_aux(PLAYER, uid);
-                cx.set_power_aux(PLAYER, uid, a + 1);
-            }
+        apply_self(cx, p, ids::power::MYTHIC_FORM_POWER, 1);
+        Flow::Done
+    }
+});
+
+listener!(Optimism {
+    fn on_play(&self, cx: &mut Combat, _p: &CardPlay, _phase: u8) -> Flow {
+        let list = sadness_in_hand(cx);
+        for &c in list.iter() {
+            cx.exhaust_card(c, false);
+        }
+        if !list.is_empty() {
+            cx.draw_cards(list.len() as i32, false);
         }
         Flow::Done
     }
@@ -297,7 +291,9 @@ listener!(PunchOfJoy {
         let mut list = sadness_in_hand(cx);
         if !list.is_empty() {
             cx.stable_shuffle_selection(list.as_mut_slice());
-            cx.transform_cards(&list.as_slice()[..1], &[Some((ids::card::JOY, 0))]);
+            let n = (cx.card_var(p.card, VarKind::Cards).max(0) as usize).min(list.len());
+            let repl = [Some((ids::card::JOY, 0u8)); MAX_HAND];
+            cx.transform_cards(&list.as_slice()[..n], &repl[..n]);
         }
         Flow::Done
     }
@@ -351,12 +347,32 @@ listener!(SorrowfulStrike {
 
 listener!(Timber {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
+        let mut ctx_attack = Attack::from_card(PLAYER, p.card, 0, Targeting::AllOpponents);
+        ctx_attack.hits = 0;
+        cx.dispatch_g(hookbit::before_attack, |cx, me, l| l.before_attack(cx, me, &ctx_attack));
+        let mut hit_results: crate::util::ArrayVec<crate::engine::DamageResult, 16> = crate::util::ArrayVec::new();
+        let mut hit_sizes: crate::util::ArrayVec<u8, 2> = crate::util::ArrayVec::new();
         let dmg = cx.card_var(p.card, VarKind::Damage);
-        let r = single(cx, p, dmg);
-        if r.iter().any(|x| x.killed) {
-            let d = cx.card_named_var(p.card, var_name::ON_KILL_DAMAGE);
-            cx.execute_attack(&Attack::from_card(PLAYER, p.card, d, Targeting::AllOpponents));
+        let r = cx.damage(&[p.target], Dec::int(dmg as i64), ValueProp::MOVE, PLAYER, p.card);
+        ctx_attack.hits += 1;
+        for x in r.iter().take(16) {
+            hit_results.push(*x);
         }
+        hit_sizes.push(r.len() as u8);
+        if r.iter().any(|x| x.killed) {
+            let targets = cx.hittable_enemies();
+            let d = cx.card_named_var(p.card, var_name::ON_KILL_DAMAGE);
+            let r2 = cx.damage(targets.as_slice(), Dec::int(d as i64), ValueProp::MOVE, PLAYER, p.card);
+            ctx_attack.hits += 1;
+            for x in r2.iter() {
+                if hit_results.len() < 16 {
+                    hit_results.push(*x);
+                }
+            }
+            hit_sizes.push(r2.len() as u8);
+        }
+        cx.set_attack_results(hit_results.as_slice(), hit_sizes.as_slice());
+        cx.dispatch_g(hookbit::after_attack, |cx, me, l| l.after_attack(cx, me, &ctx_attack));
         Flow::Done
     }
 });
@@ -365,7 +381,8 @@ listener!(Vitriol {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
         let w = cx.card_power_var(p.card, ids::power::WEAK_POWER);
         cx.apply_power(ids::power::WEAK_POWER, p.target, Dec::int(w as i64), PLAYER, p.card);
-        add_sadness(cx, 1);
+        let n = cx.card_var(p.card, VarKind::Cards);
+        add_sadness(cx, n);
         Flow::Done
     }
 });

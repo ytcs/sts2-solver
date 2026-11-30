@@ -56,12 +56,6 @@ fn claim_of(card: CardIdx) -> i32 {
 
 // aux = claimed attack (card + 1, 0x8000 sourceless), as AimPower's `commandToModify`.
 listener!(QuietusPower {
-    fn after_arrow_shot(&self, cx: &mut Combat, me: Me, arrow: u8, source: CardIdx) {
-        if arrow == NO || source == NO || me.owner != PLAYER {
-            return;
-        }
-        cx.set_arrow_destroy_after_impaled(arrow, true);
-    }
     fn before_attack(&self, cx: &mut Combat, me: Me, attack: &Attack) {
         if attack.dealer != me.owner || !powered_arrow(attack.props) || cx.my_aux(me) != 0 {
             return;

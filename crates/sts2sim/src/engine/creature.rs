@@ -37,11 +37,31 @@ impl Combat {
         &mut self.creatures[c as usize]
     }
 
+    pub fn damage_block_dry(&self, c: Cid, amount: Dec, props: ValueProp) -> Dec {
+        let cr = self.cr(c);
+        if props.unblockable() { Dec::ZERO } else { Dec::int(cr.block() as i64).min(amount) }
+    }
+
     pub fn damage_block_internal(&mut self, c: Cid, amount: Dec, props: ValueProp) -> Dec {
         let cr = self.cr_mut(c);
         let blocked = if props.unblockable() { Dec::ZERO } else { Dec::int(cr.block() as i64).min(amount) };
         cr.set_block(cr.block() - blocked.trunc());
         blocked
+    }
+
+    pub fn lose_hp_dry(&self, c: Cid, amount: Dec) -> DamageResult {
+        let cr = self.cr(c);
+        let before = cr.hp();
+        let killed = before > 0 && amount >= Dec::int(before as i64);
+        let n = amount.max(Dec::ZERO).min(Dec::int(MAX_STAT as i64)).trunc();
+        let after = (before - n).max(0);
+        DamageResult {
+            receiver: c,
+            unblocked: before - after,
+            overkill: if killed { (n - before).max(0) } else { 0 },
+            killed,
+            ..Default::default()
+        }
     }
 
     pub fn lose_hp_internal(&mut self, c: Cid, amount: Dec) -> DamageResult {
@@ -63,6 +83,13 @@ impl Combat {
         let cr = self.cr_mut(c);
         let v = (Dec::int(cr.block() as i64) + amount).min(Dec::int(MAX_STAT as i64));
         cr.set_block(v.trunc());
+    }
+
+    pub fn set_max_hp_internal(&mut self, c: Cid, amount: Dec) {
+        let n = amount.max(Dec::ZERO).min(Dec::int(MAX_STAT as i64)).trunc();
+        let cr = self.cr_mut(c);
+        cr.max_hp = n;
+        cr.set_hp(cr.hp().min(n));
     }
 
     pub fn set_current_hp_internal(&mut self, c: Cid, amount: Dec) {

@@ -177,12 +177,6 @@ listener!(EnragePower {
 });
 
 listener!(PainfulStabsPower {
-    fn should_power_be_removed_after_owner_death(&self, _cx: &Combat, _me: Me) -> bool {
-        false
-    }
-    fn should_creature_be_removed_from_combat_after_death(&self, _cx: &Combat, me: Me, creature: Cid) -> bool {
-        creature != me.owner
-    }
     fn after_attack(&self, cx: &mut Combat, me: Me, attack: &crate::engine::Attack) {
         if attack.dealer != me.owner || cx.cr(attack.dealer).side == Side::Player || !attack.props.is_powered() {
             return;

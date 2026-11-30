@@ -218,14 +218,18 @@ listener!(JossPaper {
 });
 
 listener!(HappyFlower {
-    fn after_side_turn_start(&self, cx: &mut Combat, me: Me, side: Side) {
+    fn before_side_turn_start(&self, cx: &mut Combat, me: Me, side: Side) {
         if side == Side::Player {
             let t = g::happy_flower::TURNS;
             let r = cx.rel_mut(me);
             r.counter = (r.counter + 1) % t;
-            if r.counter == 0 {
-                cx.gain_energy(g::happy_flower::ENERGY);
-            }
+            r.set_flag(0, r.counter == 0);
+        }
+    }
+    fn after_player_turn_start_early(&self, cx: &mut Combat, me: Me) {
+        if cx.rel(me).flag(0) {
+            cx.rel_mut(me).set_flag(0, false);
+            cx.gain_energy(g::happy_flower::ENERGY);
         }
     }
     fn meta_props(&self) -> &'static [PropDef] {
@@ -237,14 +241,18 @@ listener!(HappyFlower {
 });
 
 listener!(FakeHappyFlower {
-    fn after_side_turn_start(&self, cx: &mut Combat, me: Me, side: Side) {
+    fn before_side_turn_start(&self, cx: &mut Combat, me: Me, side: Side) {
         if side == Side::Player {
             let t = g::fake_happy_flower::TURNS;
             let r = cx.rel_mut(me);
             r.counter = (r.counter + 1) % t;
-            if r.counter == 0 {
-                cx.gain_energy(g::fake_happy_flower::ENERGY);
-            }
+            r.set_flag(0, r.counter == 0);
+        }
+    }
+    fn after_player_turn_start_early(&self, cx: &mut Combat, me: Me) {
+        if cx.rel(me).flag(0) {
+            cx.rel_mut(me).set_flag(0, false);
+            cx.gain_energy(g::fake_happy_flower::ENERGY);
         }
     }
     fn meta_props(&self) -> &'static [PropDef] {

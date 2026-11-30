@@ -120,7 +120,6 @@ pub enum ArrowStatus {
     #[default]
     Retrieved,
     Away,
-    Destroyed,
 }
 
 /// `ArrowSlot`. The `ImpaledPower` arrow lists live here: an arrow is in the list of the Impaled instance on
@@ -129,7 +128,6 @@ pub enum ArrowStatus {
 #[derive(Clone, Copy, Debug)]
 pub struct ArrowSlot {
     pub status: ArrowStatus,
-    pub destroy_after_impaled: bool,
     pub impaled: Cid,
     pub detached: bool,
     pub seq: u16,
@@ -137,7 +135,7 @@ pub struct ArrowSlot {
 
 impl Default for ArrowSlot {
     fn default() -> Self {
-        ArrowSlot { status: ArrowStatus::Retrieved, destroy_after_impaled: false, impaled: NO, detached: false, seq: 0 }
+        ArrowSlot { status: ArrowStatus::Retrieved, impaled: NO, detached: false, seq: 0 }
     }
 }
 
@@ -218,6 +216,7 @@ pub struct Creature {
     pub slot: u8,
     pub powers: ArrayVec<Power, MAX_POWERS>,
     pub secondary: bool,
+    pub is_attacking: bool,
     pub monster: MonsterState,
     pub pristine: u8,
 }
@@ -240,6 +239,7 @@ impl Default for Creature {
             slot: NO,
             powers: ArrayVec::new(),
             secondary: false,
+            is_attacking: false,
             monster: MonsterState::default(),
             pristine: 0,
         }
@@ -495,9 +495,8 @@ pub struct History {
     pub attacks_finished_this_turn: i16,
     pub skills_finished_this_turn: i16,
     pub shivs_finished_this_turn: i16,
-    /// `MelodyCmd`: song tags (`tag::WAH | CHO | KI`) among this turn's finished plays, and the count of finished plays with any.
-    pub melody_finished_this_turn: u16,
-    pub melody_cards_finished_this_turn: i16,
+    /// `MelodyCmd`: song tags (`tag::WAH | CHO | KI`) among this turn's started plays.
+    pub melody_started_this_turn: u16,
     pub finished_cards: [u64; MAX_CARDS.div_ceil(64)],
     pub play_amounts: ArrayVec<PlayAmount, 32>,
 }
@@ -617,7 +616,7 @@ pub struct Combat {
 impl Creature {
     #[inline]
     pub fn copy_from(&mut self, src: &Creature) {
-        let Creature { active, side, is_player, is_pet, in_combat, hp, max_hp, block, owner, slot, powers, secondary, monster, pristine } = self;
+        let Creature { active, side, is_player, is_pet, in_combat, hp, max_hp, block, owner, slot, powers, secondary, is_attacking, monster, pristine } = self;
         *active = src.active;
         *side = src.side;
         *is_player = src.is_player;
@@ -630,6 +629,7 @@ impl Creature {
         *slot = src.slot;
         powers.copy_from(&src.powers);
         *secondary = src.secondary;
+        *is_attacking = src.is_attacking;
         *monster = src.monster;
         *pristine = src.pristine;
     }

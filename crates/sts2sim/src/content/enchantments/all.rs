@@ -198,8 +198,12 @@ listener!(SoulsPower {
 listener!(Sown {
     fn on_play_enchantment(&self, cx: &mut Combat, me: Me, _play: &CardPlay) {
         if cx.cards[me.idx as usize].enchant_status == 0 {
-            cx.cards[me.idx as usize].enchant_status = 1;
             cx.gain_energy(me.amount);
+        }
+    }
+    fn after_card_played(&self, cx: &mut Combat, me: Me, play: &CardPlay) {
+        if play.card as u16 == me.idx {
+            cx.cards[me.idx as usize].enchant_status = 1;
         }
     }
 });
@@ -223,8 +227,12 @@ listener!(Steady {
 listener!(Swift {
     fn on_play_enchantment(&self, cx: &mut Combat, me: Me, _play: &CardPlay) {
         if cx.cards[me.idx as usize].enchant_status == 0 {
-            cx.cards[me.idx as usize].enchant_status = 1;
             cx.draw_cards(me.amount, false);
+        }
+    }
+    fn after_card_played(&self, cx: &mut Combat, me: Me, play: &CardPlay) {
+        if play.card as u16 == me.idx {
+            cx.cards[me.idx as usize].enchant_status = 1;
         }
     }
 });

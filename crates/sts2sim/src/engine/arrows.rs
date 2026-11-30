@@ -95,11 +95,6 @@ impl Combat {
         best.map(|(_, i)| i)
     }
 
-    /// `ArrowSlot.DestroyAfterImpaled = v` (Quietus).
-    pub fn set_arrow_destroy_after_impaled(&mut self, arrow: u8, v: bool) {
-        self.player.arrows[arrow as usize].destroy_after_impaled = v;
-    }
-
     /// `CardPile.Add`: a Shoot card entering a combat pile gives a character without arrows its first slot.
     #[inline]
     pub(crate) fn note_card_added_to_pile(&mut self, c: CardIdx) {
@@ -153,6 +148,11 @@ impl Combat {
     // `hook_source`: the attack-command overload passes no card to `AfterArrowImpaled`.
     fn impale_inner(&mut self, target: Cid, arrow: u8, source: CardIdx, hook_source: CardIdx, action: impl FnOnce(&mut Combat)) {
         if self.cr(target).is_dead() {
+            let a = &mut self.player.arrows[arrow as usize];
+            debug_assert!(a.status == ArrowStatus::Away, "RetrieveArrow on a {:?} arrow", a.status);
+            if a.status == ArrowStatus::Away {
+                a.status = ArrowStatus::Retrieved;
+            }
             return;
         }
         action(self);
@@ -169,17 +169,7 @@ impl Combat {
         let puid = uid.unwrap_or(DETACHED);
         self.dispatch_g(hookbit::after_arrow_impaled, |cx, me, l| l.after_arrow_impaled(cx, me, target, puid, arrow, hook_source));
         let a = self.player.arrows[arrow as usize];
-        if a.destroy_after_impaled {
-            if a.status != ArrowStatus::Destroyed {
-                if self.cr(target).is_alive() && a.impaled == target && a.detached == uid.is_none() {
-                    self.player.arrows[arrow as usize].impaled = NO;
-                    if let Some(u) = uid {
-                        self.remove_impaled_if_no_arrows(target, u);
-                    }
-                }
-                self.player.arrows[arrow as usize].status = ArrowStatus::Destroyed;
-            }
-        } else if self.cr(target).is_dead() && a.impaled == target && a.detached == uid.is_none() {
+        if self.cr(target).is_dead() && a.impaled == target && a.detached == uid.is_none() {
             self.dislodge_first(target, uid, source);
         }
     }
@@ -202,24 +192,19 @@ impl Combat {
         }
     }
 
-    /// `ArrowCmd.DislodgeArrow(combatState, impaledArrow, context, source)`: `RemoveFirstArrow`; a Quietus arrow is
-    /// destroyed, any other runs `AfterArrowDislodged` and is retrieved.
+    /// `ArrowCmd.DislodgeArrow(combatState, impaledArrow, context, source)`: `RemoveFirstArrow`, runs
+    /// `AfterArrowDislodged`, and retrieves the arrow.
     pub(crate) fn dislodge_first(&mut self, target: Cid, uid: Option<u16>, source: CardIdx) {
         let Some(arrow) = self.first_impaled_arrow(target, uid.is_none()) else { return };
         let a = &mut self.player.arrows[arrow as usize];
         a.impaled = NO;
         a.detached = false;
-        if a.destroy_after_impaled {
-            a.status = ArrowStatus::Destroyed;
-            return;
-        }
         let puid = uid.unwrap_or(DETACHED);
         self.dispatch_g(hookbit::after_arrow_dislodged, |cx, me, l| l.after_arrow_dislodged(cx, me, target, puid, arrow, source));
         let a = &mut self.player.arrows[arrow as usize];
         debug_assert!(a.status == ArrowStatus::Away, "RetrieveArrow on a {:?} arrow", a.status);
         if a.status == ArrowStatus::Away {
             a.status = ArrowStatus::Retrieved;
-            a.destroy_after_impaled = false;
         }
     }
 
@@ -237,20 +222,15 @@ impl Combat {
         }
     }
 
-    /// `MelodyCmd.PlayedThisTurn(player, tag)` (`tag::WAH`, `CHO` or `KI`): a finished play this turn carried it.
+    /// `MelodyCmd.PlayedThisTurn(player, tag)` (`tag::WAH`, `CHO` or `KI`): a started play this turn carried it.
     pub fn melody_played_this_turn(&self, t: u16) -> bool {
         debug_assert!(t == tag::WAH || t == tag::CHO || t == tag::KI, "not a song tag");
-        self.hist.melody_finished_this_turn & t != 0
+        self.hist.melody_started_this_turn & t != 0
     }
 
-    /// `MelodyCmd.MelodiesThisTurn`: distinct song tags among this turn's finished plays.
+    /// `MelodyCmd.MelodiesThisTurn`: distinct song tags among this turn's started plays.
     pub fn melodies_this_turn(&self) -> i32 {
-        (self.hist.melody_finished_this_turn & tag::MELODY).count_ones() as i32
-    }
-
-    /// `MelodyCmd.MelodyCardsPlayedThisTurn`: finished plays with any song tag.
-    pub fn melody_cards_played_this_turn(&self) -> i32 {
-        self.hist.melody_cards_finished_this_turn as i32
+        (self.hist.melody_started_this_turn & tag::MELODY).count_ones() as i32
     }
 
     /// `MelodyCmd.IsFirstPlayThisTurn(cardPlay, tag)`: `play` is this turn's first started play with the tag.

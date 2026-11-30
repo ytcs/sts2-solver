@@ -214,7 +214,6 @@ pub fn snapshot(cx: &Combat) -> Value {
                             json!(match a.status {
                                 ArrowStatus::Retrieved => "Retrieved",
                                 ArrowStatus::Away => "Away",
-                                ArrowStatus::Destroyed => "Destroyed",
                             })
                         })
                         .collect(),
@@ -224,8 +223,7 @@ pub fn snapshot(cx: &Combat) -> Value {
         if cx.character == character::FOOL {
             o.insert(
                 "melody".into(),
-                json!({"wah": cx.melody_played_this_turn(tag::WAH), "cho": cx.melody_played_this_turn(tag::CHO), "ki": cx.melody_played_this_turn(tag::KI),
-                       "cards": cx.melody_cards_played_this_turn()}),
+                json!({"wah": cx.melody_played_this_turn(tag::WAH), "cho": cx.melody_played_this_turn(tag::CHO), "ki": cx.melody_played_this_turn(tag::KI)}),
             );
         }
         o.insert("hand".into(), pile(cx, &cx.player.hand, true));

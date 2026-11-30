@@ -2,7 +2,7 @@
 use crate::defs::*;
 use crate::types::*;
 
-pub static POWER_DEFS: [PowerDef; 304] = [
+pub static POWER_DEFS: [PowerDef; 303] = [
     PowerDef::new(PowerType::Buff),
     PowerDef::new(PowerType::Buff),
     PowerDef::new(PowerType::Buff).single(),
@@ -108,7 +108,6 @@ pub static POWER_DEFS: [PowerDef; 304] = [
     PowerDef::new(PowerType::Buff),
     PowerDef::new(PowerType::Buff),
     PowerDef::new(PowerType::Debuff),
-    PowerDef::new(PowerType::Buff),
     PowerDef::new(PowerType::Buff),
     PowerDef::new(PowerType::Buff),
     PowerDef::new(PowerType::Buff),

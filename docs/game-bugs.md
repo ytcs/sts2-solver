@@ -16,3 +16,10 @@ Found while porting the game bit-exactly (v0.111.0; not re-checked on v0.113.1).
 **Reproduce:** any `RandomBranchState` with non-integer or several weights when the draw lands just below the total.
 **Fix:** return the last positive-weight branch after the loop, or walk in double.
 **Simulator:** returns the last positive-weight branch (`crates/sts2sim/src/engine/monster.rs`).
+
+## 3. Turn loop dies: Entropy transforms while the combat is ending
+**Effect:** `Log.Error` "turn loop died while its combat is in progress"; the fight is stuck until the room is restarted. Seen on v0.114.0.
+**Reproduce:** Entropy in play; a player turn-start effect kills the last enemy (Mayhem auto-play, orbs, Smokestack), then Entropy's `AfterPlayerTurnStart` transforms in the same pass. Fuzz scenario: Defect vs TEST_SUBJECT_BOSS, round 20 (`tools/fuzz_gen_mix.py --seed w2act2 --act 2 --fool-w 40`, scenario 2987).
+**Cause:** `CardCmd.Transform(IEnumerable<CardTransformation>, ...)` returns an empty array when `CombatManager.IsEnding`; `TransformToRandom` calls `.First()` on it and throws `InvalidOperationException`.
+**Fix:** `FirstOrDefault()` in `TransformToRandom` (callers already handle a missing result), or skip Entropy when the combat is ending.
+**Simulator:** Entropy transforming while ending trips the loop guard: scored as a loss, like 1.

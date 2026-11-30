@@ -277,6 +277,10 @@ impl Combat {
                     self.dispatch_g(hookbit::before_card_played, |cx, me, l| l.before_card_played(cx, me, &p));
                     self.hist_card_play_started(&p);
                     self.hist.cards_played_this_turn += 1;
+                    let start_tags = self.card_def(c).tags;
+                    if start_tags & tag::MELODY != 0 {
+                        self.hist.melody_started_this_turn |= start_tags & tag::MELODY;
+                    }
                     match self.card_def(c).ctype {
                         CardType::Attack => self.hist.attacks_played_this_turn += 1,
                         CardType::Skill => self.hist.skills_played_this_turn += 1,
@@ -335,10 +339,6 @@ impl Combat {
                     let tags = self.card_def(c).tags;
                     if tags & tag::SHIV != 0 {
                         self.hist.shivs_finished_this_turn += 1;
-                    }
-                    if tags & tag::MELODY != 0 {
-                        self.hist.melody_finished_this_turn |= tags & tag::MELODY;
-                        self.hist.melody_cards_finished_this_turn += 1;
                     }
                     if ethereal != 0 {
                         crate::engine::history::bump(&mut self.hist_log.ethereal_finished);

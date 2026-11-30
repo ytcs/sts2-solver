@@ -188,7 +188,7 @@ impl Combat {
         }
         let mut sly: ArrayVec<CardIdx, MAX_HAND> = ArrayVec::new();
         for &c in cards {
-            if self.is_sly_this_turn(c) {
+            if self.card_pile_type(c) == PileType::Hand && self.is_sly_this_turn(c) {
                 sly.push(c);
             }
             self.move_card(c, PileType::Discard, CardPilePosition::Bottom);
@@ -315,5 +315,23 @@ impl Combat {
             self.cards[o as usize].flags |= cflag::REMOVED;
         }
         out
+    }
+
+    pub fn transform_card_into(&mut self, orig: CardIdx, replacement: CardIdx) {
+        if self.is_ending() {
+            return;
+        }
+        let pt = self.card_pile_type(orig);
+        let idx = self.pile(pt).iter().position(|&x| x == orig).unwrap_or(0);
+        self.pile_mut(pt).remove_value(orig);
+        let at = idx.min(self.pile(pt).len());
+        self.pile_mut(pt).insert(at, replacement);
+        self.cards[replacement as usize].pile = pt as u8;
+        self.hist_card_generated(replacement, true);
+        self.dispatch_g(hookbit::after_card_entered_combat, |cx, me, l| l.after_card_entered_combat(cx, me, replacement));
+        self.fire_card_changed_piles(replacement, pt);
+        self.dispatch_g(hookbit::after_card_generated_for_combat, |cx, me, l| l.after_card_generated_for_combat(cx, me, replacement, true));
+        self.cards[orig as usize].pile = PileType::None as u8;
+        self.cards[orig as usize].flags |= cflag::REMOVED;
     }
 }

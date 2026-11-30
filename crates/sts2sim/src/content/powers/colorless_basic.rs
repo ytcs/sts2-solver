@@ -236,6 +236,11 @@ listener!(MayhemPower {
 });
 
 fn entropy_transform(cx: &mut Combat, cards: &[CardIdx]) {
+    // game bug 3 (`docs/game-bugs.md`): `TransformToRandom` throws while ending and the fight soft-locks; scored as a loss
+    if cx.is_ending() && !cards.is_empty() {
+        cx.trip_loop();
+        return;
+    }
     for &c in cards {
         cx.transform_cards(&[c], &[None]);
     }

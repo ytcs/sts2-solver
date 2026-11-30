@@ -265,10 +265,13 @@ listener!(UnmovablePower {
         }
         let serial = cx.play_serial;
         let in_play = q.card != NO;
-        let n = cx.hist_count_this_turn(HKind::BlockGained, |e| {
-            e.flags & 1 != 0 && ValueProp(e.props).has(ValueProp::MOVE) && !(in_play && e.id == serial)
-        }) as i32;
-        if n >= cx.my_amount(me) { Dec::ONE } else { Dec::int(2) }
+        let mut seen: crate::util::ArrayVec<u16, 64> = crate::util::ArrayVec::new();
+        for e in cx.hist_this_turn_iter() {
+            if e.kind == HKind::BlockGained && e.flags & 1 != 0 && ValueProp(e.props).has(ValueProp::MOVE) && !(in_play && e.id == serial) && !seen.contains(e.id) {
+                seen.push(e.id);
+            }
+        }
+        if seen.len() as i32 >= cx.my_amount(me) { Dec::ONE } else { Dec::int(2) }
     }
 });
 

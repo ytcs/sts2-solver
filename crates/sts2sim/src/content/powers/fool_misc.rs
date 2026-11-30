@@ -93,17 +93,15 @@ listener!(HiddenRootsPower {
     }
 });
 
-// aux = `DynamicVars["Upgraded"]` (upgraded Mythic Form plays).
 listener!(MythicFormPower {
     fn before_hand_draw(&self, cx: &mut Combat, me: Me) {
         if me.owner != PLAYER {
             return;
         }
-        let upgraded = aux(cx, &me);
         let mut i = 0;
         while i < amount(cx, &me) {
             let id = cx.random_tarot();
-            add_to_hand(cx, id, (i < upgraded) as u8);
+            add_to_hand(cx, id, 0);
             i += 1;
         }
     }

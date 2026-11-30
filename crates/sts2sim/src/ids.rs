@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 pub mod card {
-    pub const COUNT: usize = 717;
+    pub const COUNT: usize = 718;
     /// ModelId entry strings (e.g. `STRIKE_IRONCLAD`), indexed by id.
     pub static NAMES: [&str; COUNT] = [
         "ABRASIVE",
@@ -437,6 +437,7 @@ pub mod card {
         "OMNISLICE",
         "ONE_FOR_ALL",
         "ONE_TWO_PUNCH",
+        "OPTIMISM",
         "ORBIT",
         "OUTBREAK",
         "OUTMANEUVER",
@@ -492,7 +493,6 @@ pub mod card {
         "RAIN_SHOT",
         "RALLY",
         "RAMPAGE",
-        "RAPID_SHOT",
         "RATTLE",
         "REANIMATE",
         "REAP",
@@ -674,6 +674,7 @@ pub mod card {
         "TUNE",
         "TURBO",
         "TUTOR",
+        "TWIN_SHOT",
         "TWIN_STRIKE",
         "TYRANNY",
         "ULTIMATE_DEFEND",
@@ -1157,6 +1158,7 @@ pub mod card {
         "Omnislice",
         "OneForAll",
         "OneTwoPunch",
+        "Optimism",
         "Orbit",
         "Outbreak",
         "Outmaneuver",
@@ -1212,7 +1214,6 @@ pub mod card {
         "RainShot",
         "Rally",
         "Rampage",
-        "RapidShot",
         "Rattle",
         "Reanimate",
         "Reap",
@@ -1394,6 +1395,7 @@ pub mod card {
         "Tune",
         "Turbo",
         "Tutor",
+        "TwinShot",
         "TwinStrike",
         "Tyranny",
         "UltimateDefend",
@@ -1875,62 +1877,62 @@ pub mod card {
     pub const OMNISLICE: u16 = 428;
     pub const ONE_FOR_ALL: u16 = 429;
     pub const ONE_TWO_PUNCH: u16 = 430;
-    pub const ORBIT: u16 = 431;
-    pub const OUTBREAK: u16 = 432;
-    pub const OUTMANEUVER: u16 = 433;
-    pub const OUTRAGE: u16 = 434;
-    pub const OVERCLOCK: u16 = 435;
-    pub const PACTS_END: u16 = 436;
-    pub const PAGESTORM: u16 = 437;
-    pub const PALE_BLUE_DOT: u16 = 438;
-    pub const PANACHE: u16 = 439;
-    pub const PANIC_BUTTON: u16 = 440;
-    pub const PARRY: u16 = 441;
-    pub const PARSE: u16 = 442;
-    pub const PARTICLE_WALL: u16 = 443;
-    pub const PATTER: u16 = 444;
-    pub const PECK: u16 = 445;
-    pub const PERFECTED_STRIKE: u16 = 446;
-    pub const PHANTOM_BLADES: u16 = 447;
-    pub const PHOTON_CUT: u16 = 448;
-    pub const PIERCING_WAIL: u16 = 449;
-    pub const PILLAGE: u16 = 450;
-    pub const PILLAR_OF_CREATION: u16 = 451;
-    pub const PINPOINT: u16 = 452;
-    pub const PLOT: u16 = 453;
-    pub const POISONED_STAB: u16 = 454;
-    pub const POKE: u16 = 455;
-    pub const POMMEL_STRIKE: u16 = 456;
-    pub const POOR_SLEEP: u16 = 457;
-    pub const POUNCE: u16 = 458;
-    pub const PRECISE_CUT: u16 = 459;
-    pub const PREDATOR: u16 = 460;
-    pub const PREPARED: u16 = 461;
-    pub const PREP_TIME: u16 = 462;
-    pub const PRIMAL_FORCE: u16 = 463;
-    pub const PRODUCTION: u16 = 464;
-    pub const PROLONG: u16 = 465;
-    pub const PROPHESIZE: u16 = 466;
-    pub const PROTECTOR: u16 = 467;
-    pub const PROWESS: u16 = 468;
-    pub const PULL_AGGRO: u16 = 469;
-    pub const PULL_FROM_BELOW: u16 = 470;
-    pub const PUNCH_OF_JOY: u16 = 471;
-    pub const PURITY: u16 = 472;
-    pub const PUTREFY: u16 = 473;
-    pub const PYRE: u16 = 474;
-    pub const QUADCAST: u16 = 475;
-    pub const QUASAR: u16 = 476;
-    pub const QUICK_SHOT: u16 = 477;
-    pub const QUIETUS: u16 = 478;
-    pub const QUIVER: u16 = 479;
-    pub const RADIATE: u16 = 480;
-    pub const RAGE: u16 = 481;
-    pub const RAINBOW: u16 = 482;
-    pub const RAIN_SHOT: u16 = 483;
-    pub const RALLY: u16 = 484;
-    pub const RAMPAGE: u16 = 485;
-    pub const RAPID_SHOT: u16 = 486;
+    pub const OPTIMISM: u16 = 431;
+    pub const ORBIT: u16 = 432;
+    pub const OUTBREAK: u16 = 433;
+    pub const OUTMANEUVER: u16 = 434;
+    pub const OUTRAGE: u16 = 435;
+    pub const OVERCLOCK: u16 = 436;
+    pub const PACTS_END: u16 = 437;
+    pub const PAGESTORM: u16 = 438;
+    pub const PALE_BLUE_DOT: u16 = 439;
+    pub const PANACHE: u16 = 440;
+    pub const PANIC_BUTTON: u16 = 441;
+    pub const PARRY: u16 = 442;
+    pub const PARSE: u16 = 443;
+    pub const PARTICLE_WALL: u16 = 444;
+    pub const PATTER: u16 = 445;
+    pub const PECK: u16 = 446;
+    pub const PERFECTED_STRIKE: u16 = 447;
+    pub const PHANTOM_BLADES: u16 = 448;
+    pub const PHOTON_CUT: u16 = 449;
+    pub const PIERCING_WAIL: u16 = 450;
+    pub const PILLAGE: u16 = 451;
+    pub const PILLAR_OF_CREATION: u16 = 452;
+    pub const PINPOINT: u16 = 453;
+    pub const PLOT: u16 = 454;
+    pub const POISONED_STAB: u16 = 455;
+    pub const POKE: u16 = 456;
+    pub const POMMEL_STRIKE: u16 = 457;
+    pub const POOR_SLEEP: u16 = 458;
+    pub const POUNCE: u16 = 459;
+    pub const PRECISE_CUT: u16 = 460;
+    pub const PREDATOR: u16 = 461;
+    pub const PREPARED: u16 = 462;
+    pub const PREP_TIME: u16 = 463;
+    pub const PRIMAL_FORCE: u16 = 464;
+    pub const PRODUCTION: u16 = 465;
+    pub const PROLONG: u16 = 466;
+    pub const PROPHESIZE: u16 = 467;
+    pub const PROTECTOR: u16 = 468;
+    pub const PROWESS: u16 = 469;
+    pub const PULL_AGGRO: u16 = 470;
+    pub const PULL_FROM_BELOW: u16 = 471;
+    pub const PUNCH_OF_JOY: u16 = 472;
+    pub const PURITY: u16 = 473;
+    pub const PUTREFY: u16 = 474;
+    pub const PYRE: u16 = 475;
+    pub const QUADCAST: u16 = 476;
+    pub const QUASAR: u16 = 477;
+    pub const QUICK_SHOT: u16 = 478;
+    pub const QUIETUS: u16 = 479;
+    pub const QUIVER: u16 = 480;
+    pub const RADIATE: u16 = 481;
+    pub const RAGE: u16 = 482;
+    pub const RAINBOW: u16 = 483;
+    pub const RAIN_SHOT: u16 = 484;
+    pub const RALLY: u16 = 485;
+    pub const RAMPAGE: u16 = 486;
     pub const RATTLE: u16 = 487;
     pub const REANIMATE: u16 = 488;
     pub const REAP: u16 = 489;
@@ -2112,59 +2114,60 @@ pub mod card {
     pub const TUNE: u16 = 665;
     pub const TURBO: u16 = 666;
     pub const TUTOR: u16 = 667;
-    pub const TWIN_STRIKE: u16 = 668;
-    pub const TYRANNY: u16 = 669;
-    pub const ULTIMATE_DEFEND: u16 = 670;
-    pub const ULTIMATE_STRIKE: u16 = 671;
-    pub const UNDEATH: u16 = 672;
-    pub const UNDERWORLD: u16 = 673;
-    pub const UNLEASH: u16 = 674;
-    pub const UNMOVABLE: u16 = 675;
-    pub const UNRELENTING: u16 = 676;
-    pub const UNTOUCHABLE: u16 = 677;
-    pub const UPPERCUT: u16 = 678;
-    pub const UPROAR: u16 = 679;
-    pub const UPROOT: u16 = 680;
-    pub const UP_MY_SLEEVE: u16 = 681;
-    pub const VEILPIERCER: u16 = 682;
-    pub const VENERATE: u16 = 683;
-    pub const VICIOUS: u16 = 684;
-    pub const VIOLENT_CHORD: u16 = 685;
-    pub const VITRIOL: u16 = 686;
-    pub const VOID: u16 = 687;
-    pub const VOID_FORM: u16 = 688;
-    pub const VOLLEY: u16 = 689;
-    pub const VOLTAIC: u16 = 690;
-    pub const WAH_BLAST: u16 = 691;
-    pub const WAH_CHO: u16 = 692;
-    pub const WAH_CHO_KI: u16 = 693;
-    pub const WAH_HAMMER: u16 = 694;
-    pub const WAH_KI: u16 = 695;
-    pub const WAH_SWEEP: u16 = 696;
-    pub const WAH_SYMPHONY: u16 = 697;
-    pub const WAH_TOUCH: u16 = 698;
-    pub const WASTE_AWAY: u16 = 699;
-    pub const WELL_LAID_PLANS: u16 = 700;
-    pub const WHEEL_OF_FORTUNE: u16 = 701;
-    pub const WHIRLWIND: u16 = 702;
-    pub const WHISTLE: u16 = 703;
-    pub const WHISTLING_ARROWS: u16 = 704;
-    pub const WHITE_NOISE: u16 = 705;
-    pub const WISH: u16 = 706;
-    pub const WISP: u16 = 707;
-    pub const WITHER: u16 = 708;
-    pub const WOUND: u16 = 709;
-    pub const WRAITH_FORM: u16 = 710;
-    pub const WREST: u16 = 711;
-    pub const WRITHE: u16 = 712;
-    pub const WROUGHT_IN_WAR: u16 = 713;
-    pub const YAH: u16 = 714;
-    pub const YOGA: u16 = 715;
-    pub const ZAP: u16 = 716;
+    pub const TWIN_SHOT: u16 = 668;
+    pub const TWIN_STRIKE: u16 = 669;
+    pub const TYRANNY: u16 = 670;
+    pub const ULTIMATE_DEFEND: u16 = 671;
+    pub const ULTIMATE_STRIKE: u16 = 672;
+    pub const UNDEATH: u16 = 673;
+    pub const UNDERWORLD: u16 = 674;
+    pub const UNLEASH: u16 = 675;
+    pub const UNMOVABLE: u16 = 676;
+    pub const UNRELENTING: u16 = 677;
+    pub const UNTOUCHABLE: u16 = 678;
+    pub const UPPERCUT: u16 = 679;
+    pub const UPROAR: u16 = 680;
+    pub const UPROOT: u16 = 681;
+    pub const UP_MY_SLEEVE: u16 = 682;
+    pub const VEILPIERCER: u16 = 683;
+    pub const VENERATE: u16 = 684;
+    pub const VICIOUS: u16 = 685;
+    pub const VIOLENT_CHORD: u16 = 686;
+    pub const VITRIOL: u16 = 687;
+    pub const VOID: u16 = 688;
+    pub const VOID_FORM: u16 = 689;
+    pub const VOLLEY: u16 = 690;
+    pub const VOLTAIC: u16 = 691;
+    pub const WAH_BLAST: u16 = 692;
+    pub const WAH_CHO: u16 = 693;
+    pub const WAH_CHO_KI: u16 = 694;
+    pub const WAH_HAMMER: u16 = 695;
+    pub const WAH_KI: u16 = 696;
+    pub const WAH_SWEEP: u16 = 697;
+    pub const WAH_SYMPHONY: u16 = 698;
+    pub const WAH_TOUCH: u16 = 699;
+    pub const WASTE_AWAY: u16 = 700;
+    pub const WELL_LAID_PLANS: u16 = 701;
+    pub const WHEEL_OF_FORTUNE: u16 = 702;
+    pub const WHIRLWIND: u16 = 703;
+    pub const WHISTLE: u16 = 704;
+    pub const WHISTLING_ARROWS: u16 = 705;
+    pub const WHITE_NOISE: u16 = 706;
+    pub const WISH: u16 = 707;
+    pub const WISP: u16 = 708;
+    pub const WITHER: u16 = 709;
+    pub const WOUND: u16 = 710;
+    pub const WRAITH_FORM: u16 = 711;
+    pub const WREST: u16 = 712;
+    pub const WRITHE: u16 = 713;
+    pub const WROUGHT_IN_WAR: u16 = 714;
+    pub const YAH: u16 = 715;
+    pub const YOGA: u16 = 716;
+    pub const ZAP: u16 = 717;
 }
 
 pub mod power {
-    pub const COUNT: usize = 304;
+    pub const COUNT: usize = 303;
     /// ModelId entry strings (e.g. `STRIKE_IRONCLAD`), indexed by id.
     pub static NAMES: [&str; COUNT] = [
         "ACCELERANT_POWER",
@@ -2273,7 +2276,6 @@ pub mod power {
         "FOREGONE_CONCLUSION_POWER",
         "FRAIL_POWER",
         "FREE_ATTACK_POWER",
-        "FREE_CARD_POWER",
         "FREE_POWER_POWER",
         "FREE_SKILL_POWER",
         "FRIENDSHIP_POWER",
@@ -2580,7 +2582,6 @@ pub mod power {
         "ForegoneConclusionPower",
         "FrailPower",
         "FreeAttackPower",
-        "FreeCardPower",
         "FreePowerPower",
         "FreeSkillPower",
         "FriendshipPower",
@@ -2885,204 +2886,203 @@ pub mod power {
     pub const FOREGONE_CONCLUSION_POWER: u16 = 103;
     pub const FRAIL_POWER: u16 = 104;
     pub const FREE_ATTACK_POWER: u16 = 105;
-    pub const FREE_CARD_POWER: u16 = 106;
-    pub const FREE_POWER_POWER: u16 = 107;
-    pub const FREE_SKILL_POWER: u16 = 108;
-    pub const FRIENDSHIP_POWER: u16 = 109;
-    pub const FURNACE_POWER: u16 = 110;
-    pub const GALVANIC_POWER: u16 = 111;
-    pub const GENESIS_POWER: u16 = 112;
-    pub const GIGANTIFICATION_POWER: u16 = 113;
-    pub const GOD_BYRD_POWER: u16 = 114;
-    pub const GRAVITY_POWER: u16 = 115;
-    pub const GUARDED_POWER: u16 = 116;
-    pub const HAILSTORM_POWER: u16 = 117;
-    pub const HAMMER_TIME_POWER: u16 = 118;
-    pub const HANG_POWER: u16 = 119;
-    pub const HARDENED_SHELL_POWER: u16 = 120;
-    pub const HARD_TO_KILL_POWER: u16 = 121;
-    pub const HATCH_POWER: u16 = 122;
-    pub const HAUNT_POWER: u16 = 123;
-    pub const HEIST_POWER: u16 = 124;
-    pub const HELICAL_DART_POWER: u16 = 125;
-    pub const HELLO_WORLD_POWER: u16 = 126;
-    pub const HELLRAISER_POWER: u16 = 127;
-    pub const HEX_POWER: u16 = 128;
-    pub const HIBERNATE_POWER: u16 = 129;
-    pub const HIDDEN_ROOTS_POWER: u16 = 130;
-    pub const HIGH_VOLTAGE_POWER: u16 = 131;
-    pub const HONING_POWER: u16 = 132;
-    pub const HOTFIX_POWER: u16 = 133;
-    pub const HYPERBEAM_FOCUS_DOWN_POWER: u16 = 134;
-    pub const ILLUSION_POWER: u16 = 135;
-    pub const IMBALANCED_POWER: u16 = 136;
-    pub const IMITATION_LEARNING_POWER: u16 = 137;
-    pub const IMPALED_POWER: u16 = 138;
-    pub const IMPROVEMENT_POWER: u16 = 139;
-    pub const INFERNO_POWER: u16 = 140;
-    pub const INFESTED_POWER: u16 = 141;
-    pub const INFINITE_BLADES_POWER: u16 = 142;
-    pub const INSATIABLE_DOMINION_POWER: u16 = 143;
-    pub const INTANGIBLE_POWER: u16 = 144;
-    pub const INTERCEPT_POWER: u16 = 145;
-    pub const ITERATION_POWER: u16 = 146;
-    pub const JUGGERNAUT_POWER: u16 = 147;
-    pub const JUGGLING_POWER: u16 = 148;
-    pub const KI_VERSE_POWER: u16 = 149;
-    pub const KNOCKDOWN_POWER: u16 = 150;
-    pub const LAGAVULIN_MATRIARCH_DOMINION_POWER: u16 = 151;
-    pub const LEADERSHIP_POWER: u16 = 152;
-    pub const LETHALITY_POWER: u16 = 153;
-    pub const LIGHTNING_ROD_POWER: u16 = 154;
-    pub const LOOP_POWER: u16 = 155;
-    pub const LOST_LUTE_POWER: u16 = 156;
-    pub const LULLABY_POWER: u16 = 157;
-    pub const MACHINE_LEARNING_POWER: u16 = 158;
-    pub const MAGIC_BOMB_POWER: u16 = 159;
-    pub const MANGLE_POWER: u16 = 160;
-    pub const MASTER_PLANNER_POWER: u16 = 161;
-    pub const MAYHEM_POWER: u16 = 162;
-    pub const MIND_ROT_POWER: u16 = 163;
-    pub const MINION_POWER: u16 = 164;
-    pub const MONARCHS_GAZE_POWER: u16 = 165;
-    pub const MONARCHS_GAZE_STRENGTH_DOWN_POWER: u16 = 166;
-    pub const MONOLOGUE_POWER: u16 = 167;
-    pub const MOTIF_POWER: u16 = 168;
-    pub const MYTHIC_FORM_POWER: u16 = 169;
-    pub const NECRO_MASTERY_POWER: u16 = 170;
-    pub const NEMESIS_POWER: u16 = 171;
-    pub const NEUROSURGE_POWER: u16 = 172;
-    pub const NIGHTMARE_POWER: u16 = 173;
-    pub const NOSTALGIA_POWER: u16 = 174;
-    pub const NOXIOUS_FUMES_POWER: u16 = 175;
-    pub const NO_BLOCK_POWER: u16 = 176;
-    pub const NO_DRAW_POWER: u16 = 177;
-    pub const NO_ENERGY_GAIN_POWER: u16 = 178;
-    pub const OBLIVION_POWER: u16 = 179;
-    pub const ONE_FOR_ALL_POWER: u16 = 180;
-    pub const ONE_TWO_PUNCH_POWER: u16 = 181;
-    pub const ORBIT_POWER: u16 = 182;
-    pub const PAGESTORM_POWER: u16 = 183;
-    pub const PAINFUL_STABS_POWER: u16 = 184;
-    pub const PALE_BLUE_DOT_POWER: u16 = 185;
-    pub const PANACHE_POWER: u16 = 186;
-    pub const PAPER_CUTS_POWER: u16 = 187;
-    pub const PARRY_POWER: u16 = 188;
-    pub const PERSONAL_HIVE_POWER: u16 = 189;
-    pub const PHANTOM_BLADES_POWER: u16 = 190;
-    pub const PIERCING_WAIL_POWER: u16 = 191;
-    pub const PILLAR_OF_CREATION_POWER: u16 = 192;
-    pub const PLATING_POWER: u16 = 193;
-    pub const PLOW_POWER: u16 = 194;
-    pub const POISON_POWER: u16 = 195;
-    pub const POSSESS_SPEED_POWER: u16 = 196;
-    pub const POSSESS_STRENGTH_POWER: u16 = 197;
-    pub const PREP_TIME_POWER: u16 = 198;
-    pub const PYRE_POWER: u16 = 199;
-    pub const QUIETUS_POWER: u16 = 200;
-    pub const RADIANCE_POWER: u16 = 201;
-    pub const RAGE_POWER: u16 = 202;
-    pub const RAMPART_POWER: u16 = 203;
-    pub const RAVENOUS_POWER: u16 = 204;
-    pub const REAPER_FORM_POWER: u16 = 205;
-    pub const REATTACH_POWER: u16 = 206;
-    pub const REBOUND_POWER: u16 = 207;
-    pub const REFLECT_POWER: u16 = 208;
-    pub const REGEN_POWER: u16 = 209;
-    pub const REPTILE_TRINKET_POWER: u16 = 210;
-    pub const RETAIN_HAND_POWER: u16 = 211;
-    pub const RINGING_POWER: u16 = 212;
-    pub const RITUAL_POWER: u16 = 213;
-    pub const ROLLING_BOULDER_POWER: u16 = 214;
-    pub const ROYALTIES_POWER: u16 = 215;
-    pub const RUPTURE_POWER: u16 = 216;
-    pub const SANDPIT_POWER: u16 = 217;
-    pub const SEEKING_EDGE_POWER: u16 = 218;
-    pub const SELF_FORMING_CLAY_POWER: u16 = 219;
-    pub const SENTRY_MODE_POWER: u16 = 220;
-    pub const SERPENT_FORM_POWER: u16 = 221;
-    pub const SERRATED_ARROWS_POWER: u16 = 222;
-    pub const SETUP_STRIKE_POWER: u16 = 223;
-    pub const SHACKLING_POTION_POWER: u16 = 224;
-    pub const SHADOWMELD_POWER: u16 = 225;
-    pub const SHADOW_STEP_POWER: u16 = 226;
-    pub const SHOW_OFF_POWER: u16 = 227;
-    pub const SHRIEK_POWER: u16 = 228;
-    pub const SHRINK_POWER: u16 = 229;
-    pub const SHROUD_POWER: u16 = 230;
-    pub const SIC_EM_POWER: u16 = 231;
-    pub const SIGNAL_BOOST_POWER: u16 = 232;
-    pub const SIMPLETON_POWER: u16 = 233;
-    pub const SKITTISH_POWER: u16 = 234;
-    pub const SLEIGHT_OF_FLESH_POWER: u16 = 235;
-    pub const SLIPPERY_POWER: u16 = 236;
-    pub const SLOTH_POWER: u16 = 237;
-    pub const SLOW_POWER: u16 = 238;
-    pub const SLUMBER_POWER: u16 = 239;
-    pub const SMOGGY_POWER: u16 = 240;
-    pub const SMOKESTACK_POWER: u16 = 241;
-    pub const SNEAKY_POWER: u16 = 242;
-    pub const SOAR_POWER: u16 = 243;
-    pub const SONG_PATH_POWER: u16 = 244;
-    pub const SOULBOUND_POWER: u16 = 245;
-    pub const SPECTRUM_SHIFT_POWER: u16 = 246;
-    pub const SPEEDSTER_POWER: u16 = 247;
-    pub const SPEED_POTION_POWER: u16 = 248;
-    pub const SPINNER_POWER: u16 = 249;
-    pub const SPIRIT_OF_ASH_POWER: u16 = 250;
-    pub const STAMPEDE_POWER: u16 = 251;
-    pub const STAR_NEXT_TURN_POWER: u16 = 252;
-    pub const STEAM_ERUPTION_POWER: u16 = 253;
-    pub const STOCK_POWER: u16 = 254;
-    pub const STORM_POWER: u16 = 255;
-    pub const STRANGLE_POWER: u16 = 256;
-    pub const STRATAGEM_POWER: u16 = 257;
-    pub const STRENGTH_POWER: u16 = 258;
-    pub const STRETCH_POWER: u16 = 259;
-    pub const SUBROUTINE_POWER: u16 = 260;
-    pub const SUCK_POWER: u16 = 261;
-    pub const SUMMON_NEXT_TURN_POWER: u16 = 262;
-    pub const SURPRISE_POWER: u16 = 263;
-    pub const SURROUNDED_POWER: u16 = 264;
-    pub const SWIPE_POWER: u16 = 265;
-    pub const SWORD_SAGE_POWER: u16 = 266;
-    pub const SYNCHRONIZE_POWER: u16 = 267;
-    pub const TAG_TEAM_POWER: u16 = 268;
-    pub const TAINTED_POWER: u16 = 269;
-    pub const TANGLED_POWER: u16 = 270;
-    pub const TANK_POWER: u16 = 271;
-    pub const TENDER_POWER: u16 = 272;
-    pub const TERRITORIAL_POWER: u16 = 273;
-    pub const THE_BOMB_POWER: u16 = 274;
-    pub const THE_GAMBIT_POWER: u16 = 275;
-    pub const THE_HUNT_POWER: u16 = 276;
-    pub const THE_SEALED_THRONE_POWER: u16 = 277;
-    pub const THIEVERY_POWER: u16 = 278;
-    pub const THORNS_POWER: u16 = 279;
-    pub const THUNDER_POWER: u16 = 280;
-    pub const TOOLS_OF_THE_TRADE_POWER: u16 = 281;
-    pub const TORIC_TOUGHNESS_POWER: u16 = 282;
-    pub const TRACKING_POWER: u16 = 283;
-    pub const TRASH_TO_TREASURE_POWER: u16 = 284;
-    pub const TUNE_POWER: u16 = 285;
-    pub const TYRANNY_POWER: u16 = 286;
-    pub const UNDERWORLD_POWER: u16 = 287;
-    pub const UNMOVABLE_POWER: u16 = 288;
-    pub const VEILPIERCER_POWER: u16 = 289;
-    pub const VICIOUS_POWER: u16 = 290;
-    pub const VIGOR_POWER: u16 = 291;
-    pub const VIOLENT_CHORD_POWER: u16 = 292;
-    pub const VITAL_SPARK_POWER: u16 = 293;
-    pub const VOID_FORM_POWER: u16 = 294;
-    pub const VULNERABLE_POWER: u16 = 295;
-    pub const WASTE_AWAY_POWER: u16 = 296;
-    pub const WEAK_POWER: u16 = 297;
-    pub const WELL_LAID_PLANS_POWER: u16 = 298;
-    pub const WITHERING_PRESENCE_POWER: u16 = 299;
-    pub const WRAITH_FORM_POWER: u16 = 300;
-    pub const WUPPYS_LOYALTY_POWER: u16 = 301;
-    pub const YAH_POWER: u16 = 302;
-    pub const YOU_ARE_MINE_POWER: u16 = 303;
+    pub const FREE_POWER_POWER: u16 = 106;
+    pub const FREE_SKILL_POWER: u16 = 107;
+    pub const FRIENDSHIP_POWER: u16 = 108;
+    pub const FURNACE_POWER: u16 = 109;
+    pub const GALVANIC_POWER: u16 = 110;
+    pub const GENESIS_POWER: u16 = 111;
+    pub const GIGANTIFICATION_POWER: u16 = 112;
+    pub const GOD_BYRD_POWER: u16 = 113;
+    pub const GRAVITY_POWER: u16 = 114;
+    pub const GUARDED_POWER: u16 = 115;
+    pub const HAILSTORM_POWER: u16 = 116;
+    pub const HAMMER_TIME_POWER: u16 = 117;
+    pub const HANG_POWER: u16 = 118;
+    pub const HARDENED_SHELL_POWER: u16 = 119;
+    pub const HARD_TO_KILL_POWER: u16 = 120;
+    pub const HATCH_POWER: u16 = 121;
+    pub const HAUNT_POWER: u16 = 122;
+    pub const HEIST_POWER: u16 = 123;
+    pub const HELICAL_DART_POWER: u16 = 124;
+    pub const HELLO_WORLD_POWER: u16 = 125;
+    pub const HELLRAISER_POWER: u16 = 126;
+    pub const HEX_POWER: u16 = 127;
+    pub const HIBERNATE_POWER: u16 = 128;
+    pub const HIDDEN_ROOTS_POWER: u16 = 129;
+    pub const HIGH_VOLTAGE_POWER: u16 = 130;
+    pub const HONING_POWER: u16 = 131;
+    pub const HOTFIX_POWER: u16 = 132;
+    pub const HYPERBEAM_FOCUS_DOWN_POWER: u16 = 133;
+    pub const ILLUSION_POWER: u16 = 134;
+    pub const IMBALANCED_POWER: u16 = 135;
+    pub const IMITATION_LEARNING_POWER: u16 = 136;
+    pub const IMPALED_POWER: u16 = 137;
+    pub const IMPROVEMENT_POWER: u16 = 138;
+    pub const INFERNO_POWER: u16 = 139;
+    pub const INFESTED_POWER: u16 = 140;
+    pub const INFINITE_BLADES_POWER: u16 = 141;
+    pub const INSATIABLE_DOMINION_POWER: u16 = 142;
+    pub const INTANGIBLE_POWER: u16 = 143;
+    pub const INTERCEPT_POWER: u16 = 144;
+    pub const ITERATION_POWER: u16 = 145;
+    pub const JUGGERNAUT_POWER: u16 = 146;
+    pub const JUGGLING_POWER: u16 = 147;
+    pub const KI_VERSE_POWER: u16 = 148;
+    pub const KNOCKDOWN_POWER: u16 = 149;
+    pub const LAGAVULIN_MATRIARCH_DOMINION_POWER: u16 = 150;
+    pub const LEADERSHIP_POWER: u16 = 151;
+    pub const LETHALITY_POWER: u16 = 152;
+    pub const LIGHTNING_ROD_POWER: u16 = 153;
+    pub const LOOP_POWER: u16 = 154;
+    pub const LOST_LUTE_POWER: u16 = 155;
+    pub const LULLABY_POWER: u16 = 156;
+    pub const MACHINE_LEARNING_POWER: u16 = 157;
+    pub const MAGIC_BOMB_POWER: u16 = 158;
+    pub const MANGLE_POWER: u16 = 159;
+    pub const MASTER_PLANNER_POWER: u16 = 160;
+    pub const MAYHEM_POWER: u16 = 161;
+    pub const MIND_ROT_POWER: u16 = 162;
+    pub const MINION_POWER: u16 = 163;
+    pub const MONARCHS_GAZE_POWER: u16 = 164;
+    pub const MONARCHS_GAZE_STRENGTH_DOWN_POWER: u16 = 165;
+    pub const MONOLOGUE_POWER: u16 = 166;
+    pub const MOTIF_POWER: u16 = 167;
+    pub const MYTHIC_FORM_POWER: u16 = 168;
+    pub const NECRO_MASTERY_POWER: u16 = 169;
+    pub const NEMESIS_POWER: u16 = 170;
+    pub const NEUROSURGE_POWER: u16 = 171;
+    pub const NIGHTMARE_POWER: u16 = 172;
+    pub const NOSTALGIA_POWER: u16 = 173;
+    pub const NOXIOUS_FUMES_POWER: u16 = 174;
+    pub const NO_BLOCK_POWER: u16 = 175;
+    pub const NO_DRAW_POWER: u16 = 176;
+    pub const NO_ENERGY_GAIN_POWER: u16 = 177;
+    pub const OBLIVION_POWER: u16 = 178;
+    pub const ONE_FOR_ALL_POWER: u16 = 179;
+    pub const ONE_TWO_PUNCH_POWER: u16 = 180;
+    pub const ORBIT_POWER: u16 = 181;
+    pub const PAGESTORM_POWER: u16 = 182;
+    pub const PAINFUL_STABS_POWER: u16 = 183;
+    pub const PALE_BLUE_DOT_POWER: u16 = 184;
+    pub const PANACHE_POWER: u16 = 185;
+    pub const PAPER_CUTS_POWER: u16 = 186;
+    pub const PARRY_POWER: u16 = 187;
+    pub const PERSONAL_HIVE_POWER: u16 = 188;
+    pub const PHANTOM_BLADES_POWER: u16 = 189;
+    pub const PIERCING_WAIL_POWER: u16 = 190;
+    pub const PILLAR_OF_CREATION_POWER: u16 = 191;
+    pub const PLATING_POWER: u16 = 192;
+    pub const PLOW_POWER: u16 = 193;
+    pub const POISON_POWER: u16 = 194;
+    pub const POSSESS_SPEED_POWER: u16 = 195;
+    pub const POSSESS_STRENGTH_POWER: u16 = 196;
+    pub const PREP_TIME_POWER: u16 = 197;
+    pub const PYRE_POWER: u16 = 198;
+    pub const QUIETUS_POWER: u16 = 199;
+    pub const RADIANCE_POWER: u16 = 200;
+    pub const RAGE_POWER: u16 = 201;
+    pub const RAMPART_POWER: u16 = 202;
+    pub const RAVENOUS_POWER: u16 = 203;
+    pub const REAPER_FORM_POWER: u16 = 204;
+    pub const REATTACH_POWER: u16 = 205;
+    pub const REBOUND_POWER: u16 = 206;
+    pub const REFLECT_POWER: u16 = 207;
+    pub const REGEN_POWER: u16 = 208;
+    pub const REPTILE_TRINKET_POWER: u16 = 209;
+    pub const RETAIN_HAND_POWER: u16 = 210;
+    pub const RINGING_POWER: u16 = 211;
+    pub const RITUAL_POWER: u16 = 212;
+    pub const ROLLING_BOULDER_POWER: u16 = 213;
+    pub const ROYALTIES_POWER: u16 = 214;
+    pub const RUPTURE_POWER: u16 = 215;
+    pub const SANDPIT_POWER: u16 = 216;
+    pub const SEEKING_EDGE_POWER: u16 = 217;
+    pub const SELF_FORMING_CLAY_POWER: u16 = 218;
+    pub const SENTRY_MODE_POWER: u16 = 219;
+    pub const SERPENT_FORM_POWER: u16 = 220;
+    pub const SERRATED_ARROWS_POWER: u16 = 221;
+    pub const SETUP_STRIKE_POWER: u16 = 222;
+    pub const SHACKLING_POTION_POWER: u16 = 223;
+    pub const SHADOWMELD_POWER: u16 = 224;
+    pub const SHADOW_STEP_POWER: u16 = 225;
+    pub const SHOW_OFF_POWER: u16 = 226;
+    pub const SHRIEK_POWER: u16 = 227;
+    pub const SHRINK_POWER: u16 = 228;
+    pub const SHROUD_POWER: u16 = 229;
+    pub const SIC_EM_POWER: u16 = 230;
+    pub const SIGNAL_BOOST_POWER: u16 = 231;
+    pub const SIMPLETON_POWER: u16 = 232;
+    pub const SKITTISH_POWER: u16 = 233;
+    pub const SLEIGHT_OF_FLESH_POWER: u16 = 234;
+    pub const SLIPPERY_POWER: u16 = 235;
+    pub const SLOTH_POWER: u16 = 236;
+    pub const SLOW_POWER: u16 = 237;
+    pub const SLUMBER_POWER: u16 = 238;
+    pub const SMOGGY_POWER: u16 = 239;
+    pub const SMOKESTACK_POWER: u16 = 240;
+    pub const SNEAKY_POWER: u16 = 241;
+    pub const SOAR_POWER: u16 = 242;
+    pub const SONG_PATH_POWER: u16 = 243;
+    pub const SOULBOUND_POWER: u16 = 244;
+    pub const SPECTRUM_SHIFT_POWER: u16 = 245;
+    pub const SPEEDSTER_POWER: u16 = 246;
+    pub const SPEED_POTION_POWER: u16 = 247;
+    pub const SPINNER_POWER: u16 = 248;
+    pub const SPIRIT_OF_ASH_POWER: u16 = 249;
+    pub const STAMPEDE_POWER: u16 = 250;
+    pub const STAR_NEXT_TURN_POWER: u16 = 251;
+    pub const STEAM_ERUPTION_POWER: u16 = 252;
+    pub const STOCK_POWER: u16 = 253;
+    pub const STORM_POWER: u16 = 254;
+    pub const STRANGLE_POWER: u16 = 255;
+    pub const STRATAGEM_POWER: u16 = 256;
+    pub const STRENGTH_POWER: u16 = 257;
+    pub const STRETCH_POWER: u16 = 258;
+    pub const SUBROUTINE_POWER: u16 = 259;
+    pub const SUCK_POWER: u16 = 260;
+    pub const SUMMON_NEXT_TURN_POWER: u16 = 261;
+    pub const SURPRISE_POWER: u16 = 262;
+    pub const SURROUNDED_POWER: u16 = 263;
+    pub const SWIPE_POWER: u16 = 264;
+    pub const SWORD_SAGE_POWER: u16 = 265;
+    pub const SYNCHRONIZE_POWER: u16 = 266;
+    pub const TAG_TEAM_POWER: u16 = 267;
+    pub const TAINTED_POWER: u16 = 268;
+    pub const TANGLED_POWER: u16 = 269;
+    pub const TANK_POWER: u16 = 270;
+    pub const TENDER_POWER: u16 = 271;
+    pub const TERRITORIAL_POWER: u16 = 272;
+    pub const THE_BOMB_POWER: u16 = 273;
+    pub const THE_GAMBIT_POWER: u16 = 274;
+    pub const THE_HUNT_POWER: u16 = 275;
+    pub const THE_SEALED_THRONE_POWER: u16 = 276;
+    pub const THIEVERY_POWER: u16 = 277;
+    pub const THORNS_POWER: u16 = 278;
+    pub const THUNDER_POWER: u16 = 279;
+    pub const TOOLS_OF_THE_TRADE_POWER: u16 = 280;
+    pub const TORIC_TOUGHNESS_POWER: u16 = 281;
+    pub const TRACKING_POWER: u16 = 282;
+    pub const TRASH_TO_TREASURE_POWER: u16 = 283;
+    pub const TUNE_POWER: u16 = 284;
+    pub const TYRANNY_POWER: u16 = 285;
+    pub const UNDERWORLD_POWER: u16 = 286;
+    pub const UNMOVABLE_POWER: u16 = 287;
+    pub const VEILPIERCER_POWER: u16 = 288;
+    pub const VICIOUS_POWER: u16 = 289;
+    pub const VIGOR_POWER: u16 = 290;
+    pub const VIOLENT_CHORD_POWER: u16 = 291;
+    pub const VITAL_SPARK_POWER: u16 = 292;
+    pub const VOID_FORM_POWER: u16 = 293;
+    pub const VULNERABLE_POWER: u16 = 294;
+    pub const WASTE_AWAY_POWER: u16 = 295;
+    pub const WEAK_POWER: u16 = 296;
+    pub const WELL_LAID_PLANS_POWER: u16 = 297;
+    pub const WITHERING_PRESENCE_POWER: u16 = 298;
+    pub const WRAITH_FORM_POWER: u16 = 299;
+    pub const WUPPYS_LOYALTY_POWER: u16 = 300;
+    pub const YAH_POWER: u16 = 301;
+    pub const YOU_ARE_MINE_POWER: u16 = 302;
 }
 
 pub mod relic {

@@ -221,7 +221,7 @@ pub static EVENT: [u16; 32] = [
     ids::card::WHISTLE,
 ];
 
-pub static FOOL: [u16; 90] = [
+pub static FOOL: [u16; 91] = [
     ids::card::ALL_IS_WELL,
     ids::card::ANGUISH,
     ids::card::ARCHERY,
@@ -275,12 +275,13 @@ pub static FOOL: [u16; 90] = [
     ids::card::MYTHIC_FORM,
     ids::card::NAIL,
     ids::card::NOCK,
+    ids::card::OPTIMISM,
     ids::card::PUNCH_OF_JOY,
     ids::card::QUICK_SHOT,
     ids::card::QUIETUS,
     ids::card::QUIVER,
     ids::card::RAIN_SHOT,
-    ids::card::RAPID_SHOT,
+    ids::card::TWIN_SHOT,
     ids::card::RECALL,
     ids::card::REPEAT_SHOT,
     ids::card::RHYTHM_STRIKE,

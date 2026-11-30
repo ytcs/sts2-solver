@@ -23,10 +23,10 @@ listener!(ImpaledPower {
         IMPALED_HITS
     }
     fn after_damage_received(&self, cx: &mut Combat, me: Me, target: Cid, _unblocked: i32, props: ValueProp, dealer: Cid) {
-        if target != me.owner || dealer == NO || dealer != applier(cx, &me) || !props.is_powered() {
+        let source = cx.dmg_card;
+        if target != me.owner || dealer == NO || source == NO || applier(cx, &me) != PLAYER || !props.is_powered() {
             return;
         }
-        let source = cx.dmg_card;
         let n = aux(cx, &me) - 1;
         cx.set_power_aux(me.owner, me.idx, n);
         if n <= 0 {
@@ -115,7 +115,8 @@ listener!(StretchPower {
         if !claimed {
             return Dec::ZERO;
         }
-        Dec::int(amount(cx, &me) as i64)
+        let started = cx.hist.play_amounts.iter().rev().find(|e| e.uid == me.idx && e.card == q.card).map_or(0, |e| e.amount);
+        Dec::int(started as i64)
     }
     fn after_modifying_block_amount(&self, cx: &mut Combat, me: Me, _modified: Dec, card: CardIdx) {
         let x = aux(cx, &me);

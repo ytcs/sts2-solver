@@ -240,7 +240,7 @@ impl Combat {
         p
     }
 
-    /// The card's damage preview against target `t` (its Vulnerable, Intangible, ... apply); 0 for a card without a damage number.
+    /// The card's damage preview against target `t` (`DamageVar.UpdateCardPreview`: modified damage, then the dry-run results' blocked + unblocked + overkill, dealer always the player); 0 for a card without a damage number.
     pub fn card_damage_vs(&self, c: CardIdx, t: Cid) -> i32 {
         self.card_damage_vs_with(c, t, &self.mod_snaps())
     }
@@ -253,23 +253,28 @@ impl Combat {
         for v in d.vars.iter() {
             let props = ValueProp(v.props);
             match v.kind {
-                VarKind::Damage => out = self.dmg_with(s, t, PLAYER, Dec::int(self.card_base_damage(c) as i64), props, c).trunc(),
+                VarKind::Damage => out = self.preview_results(t, self.dmg_with(s, t, PLAYER, Dec::int(self.card_base_damage(c) as i64), props, c), props, c),
                 VarKind::OstyDamage => {
                     if let Some(o) = self.osty() {
-                        out = self.dmg_with(s, t, o, Dec::int(self.card_var(c, VarKind::OstyDamage) as i64), props, c).trunc();
+                        out = self.preview_results(t, self.dmg_with(s, t, o, Dec::int(self.card_var(c, VarKind::OstyDamage) as i64), props, c), props, c);
                     }
                 }
                 VarKind::CalcDamage => {
                     let Some(base) = li.calculated_damage(self, c, t) else { continue };
                     let dealer = if d.tags & tag::OSTY_ATTACK != 0 { self.osty() } else { Some(PLAYER) };
                     if let Some(dl) = dealer {
-                        out = self.dmg_with(s, t, dl, base, props, c).trunc().max(0);
+                        out = self.preview_results(t, self.dmg_with(s, t, dl, base, props, c), props, c).max(0);
                     }
                 }
                 _ => {}
             }
         }
         out
+    }
+
+    fn preview_results(&self, t: Cid, modified: Dec, props: ValueProp, c: CardIdx) -> i32 {
+        let d = self.damage_results_dry(t, modified, props, PLAYER, c);
+        [Some(d.original), d.block_redirect, d.pre_block_redirect, d.unblocked_redirect].into_iter().flatten().map(|r| r.blocked + r.unblocked + r.overkill).sum()
     }
 
     pub fn power_display(&self, p: &Power) -> i32 {

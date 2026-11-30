@@ -209,7 +209,6 @@ public static class Dump
                     ["wah"] = MegaCrit.Sts2.Core.Commands.MelodyCmd.PlayedWahThisTurn(player),
                     ["cho"] = MegaCrit.Sts2.Core.Commands.MelodyCmd.PlayedChoThisTurn(player),
                     ["ki"] = MegaCrit.Sts2.Core.Commands.MelodyCmd.PlayedKiThisTurn(player),
-                    ["cards"] = MegaCrit.Sts2.Core.Commands.MelodyCmd.MelodyCardsPlayedThisTurn(player),
                 };
             }
             catch { }

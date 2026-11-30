@@ -56,8 +56,8 @@ listener!(Wuppy {
         let Some(w) = cx.add_pet(ids::monster::WUPPY, lo) else { return };
         cx.apply_power(ids::power::WUPPYS_LOYALTY_POWER, w, Dec::ONE, NO, NO);
         let (cur, max) = (cx.rel(me).counter, cx.rel(me).aux);
-        cx.set_max_hp(w, Dec::int(max as i64));
-        cx.set_current_hp(w, Dec::int(cur as i64));
+        cx.set_max_hp_internal(w, Dec::int(max as i64));
+        cx.set_current_hp_internal(w, Dec::int(cur as i64));
     }
     fn after_current_hp_changed(&self, cx: &mut Combat, me: Me, creature: Cid, _delta: i32) {
         if combat_wuppy(cx) == Some(creature) {

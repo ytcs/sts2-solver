@@ -238,49 +238,38 @@ impl Combat {
             let mut mods = Mods::new();
             let modified = self.modify_damage_into_kinds(t, dealer, amount, props, card, &mut mods, kinds);
             self.dispatch_modifiers(false, hookbit::after_modifying_damage_amount, &mods, |cx, me, l| l.after_modifying_damage_amount(cx, me, card));
+            // CreatureCmd.GetDamageResults (dry-run before BeforeDamageReceived).
+            let DryDamage { original, block_redirect, pre_block_redirect, unblocked_redirect, before_osty_mods, after_osty_mods, after_osty_mods2 } =
+                self.damage_results_dry(t, modified, props, dealer, card);
             self.dispatch_u(hookbit::before_damage_received, |cx, me, l| {
                 cx.dmg_card = card;
                 l.before_damage_received(cx, me, t, modified, props, dealer)
             });
-            let block_owner = if self.cr(t).is_pet && self.cr(t).owner != NO { self.cr(t).owner } else { t };
-            let pre_block = self.modify_pre_block_damage_target(t, amount, props, dealer);
-            let mut modified = modified;
-            if pre_block != NO {
-                let res = self.lose_hp_internal(pre_block, modified);
-                results.push(res);
-                self.hist_damage_received(res, dealer, card, props);
-                modified = Dec::int(res.overkill as i64);
+            // CreatureCmd.ApplyDamageResults.
+            if let Some(r) = pre_block_redirect {
+                self.lose_hp_internal(r.receiver, Dec::int(r.unblocked as i64));
             }
-            let blocked = self.damage_block_internal(block_owner, modified, props);
-            mods.clear();
-            let unblocked = self.modify_hp_lost(t, (modified - blocked).max(Dec::ZERO), props, dealer, card, false, &mut mods);
-            self.after_modifying_hp_lost(&mods, false);
-            let hp_target = self.modify_unblocked_damage_target(t, unblocked, props, dealer);
-            mods.clear();
-            let unblocked = self.modify_hp_lost(hp_target, unblocked, props, dealer, card, true, &mut mods);
-            self.after_modifying_hp_lost(&mods, true);
-            let mut res = self.lose_hp_internal(hp_target, unblocked);
-            let block_left = self.cr(t).block();
-            let was_block_broken = block_left <= 0 && blocked > Dec::ZERO;
-            let was_fully_blocked = !props.unblockable() && (blocked > Dec::ZERO || block_left > 0) && unblocked.trunc() == 0;
-            if hp_target == t {
-                res.blocked = blocked.trunc();
-                res.block_broken = was_block_broken;
-                res.fully_blocked = was_fully_blocked;
-                results.push(res);
-                self.hist_damage_received(res, dealer, card, props);
-            } else {
-                results.push(res);
-                self.hist_damage_received(res, dealer, card, props);
-                mods.clear();
-                let over = self.modify_hp_lost(t, Dec::int(res.overkill as i64), props, dealer, card, true, &mut mods);
-                self.after_modifying_hp_lost(&mods, true);
-                let mut r2 = if over > Dec::ZERO { self.lose_hp_internal(t, over) } else { DamageResult { receiver: t, ..Default::default() } };
-                r2.blocked = blocked.trunc();
-                r2.block_broken = was_block_broken;
-                r2.fully_blocked = was_fully_blocked;
-                results.push(r2);
-                self.hist_damage_received(r2, dealer, card, props);
+            if let Some(r) = block_redirect {
+                self.damage_block_internal(r.receiver, Dec::int(r.blocked as i64), props);
+            }
+            self.damage_block_internal(original.receiver, Dec::int(original.blocked as i64), props);
+            if !before_osty_mods.is_empty() {
+                self.after_modifying_hp_lost(&before_osty_mods, false);
+            }
+            if let Some(r) = unblocked_redirect {
+                self.lose_hp_internal(r.receiver, Dec::int(r.unblocked as i64));
+            }
+            if !after_osty_mods.is_empty() {
+                self.after_modifying_hp_lost(&after_osty_mods, true);
+            }
+            self.lose_hp_internal(original.receiver, Dec::int(original.unblocked as i64));
+            if !after_osty_mods2.is_empty() {
+                self.after_modifying_hp_lost(&after_osty_mods2, true);
+            }
+            // DamageResults.AllResults() order: original, blockRedirect, preBlockRedirect, unblockedRedirect.
+            for r in [Some(original), block_redirect, pre_block_redirect, unblocked_redirect].into_iter().flatten() {
+                results.push(r);
+                self.hist_damage_received(r, dealer, card, props);
             }
         }
 
@@ -365,6 +354,32 @@ impl Combat {
     }
 
     pub fn execute_attack_into(&mut self, a: &Attack, all: &mut Results) {
+        let attacker = a.dealer;
+        let was_attacking = attacker != NO && self.cr(attacker).is_attacking;
+        let attacker_was_dead = attacker != NO && self.cr(attacker).is_dead();
+        if attacker != NO {
+            self.cr_mut(attacker).is_attacking = true;
+        }
+        self.execute_attack_internal(a, all);
+        if attacker != NO {
+            self.cr_mut(attacker).is_attacking = was_attacking;
+        }
+        if attacker != NO && self.cr(attacker).is_dead() && !attacker_was_dead && !self.cr(attacker).monster.is_performing {
+            if self.should_creature_be_removed_after_death(attacker) && self.cr(attacker).side == Side::Enemy && self.enemies.contains(attacker) {
+                self.detach_creature(attacker);
+            }
+            let removed = self.remove_all_powers_after_death(attacker);
+            for p in removed.iter() {
+                let me = Me { kind: Kind::Power, owner: attacker, idx: p.uid, id: p.id, amount: p.amount };
+                content::listener(&me).after_removed(self, me, attacker);
+            }
+            if attacker == PLAYER {
+                self.player_hooks_active = false;
+            }
+        }
+    }
+
+    fn execute_attack_internal(&mut self, a: &Attack, all: &mut Results) {
         if self.is_over_or_ending() || a.dealer == NO || self.cr(a.dealer).is_dead() {
             return;
         }
@@ -442,5 +457,69 @@ impl Combat {
         }
         self.attack_unblocked_hits = all.iter().filter(|r| r.unblocked > 0).count() as u8;
         self.attack_player_hits = all.iter().filter(|r| r.unblocked > 0 && r.receiver == PLAYER).count() as u8;
+    }
+}
+
+pub struct DryDamage {
+    pub original: DamageResult,
+    pub block_redirect: Option<DamageResult>,
+    pub pre_block_redirect: Option<DamageResult>,
+    pub unblocked_redirect: Option<DamageResult>,
+    pub before_osty_mods: Mods,
+    pub after_osty_mods: Mods,
+    pub after_osty_mods2: Mods,
+}
+
+impl Combat {
+    /// `CreatureCmd.GetDamageResults`: no state change (also the card preview, `GetDamageResultsPreview`).
+    pub fn damage_results_dry(&self, t: Cid, modified: Dec, props: ValueProp, dealer: Cid, card: CardIdx) -> DryDamage {
+        let block_owner = if self.cr(t).is_pet && self.cr(t).owner != NO { self.cr(t).owner } else { t };
+        let pre_block = self.modify_pre_block_damage_target(t, modified, props, dealer);
+        let mut num = modified;
+        let mut pre_block_redirect: Option<DamageResult> = None;
+        if pre_block != NO {
+            let res = self.lose_hp_dry(pre_block, num);
+            pre_block_redirect = Some(res);
+            num = Dec::int(res.overkill as i64);
+        }
+        let blocked = self.damage_block_dry(block_owner, num, props);
+        num = (num - blocked).max(Dec::ZERO);
+        let mut before_osty_mods = Mods::new();
+        let amount2 = self.modify_hp_lost(t, num, props, dealer, card, false, &mut before_osty_mods);
+        let hp_target = self.modify_unblocked_damage_target(t, amount2, props, dealer);
+        let mut after_osty_mods = Mods::new();
+        let amount2 = self.modify_hp_lost(hp_target, amount2, props, dealer, card, true, &mut after_osty_mods);
+        let mut dmg_res = self.lose_hp_dry(hp_target, amount2);
+        num = Dec::int(dmg_res.overkill as i64);
+        let t_block = self.cr(t).block();
+        let was_block_broken = Dec::int(t_block as i64) <= blocked && blocked > Dec::ZERO;
+        let was_fully_blocked = !props.unblockable() && (blocked > Dec::ZERO || t_block > 0) && amount2.trunc() == 0;
+        let mut block_redirect: Option<DamageResult> = None;
+        let mut unblocked_redirect: Option<DamageResult> = None;
+        let mut after_osty_mods2 = Mods::new();
+        let original = if hp_target == t {
+            dmg_res.blocked = blocked.trunc();
+            dmg_res.block_broken = was_block_broken;
+            dmg_res.fully_blocked = was_fully_blocked;
+            if dmg_res.receiver != block_owner {
+                block_redirect = Some(DamageResult {
+                    receiver: block_owner,
+                    blocked: blocked.trunc(),
+                    block_broken: was_block_broken,
+                    fully_blocked: was_fully_blocked,
+                    ..Default::default()
+                });
+            }
+            dmg_res
+        } else {
+            unblocked_redirect = Some(dmg_res);
+            let over = self.modify_hp_lost(t, num, props, dealer, card, true, &mut after_osty_mods2);
+            let mut r2 = if over > Dec::ZERO { self.lose_hp_dry(t, over) } else { DamageResult { receiver: t, ..Default::default() } };
+            r2.blocked = blocked.trunc();
+            r2.block_broken = was_block_broken;
+            r2.fully_blocked = was_fully_blocked;
+            r2
+        };
+        DryDamage { original, block_redirect, pre_block_redirect, unblocked_redirect, before_osty_mods, after_osty_mods, after_osty_mods2 }
     }
 }

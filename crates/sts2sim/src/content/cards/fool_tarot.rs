@@ -21,7 +21,7 @@ fn room_in_hand(cx: &Combat) -> i32 {
     MAX_HAND as i32 - cx.player.hand.len() as i32
 }
 
-// `StableShuffle(CombatCardSelection).FirstOrDefault()` over the playable hand cards, else over the whole hand.
+// `StableShuffle(CombatCardSelection).FirstOrDefault()` over the playable hand cards.
 fn the_fool_pick(cx: &mut Combat) -> Option<CardIdx> {
     let mut playable: ArrayVec<CardIdx, MAX_CARDS> = ArrayVec::new();
     for &c in cx.player.hand.iter() {
@@ -30,15 +30,7 @@ fn the_fool_pick(cx: &mut Combat) -> Option<CardIdx> {
         }
     }
     cx.stable_shuffle_cards(playable.as_mut_slice(), RngStream::CombatCardSelection);
-    if let Some(c) = playable.first() {
-        return Some(c);
-    }
-    let mut all: ArrayVec<CardIdx, MAX_CARDS> = ArrayVec::new();
-    for &c in cx.player.hand.iter() {
-        all.push(c);
-    }
-    cx.stable_shuffle_cards(all.as_mut_slice(), RngStream::CombatCardSelection);
-    all.first()
+    playable.first()
 }
 
 listener!(TheFool {
@@ -99,8 +91,6 @@ listener!(TheHierophant {
         let n = cx.card_var(p.card, VarKind::Cards).max(0) as usize;
         let cards = cx.get_distinct_for_combat(&gp::COLORLESS, n, |_| true);
         for &c in cards.iter() {
-            // `EnergyCost.AddThisTurnOrUntilPlayed(-1)`
-            cx.push_cost_mod(c, CostMod::new(-1, true, false, EXPIRE_END_OF_TURN | EXPIRE_WHEN_PLAYED));
             cx.add_generated_card(c, PileType::Hand, CardPilePosition::Bottom);
         }
         Flow::Done
@@ -286,10 +276,12 @@ listener!(TheSun {
         cx.draw_cards(n, false);
         let e = cx.card_var(p.card, VarKind::Energy);
         cx.gain_energy(e);
-        // `AddToCombatAndPreview<Soot>(owner, Discard, 1, creator: owner)`
+        // `AddToCombatAndPreview<Soot>(owner, Draw, 2, creator: owner, Random)`
         if cx.cr(PLAYER).is_alive() {
-            if let Some(c) = cx.new_card(ids::card::SOOT, 0) {
-                cx.add_generated_card_by(c, PileType::Discard, CardPilePosition::Bottom, true);
+            for _ in 0..2 {
+                if let Some(c) = cx.new_card(ids::card::SOOT, 0) {
+                    cx.add_generated_card_by(c, PileType::Draw, CardPilePosition::Random, true);
+                }
             }
         }
         Flow::Done

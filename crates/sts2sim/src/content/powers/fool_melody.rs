@@ -72,25 +72,20 @@ listener!(ViolentChordPower {
 });
 
 listener!(TunePower {
-    fn after_side_turn_end(&self, cx: &mut Combat, me: Me, side: Side) {
-        if side != Side::Enemy && cx.melody_played_this_turn(tag::KI) {
-            let a = amount(cx, &me);
-            cx.apply_power(ids::power::FREE_CARD_POWER, me.owner, Dec::int(a as i64), me.owner, NO);
+    fn after_card_played(&self, cx: &mut Combat, me: Me, play: &CardPlay) {
+        if me.owner != PLAYER || cx.card_def(play.card).tags & tag::KI == 0 || !cx.melody_is_first_play_this_turn(play, tag::KI) {
+            return;
         }
-    }
-});
-
-fn free_card_applies(cx: &Combat, me: &Me, card: CardIdx) -> bool {
-    me.owner == PLAYER && matches!(cx.card_pile_type(card), PileType::Hand | PileType::Play)
-}
-
-listener!(FreeCardPower {
-    fn try_modify_energy_cost_in_combat_late(&self, cx: &Combat, me: Me, card: CardIdx, _cost: Dec) -> Option<Dec> {
-        if free_card_applies(cx, &me, card) { Some(Dec::ZERO) } else { None }
-    }
-    fn before_card_played(&self, cx: &mut Combat, me: Me, play: &CardPlay) {
-        if free_card_applies(cx, &me, play.card) {
-            cx.decrement_power(me.owner, me.idx);
+        let mut list: crate::util::ArrayVec<CardIdx, MAX_HAND> = crate::util::ArrayVec::new();
+        for &c in cx.player.hand.iter() {
+            if cx.is_upgradable(c) {
+                list.push(c);
+            }
+        }
+        cx.unstable_shuffle_cards(list.as_mut_slice(), RngStream::CombatCardSelection);
+        let n = (amount(cx, &me).max(0) as usize).min(list.len());
+        for &c in list.as_slice().iter().take(n) {
+            cx.upgrade_in_combat(c);
         }
     }
 });
@@ -123,8 +118,8 @@ listener!(EnsemblePower {
         let skip = me.owner == PLAYER || !matches!(cx.card_pile_type(card), PileType::Hand | PileType::Play);
         if skip { None } else { Some(Dec::ZERO) }
     }
-    fn after_card_played(&self, cx: &mut Combat, me: Me, _play: &CardPlay) {
-        if me.owner != PLAYER {
+    fn after_card_played(&self, cx: &mut Combat, me: Me, play: &CardPlay) {
+        if me.owner != PLAYER && play.play_index + 1 == play.play_count {
             cx.decrement_power(me.owner, me.idx);
         }
     }
@@ -160,7 +155,7 @@ listener!(EncorePower {
 
 listener!(KiVersePower {
     fn modify_card_play_count(&self, cx: &Combat, me: Me, card: CardIdx, _target: Cid, count: i32) -> i32 {
-        if me.owner != PLAYER || cx.card_def(card).tags & tag::MELODY == 0 {
+        if me.owner != PLAYER || cx.card_def(card).tags & (tag::WAH | tag::CHO) == 0 {
             return count;
         }
         count + 1
