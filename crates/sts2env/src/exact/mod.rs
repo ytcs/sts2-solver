@@ -1,4 +1,5 @@
 //! Exact clairvoyant solver (plan stage 1): priced objective, strict state key, brute-force reference.
+pub mod blind;
 pub mod brute;
 pub mod finders;
 pub mod key;

@@ -1,0 +1,126 @@
+//! Plan stage 3: a net-free player by per-decision search. Each decision scores every reduced legal action on `n` states:
+//! blind, determinizations of the visible state (`sample`); clairvoyant, copies of the true state (the same procedure with
+//! the information added). An action's score on a state is the label finder's best priced value from its child at
+//! `s / actions` steps (or the child's end); the player takes the best mean score, ties broken by fewest enemy HP left
+//! (mean of each search's closest non-win end), then enumeration order. Blind play this way is a lower bound on blind
+//! play (strategy fusion).
+use sts2sim::engine::ActionBuf;
+use sts2sim::{Action, Combat};
+
+use super::brute::{actions, Enum};
+use super::finders::{find_hooked, Hook, LABEL};
+use super::objective::{end_of, Outcome, Price, Root};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Pimc {
+    /// States per decision.
+    pub n: usize,
+    /// Finder steps per state, split over the legal actions.
+    pub s: u64,
+    pub blind: bool,
+}
+
+/// `cx` with its hidden state (pile orders below the known top cards, every RNG stream) drawn from `seed` as a function
+/// of the visible state only: hidden piles go to card-index order before `determinize` shuffles them.
+pub fn sample(cx: &Combat, seed: u64) -> Combat {
+    let mut c = cx.clone();
+    let (k, set) = (c.known_top(), c.known_top_set());
+    if set > 1 {
+        c.player.draw.as_mut_slice()[..set].sort_unstable();
+    }
+    c.player.draw.as_mut_slice()[k..].sort_unstable();
+    c.player.discard.as_mut_slice().sort_unstable();
+    c.player.exhaust.as_mut_slice().sort_unstable();
+    assert!(c.determinize(seed), "replay state");
+    c
+}
+
+fn mix(h: u64, x: u64) -> u64 {
+    (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Decision {
+    pub action: Option<Action>,
+    pub legal: usize,
+    /// The best mean value is shared (the enemy-HP tie-break decides).
+    pub tie: bool,
+    pub steps: u64,
+}
+
+/// One decision at `cx`: `allow` filters actions (as the finders' hook), `root` is the fight's start, `seed` picks the
+/// samples and finder seeds (never read from `cx`).
+pub fn decide(cx: &Combat, root: Root, p: &Price, allow: Option<&dyn Fn(&Combat, Action) -> bool>, cfg: Pimc, seed: u64) -> Decision {
+    let mut buf = ActionBuf::new();
+    let mut acts = actions(cx, Enum::Reduced, &mut buf);
+    if let Some(f) = allow {
+        acts.retain(|&a| f(cx, a));
+    }
+    let k = acts.len();
+    if k <= 1 {
+        return Decision { action: acts.first().copied(), legal: k, ..Decision::default() };
+    }
+    let budget = (cfg.s / k as u64).max(1);
+    let hook = Hook { allow, root: Some(root), ..Hook::default() };
+    let (mut val, mut left) = (vec![0f64; k], vec![0f64; k]);
+    let mut steps = 0;
+    for i in 0..cfg.n {
+        let si = mix(seed, i as u64);
+        let st = if cfg.blind { sample(cx, si) } else { cx.clone() };
+        if cfg.blind {
+            let mut b = actions(&st, Enum::Reduced, &mut buf);
+            if let Some(f) = allow {
+                b.retain(|&a| f(&st, a));
+            }
+            assert_eq!(b, acts, "a determinization changed the legal actions");
+        }
+        for (j, &a) in acts.iter().enumerate() {
+            let mut c = st.clone();
+            assert!(c.step(a), "legal action refused");
+            let enemy_hp = |c: &Combat| c.enemies.iter().map(|&m| c.cr(m).hp.max(0)).sum::<i32>();
+            let (v, l) = match end_of(&c, p) {
+                Some(e) => (Outcome::of(&c, &root, e).price(p), enemy_hp(&c)),
+                None => {
+                    let (f, ends) = find_hooked(&c, LABEL, p, &[budget], mix(si, 1), hook);
+                    steps += budget;
+                    (f[0].value, ends.closest.map_or(0, |x| x.0))
+                }
+            };
+            val[j] += v as f64;
+            left[j] += l as f64;
+        }
+    }
+    let top = val.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let tied: Vec<usize> = (0..k).filter(|&j| val[j] == top).collect();
+    let j = *tied.iter().min_by(|&&a, &&b| left[a].total_cmp(&left[b])).unwrap();
+    Decision { action: Some(acts[j]), legal: k, tie: tied.len() > 1, steps }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Played {
+    pub line: Vec<Action>,
+    pub out: Outcome,
+    /// Decisions with >= 2 legal actions, those settled by the tie-break, finder steps.
+    pub decisions: u32,
+    pub ties: u32,
+    pub steps: u64,
+}
+
+/// Plays the fight from its start `cx` by `decide` at every decision; the end vector is against `cx`.
+pub fn play(cx: &Combat, p: &Price, allow: Option<&dyn Fn(&Combat, Action) -> bool>, cfg: Pimc, seed: u64) -> Played {
+    const MAX_LINE: usize = 4000;
+    let root = Root::of(cx);
+    let mut c = cx.clone();
+    let mut o = Played::default();
+    while end_of(&c, p).is_none() && o.line.len() < MAX_LINE {
+        let d = decide(&c, root, p, allow, cfg, mix(seed, o.line.len() as u64));
+        let Some(a) = d.action else { break };
+        o.decisions += (d.legal > 1) as u32;
+        o.ties += d.tie as u32;
+        o.steps += d.steps;
+        assert!(c.step(a), "legal action refused");
+        o.line.push(a);
+    }
+    o.out = end_of(&c, p).map_or(Outcome::default(), |e| Outcome::of(&c, &root, e));
+    o
+}

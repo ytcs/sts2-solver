@@ -182,6 +182,7 @@ fn outcome_dominance() {
     assert_eq!(d(&w, &Outcome { gold_share: 0.5, ..w }), (true, false), "gold share");
     assert_eq!(d(&w, &Outcome { lizard_used: true, ..w }), (true, false), "Lizard Tail kept");
     assert_eq!(d(&w, &Outcome { relics: 1, ..w }), (false, false), "relic state has no direction");
+    assert_eq!(d(&Outcome { hp: 31, max_hp: 50, max_hp_delta: 10, ..w }, &w), (false, false), "more HP at a lower HP fraction");
     let t = Outcome { end: End::Timeout, ..w };
     assert_eq!(d(&Outcome { hp: 40, ..w }, &t), (false, false), "win vs time-out is not ordered");
     assert_eq!(d(&Outcome { end: End::Timeout, hp: 31, ..w }, &t), (true, false));
@@ -344,6 +345,26 @@ fn lava_lamp_and_dummy() {
         assert_eq!((o.end, o.dummy, o.royalties, o.hp), (End::Timeout, 0, 0, 30), "time-out: survived, extra rewards dropped");
         assert_eq!(o.price(&Price::linear()), 0.5 * (30.0 / 40.0));
     }
+}
+
+#[test]
+fn relic_axis_is_the_saved_state() {
+    let mut v = ironclad(&["STRIKE_IRONCLAD"; 5], &[], 30, "r1");
+    v["relics"] = serde_json::json!(["HAPPY_FLOWER", "NUNCHAKU"]);
+    let cx = tiny(v, 5);
+    let rel = |c: &Combat| Outcome::of(c, &Root::of(&cx), End::Win).relics;
+    let at = |id: u16| cx.player.relics.iter().position(|r| r.id == id).unwrap();
+    let (flower, nunchaku) = (at(sts2sim::ids::relic::HAPPY_FLOWER), at(sts2sim::ids::relic::NUNCHAKU));
+    let mut c = cx.clone();
+    c.player.relics[flower].flags ^= 1;
+    assert_eq!(rel(&c), rel(&cx), "Happy Flower's grant-energy-this-turn flag is combat-local");
+    c.player.relics[nunchaku].counter += 10;
+    assert_eq!(rel(&c), rel(&cx), "Nunchaku counts attacks modulo 10");
+    c.player.relics[nunchaku].counter += 1;
+    assert_ne!(rel(&c), rel(&cx), "Nunchaku's count carries to the next fight");
+    let mut c = cx.clone();
+    c.player.relics[flower].counter += 1;
+    assert_ne!(rel(&c), rel(&cx), "Happy Flower's TurnsSeen carries to the next fight");
 }
 
 #[test]
@@ -941,4 +962,34 @@ fn ge_win_switches_on_the_win_predicate() {
         let (g, _) = find_at(&cx, Finder::GoExplore { explore: 20 }, &p, &[20_000], 3);
         assert_eq!((h[0].value, &h[0].line), (g[0].value, &g[0].line), "{name}: no win on offer = Go-Explore throughout");
     }
+}
+
+#[test]
+fn blind_decision_reads_only_the_visible_state() {
+    use sts2env::exact::blind::{decide, play, sample, Pimc};
+    let deck = ["STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "BASH", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "ARMAMENTS", "TRUE_GRIT", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD"];
+    let start = tiny(ironclad(&deck, &["FIRE_POTION"], 30, "bl"), 40);
+    let p = Price::default();
+    let cfg = Pimc { n: 3, s: 4000, blind: true };
+    for cx in [start.clone(), mid_fight()] {
+        // same visible state, other hidden state (pile orders, every RNG stream)
+        let mut twin = cx.clone();
+        assert!(twin.determinize(777));
+        assert_ne!(key(&twin), key(&cx));
+        for s in 0..4 {
+            assert_eq!(key(&sample(&cx, s)), key(&sample(&twin, s)), "a sample depends on the hidden state");
+        }
+        let root = Root::of(&cx);
+        for seed in 0..3 {
+            let (a, b) = (decide(&cx, root, &p, None, cfg, seed), decide(&twin, root, &p, None, cfg, seed));
+            assert!(a.legal > 1);
+            assert_eq!(a.action, b.action);
+        }
+    }
+    // a whole blind game on two hidden states agrees for as long as the visible states do (here: the first decision)
+    let mut twin = start.clone();
+    assert!(twin.determinize(5));
+    let (a, b) = (play(&start, &p, None, cfg, 9), play(&twin, &p, None, cfg, 9));
+    assert_eq!(a.line[0], b.line[0]);
+    assert!(a.decisions > 0 && a.steps > 0);
 }
