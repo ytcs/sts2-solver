@@ -17,6 +17,12 @@ pub fn ring_positions(c: &Combat) -> Vec<usize> {
 
 pub fn canon(cx: &Combat) -> Box<Combat> {
     let mut c = Box::new(cx.clone());
+    canon_into(cx, &mut c);
+    c
+}
+
+pub fn canon_into(cx: &Combat, c: &mut Combat) {
+    c.clone_from(cx);
     let n = c.n_cards as usize;
     let mut d: Vec<u8> = c.player.discard.as_slice().to_vec();
     d.sort_by_cached_key(|&i| format!("{:?}", c.cards[i as usize]));
@@ -93,9 +99,17 @@ pub fn canon(cx: &Combat) -> Box<Combat> {
     for (&i, e) in pos.iter().zip(es) {
         c.hist_log.entries[i] = e;
     }
-    c
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Option<Box<Combat>>> = const { std::cell::RefCell::new(None) };
 }
 
 pub fn optimistic(cx: &Combat) -> u128 {
-    super::key(&canon(cx))
+    SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        let c = s.get_or_insert_with(|| Box::new(cx.clone()));
+        canon_into(cx, c);
+        super::key(c)
+    })
 }

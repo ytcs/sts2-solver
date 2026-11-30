@@ -94,6 +94,7 @@ fn main() {
         .take(n)
         .collect();
     let p = Price::default();
+    println!("size_of Combat {} bytes", std::mem::size_of::<Combat>());
     let t = std::time::Instant::now();
     let rows: Vec<Row> = starts
         .par_iter()

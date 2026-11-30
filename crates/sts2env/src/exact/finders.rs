@@ -11,6 +11,10 @@ use super::objective::{end_of, Outcome, Price, Root};
 use super::okey::optimistic;
 
 const MAX_LINE: usize = 4000;
+// Memory caps: an archived cell or beam state holds a full `Combat` (~tens of KB).
+const MAX_CELLS: usize = 4096;
+const MAX_WIDTH: usize = 64;
+const MAX_ENDS: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Finder {
@@ -40,6 +44,8 @@ struct Ctx<'a> {
     line: Vec<Action>,
     buf: ActionBuf,
     rng: Rng,
+    // Spare states: a `Combat` (~26 KB) is past the Windows low-fragmentation heap, so fresh boxes serialise threads on the heap lock.
+    pool: Vec<Box<Combat>>,
 }
 
 type Trace = Vec<(usize, Vec<u64>)>;
@@ -54,6 +60,20 @@ impl Ctx<'_> {
     }
     fn acts(&mut self, c: &Combat) -> Vec<Action> {
         actions(c, Enum::Reduced, &mut self.buf)
+    }
+    fn take(&mut self, src: &Combat) -> Box<Combat> {
+        match self.pool.pop() {
+            Some(mut b) => {
+                (*b).clone_from(src);
+                b
+            }
+            None => Box::new(src.clone()),
+        }
+    }
+    fn give(&mut self, b: Box<Combat>) {
+        if self.pool.len() < MAX_CELLS + 256 {
+            self.pool.push(b);
+        }
     }
     fn pick(&mut self, n: usize) -> usize {
         self.rng.next_int(n as i32) as usize
@@ -70,30 +90,38 @@ impl Ctx<'_> {
     }
     /// Uniform random play-out; an unfinished one (budget, dead end) is worth a loss and offers nothing.
     fn playout(&mut self, mut c: Box<Combat>, line: &mut Vec<Action>) -> f32 {
-        loop {
+        let v = loop {
             if let Some(v) = self.end(&c, line) {
-                return v;
+                break v;
             }
             let acts = self.acts(&c);
             if acts.is_empty() || self.out() || line.len() > MAX_LINE {
-                return self.p.loss;
+                break self.p.loss;
             }
             let a = acts[self.pick(acts.len())];
             line.push(a);
             if !self.step(&mut c, a) {
-                return self.p.loss;
+                break self.p.loss;
             }
-        }
+        };
+        self.give(c);
+        v
     }
+}
+
+// Boxes outlive a find: fresh 26 KB allocations serialise threads on the Windows heap.
+thread_local! {
+    static POOL: std::cell::Cell<Vec<Box<Combat>>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// Best line from `cx` within `budget` sim steps.
 pub fn find(cx: &Combat, f: Finder, p: &Price, budget: u64, seed: u64) -> Found {
-    let mut x = Ctx { p, root: Root::of(cx), steps: 0, budget, best: f32::NEG_INFINITY, line: Vec::new(), buf: ActionBuf::new(), rng: Rng::new(seed) };
+    let mut x = Ctx { p, root: Root::of(cx), steps: 0, budget, best: f32::NEG_INFINITY, line: Vec::new(), buf: ActionBuf::new(), rng: Rng::new(seed), pool: POOL.take() };
     match f {
         Finder::Random => {
             while !x.out() {
-                x.playout(Box::new(cx.clone()), &mut Vec::new());
+                let c = x.take(cx);
+                x.playout(c, &mut Vec::new());
             }
         }
         Finder::Nrpa { level, iters } => {
@@ -106,10 +134,11 @@ pub fn find(cx: &Combat, f: Finder, p: &Price, budget: u64, seed: u64) -> Found 
             let mut w = width;
             while !x.out() {
                 beam(&mut x, cx, w, turn_cap, rollouts);
-                w *= 2;
+                w = (w * 2).min(MAX_WIDTH);
             }
         }
     }
+    POOL.set(std::mem::take(&mut x.pool));
     if x.best == f32::NEG_INFINITY {
         return Found { value: p.loss, line: Vec::new(), steps: x.steps };
     }
@@ -143,15 +172,15 @@ fn feature(c: &Combat, a: Action) -> u64 {
 }
 
 fn policy_playout(x: &mut Ctx, cx: &Combat, pol: &HashMap<u64, f32>) -> (f32, Vec<Action>, Trace) {
-    let mut c = Box::new(cx.clone());
+    let mut c = x.take(cx);
     let (mut line, mut trace) = (Vec::new(), Vec::new());
-    loop {
+    let v = loop {
         if let Some(v) = x.end(&c, &line) {
-            return (v, line, trace);
+            break v;
         }
         let acts = x.acts(&c);
         if acts.is_empty() || x.out() || line.len() > MAX_LINE {
-            return (x.p.loss, line, trace);
+            break x.p.loss;
         }
         let fs: Vec<u64> = acts.iter().map(|&a| feature(&c, a)).collect();
         let ws: Vec<f32> = fs.iter().map(|f| pol.get(f).copied().unwrap_or(0.0).exp()).collect();
@@ -164,9 +193,11 @@ fn policy_playout(x: &mut Ctx, cx: &Combat, pol: &HashMap<u64, f32>) -> (f32, Ve
         line.push(acts[i]);
         trace.push((i, fs));
         if !x.step(&mut c, acts[i]) {
-            return (x.p.loss, line, trace);
+            break x.p.loss;
         }
-    }
+    };
+    x.give(c);
+    (v, line, trace)
 }
 
 fn adapt(pol: &mut HashMap<u64, f32>, trace: &Trace) {
@@ -220,20 +251,22 @@ struct Cell {
 }
 
 fn go_explore(x: &mut Ctx, cx: &Combat, explore: u32) {
-    let mut cells: HashMap<u64, Cell> = HashMap::new();
-    let mut order: Vec<u64> = vec![cell(cx)];
-    cells.insert(order[0], Cell { cx: Box::new(cx.clone()), line: Vec::new(), visits: 0, score: progress(cx) });
+    let mut index: HashMap<u64, usize> = HashMap::from([(cell(cx), 0)]);
+    let mut cells = vec![Cell { cx: Box::new(cx.clone()), line: Vec::new(), visits: 0, score: progress(cx) }];
+    let mut ws = vec![1.0f64];
+    let mut line = Vec::new();
     while !x.out() {
-        let ws: Vec<f64> = order.iter().map(|k| 1.0 / (cells[k].visits as f64 + 1.0).sqrt()).collect();
         let mut u = x.rng.next_double() * ws.iter().sum::<f64>();
         let mut i = 0;
         while i + 1 < ws.len() && u >= ws[i] {
             u -= ws[i];
             i += 1;
         }
-        let src = cells.get_mut(&order[i]).expect("archived cell");
+        let src = &mut cells[i];
         src.visits += 1;
-        let (mut c, mut line) = (src.cx.clone(), src.line.clone());
+        ws[i] = 1.0 / (src.visits as f64 + 1.0).sqrt();
+        let mut c = x.take(&src.cx);
+        line.clone_from(&src.line);
         for _ in 0..explore {
             if x.end(&c, &line).is_some() || x.out() {
                 break;
@@ -249,18 +282,24 @@ fn go_explore(x: &mut Ctx, cx: &Combat, explore: u32) {
                 break;
             }
             let (k, s) = (cell(&c), progress(&c));
-            match cells.get_mut(&k) {
+            match index.get(&k).map(|&j| &mut cells[j]) {
                 Some(old) if old.score > s || (old.score == s && old.line.len() <= line.len()) => {}
                 Some(old) => {
-                    (old.cx, old.line, old.score) = (c.clone(), line.clone(), s);
+                    (*old.cx).clone_from(&c);
+                    old.line.clone_from(&line);
+                    old.score = s;
                 }
-                None => {
-                    order.push(k);
-                    cells.insert(k, Cell { cx: c.clone(), line: line.clone(), visits: 0, score: s });
+                None if index.len() < MAX_CELLS => {
+                    index.insert(k, cells.len());
+                    cells.push(Cell { cx: x.take(&c), line: line.clone(), visits: 0, score: s });
+                    ws.push(1.0);
                 }
+                None => {}
             }
         }
+        x.give(c);
     }
+    cells.into_iter().for_each(|c| x.give(c.cx));
 }
 
 // The states one player turn after `cx` (reduced enumeration up to `cap` nodes, then random completions), deduped by the
@@ -269,18 +308,28 @@ fn expand_turn(x: &mut Ctx, cx: &Combat, prefix: &[Action], cap: u64, ends: &mut
     let t0 = cx.player.turn_number;
     let mut stack: Vec<(Box<Combat>, Vec<Action>, usize, Vec<Action>)> = Vec::new();
     let acts = x.acts(cx);
-    stack.push((Box::new(cx.clone()), acts, 0, prefix.to_vec()));
+    let root = x.take(cx);
+    stack.push((root, acts, 0, prefix.to_vec()));
     let mut nodes = 0u64;
     let mut capped = false;
-    let mut keep = |x: &mut Ctx, c: Box<Combat>, line: Vec<Action>| {
-        if x.end(&c, &line).is_none() {
-            ends.entry(optimistic(&c)).or_insert((c, line));
+    let keep = |x: &mut Ctx, ends: &mut HashMap<u128, (Box<Combat>, Vec<Action>)>, c: Box<Combat>, line: Vec<Action>| {
+        if x.end(&c, &line).is_some() {
+            x.give(c);
+            return;
+        }
+        let k = optimistic(&c);
+        if ends.len() >= MAX_ENDS || ends.contains_key(&k) {
+            x.give(c);
+        } else {
+            ends.insert(k, (c, line));
         }
     };
     loop {
         let Some((c, acts, next, line)) = stack.last_mut() else { break };
         if *next == acts.len() {
-            stack.pop();
+            if let Some(f) = stack.pop() {
+                x.give(f.0);
+            }
             continue;
         }
         if nodes >= cap || x.out() {
@@ -289,23 +338,27 @@ fn expand_turn(x: &mut Ctx, cx: &Combat, prefix: &[Action], cap: u64, ends: &mut
         }
         let a = acts[*next];
         *next += 1;
-        let mut k = c.clone();
+        let mut k = x.take(c);
         let mut l = line.clone();
         l.push(a);
         nodes += 1;
         if !x.step(&mut k, a) {
+            x.give(k);
             continue;
         }
         if end_of(&k, x.p).is_some() || k.player.turn_number != t0 {
-            keep(x, k, l);
+            keep(x, ends, k, l);
         } else {
             let acts = x.acts(&k);
             stack.push((k, acts, 0, l));
         }
     }
+    for f in stack {
+        x.give(f.0);
+    }
     if capped {
         for _ in 0..cap / 8 {
-            let (mut c, mut l) = (Box::new(cx.clone()), prefix.to_vec());
+            let (mut c, mut l) = (x.take(cx), prefix.to_vec());
             while end_of(&c, x.p).is_none() && c.player.turn_number == t0 && !x.out() && l.len() < MAX_LINE {
                 let acts = x.acts(&c);
                 if acts.is_empty() {
@@ -318,29 +371,37 @@ fn expand_turn(x: &mut Ctx, cx: &Combat, prefix: &[Action], cap: u64, ends: &mut
                 }
             }
             if end_of(&c, x.p).is_some() || c.player.turn_number != t0 {
-                keep(x, c, l);
+                keep(x, ends, c, l);
+            } else {
+                x.give(c);
             }
         }
     }
 }
 
 fn beam(x: &mut Ctx, cx: &Combat, width: usize, cap: u64, rollouts: u32) {
-    let mut beam: Vec<(Box<Combat>, Vec<Action>)> = vec![(Box::new(cx.clone()), Vec::new())];
+    let mut beam: Vec<(Box<Combat>, Vec<Action>)> = vec![(x.take(cx), Vec::new())];
     while !beam.is_empty() && !x.out() {
         let mut ends: HashMap<u128, (Box<Combat>, Vec<Action>)> = HashMap::new();
         for (c, line) in &beam {
             expand_turn(x, c, line, cap, &mut ends);
         }
+        for (c, _) in beam {
+            x.give(c);
+        }
         let mut scored: Vec<(f32, Box<Combat>, Vec<Action>)> = Vec::new();
         for (_, (c, line)) in ends {
             let mut v = 0.0;
             for _ in 0..rollouts {
-                v += x.playout(c.clone(), &mut line.clone());
+                let k = x.take(&c);
+                v += x.playout(k, &mut line.clone());
             }
             scored.push((v / rollouts as f32, c, line));
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        scored.truncate(width);
+        for (_, c, _) in scored.drain(width.min(scored.len())..) {
+            x.give(c);
+        }
         beam = scored.into_iter().map(|(_, c, l)| (c, l)).collect();
     }
 }
