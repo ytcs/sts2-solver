@@ -326,19 +326,27 @@ impl Combat {
             view.push(k as u8);
         }
         if matches!(d.source, DecisionSource::Pile(_)) {
-            let mut keys: ArrayVec<u64, MAX_CARDS> = ArrayVec::new();
+            let mut keys: ArrayVec<(u64, [i32; crate::observe::CARD_F], i32), MAX_CARDS> = ArrayVec::new();
             for &c in d.cands.iter() {
-                keys.push(self.visible_key(c));
+                keys.push((self.visible_key(c), [0; crate::observe::CARD_F], 0));
             }
             let sl = view.as_mut_slice();
+            sl.sort_unstable_by_key(|&k| (keys.as_slice()[k as usize], k));
+            // Ties on the full key show identical candidate rows: their order (the pile's, hidden for the draw pile) is invisible.
+            let mut snaps = None;
             for i in 1..sl.len() {
-                let x = sl[i];
-                let mut j = i;
-                while j > 0 && (keys[sl[j - 1] as usize], sl[j - 1]) > (keys[x as usize], x) {
-                    sl[j] = sl[j - 1];
-                    j -= 1;
+                let (x, y) = (sl[i - 1] as usize, sl[i] as usize);
+                if keys.as_slice()[x].0 == keys.as_slice()[y].0 {
+                    let s = snaps.get_or_insert_with(|| self.mod_snaps());
+                    for k in [x, y] {
+                        let c = d.cands[k];
+                        keys.as_mut_slice()[k].1 = self.card_feats(c, None, None, s);
+                        keys.as_mut_slice()[k].2 = self.obs_star_cost(c);
+                    }
                 }
-                sl[j] = x;
+            }
+            if snaps.is_some() {
+                sl.sort_unstable_by_key(|&k| (keys.as_slice()[k as usize], k));
             }
         }
         view

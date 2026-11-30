@@ -182,6 +182,45 @@ fn pile_selection_screen_does_not_reveal_pile_order() {
 }
 
 #[test]
+fn draw_pile_prompt_does_not_reveal_order_of_marked_cards() {
+    use sts2sim::engine::Ask;
+    let mut cx = Combat::new(&scenario(3));
+    for &c in cx.player.draw.clone().iter() {
+        cx.move_card(c, PileType::Exhaust, CardPilePosition::Bottom);
+    }
+    for k in 0..6 {
+        let c = cx.new_card(ids::card::STRIKE_IRONCLAD, 0).unwrap();
+        let card = &mut cx.cards[c as usize];
+        match k {
+            1 => card.dmg_bonus = 3,
+            2 => card.counter[0] = 2,
+            3 => card.base_replay = 1,
+            4 => card.kw_add = kw::RETAIN,
+            5 => card.enchant_amount = 2,
+            _ => {}
+        }
+        cx.move_card(c, PileType::Draw, CardPilePosition::Bottom);
+    }
+    for scratch in [0, 4896] {
+        let c = cx.new_card(ids::card::BEAT_DOWN, 0).unwrap();
+        cx.cards[c as usize].counter[0] = scratch;
+        cx.move_card(c, PileType::Draw, CardPilePosition::Bottom);
+    }
+    let mut rng = Rng::new(5);
+    let first = cx.clone();
+    let mut a = first.clone();
+    assert!(matches!(a.ask_pile(0, PileType::Draw, 1, 1, |_, _| true), Ask::Pending));
+    a.stage = Stage::AwaitChoice;
+    for _ in 0..8 {
+        let mut b = first.clone();
+        rng.shuffle(b.player.draw.as_mut_slice());
+        assert!(matches!(b.ask_pile(0, PileType::Draw, 1, 1, |_, _| true), Ask::Pending));
+        b.stage = Stage::AwaitChoice;
+        assert!(obs(&a) == obs(&b), "a draw-pile prompt leaked the order of cards that differ only in shown fields");
+    }
+}
+
+#[test]
 fn layout_sections_tile_the_observation() {
     let mut off = 0;
     for (name, o, sz) in observe::layout().iter() {

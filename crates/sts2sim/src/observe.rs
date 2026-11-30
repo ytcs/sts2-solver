@@ -184,7 +184,7 @@ impl Combat {
         self.modify_block_with(&s.block, target, amount, props, card, &mut crate::engine::Mods::new())
     }
 
-    fn obs_star_cost(&self, c: CardIdx) -> i32 {
+    pub(crate) fn obs_star_cost(&self, c: CardIdx) -> i32 {
         if self.card_has_star_cost_x(c) {
             -2
         } else if self.card_current_star_cost(c) < 0 {
@@ -298,6 +298,13 @@ impl Combat {
     }
 
     fn write_card(&self, w: &mut W, c: CardIdx, playable: Option<bool>, pre: Option<CardPreview>, snaps: &ModSnaps) {
+        for x in self.card_feats(c, playable, pre, snaps) {
+            w.n(x);
+        }
+    }
+
+    /// The `CARD_F` numbers a card row shows.
+    pub fn card_feats(&self, c: CardIdx, playable: Option<bool>, pre: Option<CardPreview>, snaps: &ModSnaps) -> [i32; CARD_F] {
         let card = &self.cards[c as usize];
         let d = content::card_def(card.id);
         let playable = match playable {
@@ -312,21 +319,23 @@ impl Combat {
         if card.flags & cflag::SINGLE_TURN_SLY != 0 {
             kw |= kw::SLY;
         }
-        w.n(card.id as i32 + 1);
-        w.n(card.upgrade as i32);
-        w.n(if d.x_cost { -1 } else { self.card_cost(c, true).max(0) });
-        w.n(playable);
-        w.n(kw as i32);
-        w.n(card.enchant as i32);
-        w.n(p.damage);
-        w.n(p.block);
-        w.n(card.counter[0] as i32);
-        w.n(card.counter[1] as i32);
-        w.n(card.enchant_amount as i32);
-        w.n(card.affliction as i32);
-        w.n(p.count);
-        w.n(if card.affliction != 0 { card.affliction_amount as i32 } else { 0 });
-        w.n(self.enchanted_replay_count(c));
+        [
+            card.id as i32 + 1,
+            card.upgrade as i32,
+            if d.x_cost { -1 } else { self.card_cost(c, true).max(0) },
+            playable,
+            kw as i32,
+            card.enchant as i32,
+            p.damage,
+            p.block,
+            shown_counter(card)[0],
+            shown_counter(card)[1],
+            card.enchant_amount as i32,
+            card.affliction as i32,
+            p.count,
+            if card.affliction != 0 { card.affliction_amount as i32 } else { 0 },
+            self.enchanted_replay_count(c),
+        ]
     }
 
     #[inline(always)]
@@ -833,11 +842,12 @@ impl Combat {
         for &c in pile.iter().take(MAX_CARDS) {
             let k = &self.cards[c as usize];
             let bonus = k.dmg_bonus / 10_000;
-            if k.enchant == 0 && k.affliction == 0 && k.counter == [0, 0] && bonus == 0 {
+            let counter = shown_counter(k);
+            if k.enchant == 0 && k.affliction == 0 && counter == [0, 0] && bonus == 0 {
                 continue;
             }
             keys.push([k.id as i32 + 1, k.upgrade as i32, k.enchant as i32, k.enchant_amount as i32, k.affliction as i32, k.affliction_amount as i32,
-                       k.counter[0] as i32, k.counter[1] as i32, bonus]);
+                       counter[0], counter[1], bonus]);
         }
         keys.as_mut_slice().sort_unstable();
         let n = keys.len().min(PILEX_N);
@@ -929,6 +939,14 @@ impl Combat {
             w.n(amount);
             w.n(tgt as i32);
         }
+    }
+}
+
+/// A card's counters as its face shows them: Beat Down and Decisions, Decisions keep play scratch there (picked card indices).
+fn shown_counter(k: &Card) -> [i32; 2] {
+    match k.id {
+        crate::ids::card::BEAT_DOWN | crate::ids::card::DECISIONS_DECISIONS => [0, 0],
+        _ => [k.counter[0] as i32, k.counter[1] as i32],
     }
 }
 
