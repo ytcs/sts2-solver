@@ -124,6 +124,8 @@ pub const OUTCOME_LOSS: i8 = -1;
 pub const OUTCOME_TRUNCATED: i8 = 2;
 pub const OUTCOME_UNIMPLEMENTED: i8 = 3;
 pub const OUTCOME_OVERFLOW: i8 = 4;
+/// The game's time-out (`ran_out_of_time`, Battleworn Dummy): survived, no reward; valued as a win without `win`.
+pub const OUTCOME_TIMEOUT: i8 = 5;
 
 #[inline]
 pub fn looped(cx: &Combat) -> bool {
@@ -242,6 +244,7 @@ fn step_one(
         let me = c.cr(0);
         match c.outcome {
             Outcome::Victory if !c.ran_out_of_time => end = Some((OUTCOME_WIN, cfg.win + cfg.hp_bonus * me.hp as f32 / me.max_hp.max(1) as f32)),
+            Outcome::Victory => end = Some((OUTCOME_TIMEOUT, cfg.hp_bonus * me.hp as f32 / me.max_hp.max(1) as f32)),
             _ => end = Some((OUTCOME_LOSS, cfg.loss)),
         }
     } else if cfg.turn_cap > 0 && slot.cx.player.turn_number > cfg.turn_cap as i32 {
@@ -254,8 +257,9 @@ fn step_one(
         *outcome = oc;
         *reward += r;
         let me = slot.cx.cr(0);
-        let end_frac = if oc == OUTCOME_WIN { me.hp as f32 / me.max_hp.max(1) as f32 } else { 0.0 };
-        slot.last = EpisodeInfo { scen: slot.scen, hp_lost: slot.hp0 - end_frac, hp_end: end_frac, len: slot.steps, hp_end_abs: if oc == OUTCOME_WIN { me.hp } else { 0 },
+        let alive = oc == OUTCOME_WIN || oc == OUTCOME_TIMEOUT;
+        let end_frac = if alive { me.hp as f32 / me.max_hp.max(1) as f32 } else { 0.0 };
+        slot.last = EpisodeInfo { scen: slot.scen, hp_lost: slot.hp0 - end_frac, hp_end: end_frac, len: slot.steps, hp_end_abs: if alive { me.hp } else { 0 },
                                   max_hp_end: me.max_hp, turns: slot.cx.player.turn_number };
         slot.episode += 1;
         slot.steps = 0;

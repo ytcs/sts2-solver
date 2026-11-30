@@ -3,7 +3,7 @@ use sts2sim::state::{Stage, MAX_POTIONS, PLAYER};
 use sts2sim::types::Outcome as Res;
 use sts2sim::Combat;
 
-/// Macro price vector. Equal to `search.rs` `terminal` + `spent_cost` for the same fields; aborts are priced as losses here.
+/// Macro price vector. Equal to `search.rs` `terminal` + `spent_cost` for the same fields (time-out included); aborts are priced as losses here.
 #[derive(Clone, Copy, Debug)]
 pub struct Price {
     pub win: f32,
@@ -58,8 +58,10 @@ impl Root {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum End {
     Win,
-    /// Death, defeat, ran out of time, loop (`ov::LOOP`), turn cap, or a repeated state on the line (stall).
+    /// Death, defeat, loop (`ov::LOOP`), turn cap, or a repeated state on the line (stall).
     Loss,
+    /// The game's time-out (`ran_out_of_time`, Battleworn Dummy): survived, no reward; priced as a win without `win`.
+    Timeout,
     /// Sim error (missing content, capacity overflow) or the solver's depth cap: priced as a loss so no line steers into it.
     Abort,
 }
@@ -99,6 +101,7 @@ impl Outcome {
     pub fn price(&self, p: &Price) -> f32 {
         let base = match self.end {
             End::Win => p.win + p.hp_bonus * (self.hp as f32 / self.max_hp.max(1) as f32),
+            End::Timeout => p.hp_bonus * (self.hp as f32 / self.max_hp.max(1) as f32),
             End::Loss | End::Abort => p.loss,
         };
         let mut c = 0.0;
@@ -127,7 +130,11 @@ pub fn end_of(cx: &Combat, p: &Price) -> Option<End> {
     } else if cx.overflow != 0 {
         Some(End::Abort)
     } else if cx.stage == Stage::Over {
-        Some(if cx.outcome == Res::Victory && !cx.ran_out_of_time { End::Win } else { End::Loss })
+        Some(match (cx.outcome == Res::Victory, cx.ran_out_of_time) {
+            (true, false) => End::Win,
+            (true, true) => End::Timeout,
+            _ => End::Loss,
+        })
     } else if p.turn_cap > 0 && cx.player.turn_number > p.turn_cap {
         Some(End::Loss)
     } else {

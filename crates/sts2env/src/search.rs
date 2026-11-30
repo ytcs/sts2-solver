@@ -10,7 +10,7 @@ use sts2sim::types::Outcome;
 use sts2sim::util::ArrayVec;
 use sts2sim::{Action, Combat, Scenario, ScenarioExtras};
 
-use crate::{EnvError, OUTCOME_LOSS, OUTCOME_OVERFLOW, OUTCOME_TRUNCATED, OUTCOME_UNIMPLEMENTED, OUTCOME_WIN, WORKER_STACK};
+use crate::{EnvError, OUTCOME_LOSS, OUTCOME_OVERFLOW, OUTCOME_TIMEOUT, OUTCOME_TRUNCATED, OUTCOME_UNIMPLEMENTED, OUTCOME_WIN, WORKER_STACK};
 
 const NONE: u32 = u32::MAX;
 pub const MAX_M: usize = 16;
@@ -106,7 +106,8 @@ fn end_score(cx: &Combat, oc: i8, r: f32, w: &Worth, root: &Root) -> f32 {
         return r;
     }
     match oc {
-        OUTCOME_WIN => {
+        // a worth table values the run state after the fight, which a time-out shares with a win (rewards are outside it)
+        OUTCOME_WIN | OUTCOME_TIMEOUT => {
             let c = end_class(cx.cr(0).hp);
             w.u[c] + if w.has_pot { pot_bonus(w, &held(cx, root), c) } else { 0.0 }
         }
@@ -448,6 +449,7 @@ fn terminal(cx: &Combat, steps: u32, max_steps: u32, cfg: &SearchCfg) -> Option<
                 let frac = me.hp as f32 / me.max_hp.max(1) as f32;
                 Some((OUTCOME_WIN, cfg.win + cfg.hp_bonus * frac))
             }
+            Outcome::Victory => Some((OUTCOME_TIMEOUT, cfg.hp_bonus * (me.hp as f32 / me.max_hp.max(1) as f32))),
             _ => Some((OUTCOME_LOSS, cfg.loss)),
         }
     } else if cfg.turn_cap > 0 && cx.player.turn_number > cfg.turn_cap as i32 {
@@ -723,8 +725,9 @@ impl Block {
 
     fn record(&mut self, sh: &Shared, outcome: i8) {
         let me = self.main.cr(0);
-        let end_frac = if outcome == OUTCOME_WIN { me.hp as f32 / me.max_hp.max(1) as f32 } else { 0.0 };
-        let hp_end_abs = if outcome == OUTCOME_WIN { me.hp } else { 0 };
+        let alive = outcome == OUTCOME_WIN || outcome == OUTCOME_TIMEOUT;
+        let end_frac = if alive { me.hp as f32 / me.max_hp.max(1) as f32 } else { 0.0 };
+        let hp_end_abs = if alive { me.hp } else { 0 };
         let now = pot_ids(&self.main);
         let pot_kept = (0..POT).filter(|&k| self.pot_start[k] != u16::MAX && now[k] == self.pot_start[k]).fold(0u16, |b, k| b | 1 << k);
         let dealt = self.dealt as f32 / self.foe0.max(1) as f32;
