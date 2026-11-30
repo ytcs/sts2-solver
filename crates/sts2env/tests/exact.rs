@@ -993,3 +993,29 @@ fn blind_decision_reads_only_the_visible_state() {
     assert_eq!(a.line[0], b.line[0]);
     assert!(a.decisions > 0 && a.steps > 0);
 }
+
+#[test]
+fn dead_end_start_returns_and_is_never_chosen() {
+    use sts2env::exact::blind::{decide, Pimc};
+    // Charge: pick exactly 2 draw-pile cards; picking the last candidate first leaves no ascending completion
+    let deck = ["CHARGE"; 5].iter().chain(["STRIKE_REGENT"; 6].iter()).copied().collect::<Vec<_>>();
+    let cx = tiny(json_char(ironclad(&deck, &[], 30, "dead"), "REGENT"), 60);
+    let mut buf = ActionBuf::new();
+    let charge = (0..cx.player.hand.len()).find(|&i| cx.cards[cx.player.hand[i] as usize].id == sts2sim::ids::card::CHARGE).expect("a Charge in hand");
+    let mut at = cx.clone();
+    assert!(at.step(Action::PlayCard { hand_pos: charge as u8, target: sts2sim::types::NO }));
+    let d = at.decision.as_ref().expect("Charge asks");
+    assert_eq!((d.min, d.max), (2, 2));
+    let last = (at.decision_view(d).len() - 1) as u8;
+    let mut dead = at.clone();
+    assert!(dead.step(Action::Pick { idx: last }));
+    assert!(sts2env::exact::brute::actions(&dead, Enum::Reduced, &mut buf).is_empty(), "dead end");
+    let p = Price::default();
+    for f in [Finder::Random, Finder::Nrpa { level: 1, iters: 8 }, Finder::GoExplore { explore: 20 }, sts2env::exact::finders::LABEL] {
+        assert_eq!(find(&dead, f, &p, 1000, 1).value, p.loss);
+    }
+    for blind in [true, false] {
+        let r = decide(&at, Root::of(&cx), &p, None, Pimc { n: 2, s: 2000, blind }, 3);
+        assert!(r.legal > 1 && r.action != Some(Action::Pick { idx: last }));
+    }
+}

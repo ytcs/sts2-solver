@@ -52,10 +52,14 @@ pub struct Decision {
 /// samples and finder seeds (never read from `cx`).
 pub fn decide(cx: &Combat, root: Root, p: &Price, allow: Option<&dyn Fn(&Combat, Action) -> bool>, cfg: Pimc, seed: u64) -> Decision {
     let mut buf = ActionBuf::new();
-    let mut acts = actions(cx, Enum::Reduced, &mut buf);
-    if let Some(f) = allow {
-        acts.retain(|&a| f(cx, a));
-    }
+    let mut legal = |c: &Combat| {
+        let mut a = actions(c, Enum::Reduced, &mut buf);
+        if let Some(f) = allow {
+            a.retain(|&b| f(c, b));
+        }
+        a
+    };
+    let acts = legal(cx);
     let k = acts.len();
     if k <= 1 {
         return Decision { action: acts.first().copied(), legal: k, ..Decision::default() };
@@ -68,11 +72,7 @@ pub fn decide(cx: &Combat, root: Root, p: &Price, allow: Option<&dyn Fn(&Combat,
         let si = mix(seed, i as u64);
         let st = if cfg.blind { sample(cx, si) } else { cx.clone() };
         if cfg.blind {
-            let mut b = actions(&st, Enum::Reduced, &mut buf);
-            if let Some(f) = allow {
-                b.retain(|&a| f(&st, a));
-            }
-            assert_eq!(b, acts, "a determinization changed the legal actions");
+            assert_eq!(legal(&st), acts, "a determinization changed the legal actions");
         }
         for (j, &a) in acts.iter().enumerate() {
             let mut c = st.clone();
@@ -80,6 +80,8 @@ pub fn decide(cx: &Combat, root: Root, p: &Price, allow: Option<&dyn Fn(&Combat,
             let enemy_hp = |c: &Combat| c.enemies.iter().map(|&m| c.cr(m).hp.max(0)).sum::<i32>();
             let (v, l) = match end_of(&c, p) {
                 Some(e) => (Outcome::of(&c, &root, e).price(p), enemy_hp(&c)),
+                // a pick no ascending completion can finish (the same selection is reachable in order): never chosen
+                None if legal(&c).is_empty() => (p.loss, i32::MAX / 2),
                 None => {
                     let (f, ends) = find_hooked(&c, LABEL, p, &[budget], mix(si, 1), hook);
                     steps += budget;

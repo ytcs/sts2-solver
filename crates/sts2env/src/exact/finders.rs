@@ -148,6 +148,14 @@ fn none() -> Best {
 }
 
 impl Ctx<'_> {
+    fn finish(mut self) -> (Vec<Found>, Ends) {
+        while self.snaps.len() < self.marks.len() {
+            let s = self.snap();
+            self.snaps.push(s);
+            self.ends.fronts.push(self.ends.front.clone());
+        }
+        (self.snaps, self.ends)
+    }
     fn out(&self) -> bool {
         self.steps >= self.budget
     }
@@ -273,6 +281,12 @@ pub fn find_hooked(cx: &Combat, f: Finder, p: &Price, marks: &[u64], seed: u64, 
         snaps: Vec::new(),
         ends: Ends::default(),
     };
+    // A terminal or dead-end start (e.g. a pick no ascending completion can finish) offers no step: every finder would spin.
+    if end_of(cx, p).is_some() || x.acts(cx).is_empty() {
+        x.end(cx, &[]);
+        POOL.set(std::mem::take(&mut x.pool));
+        return x.finish();
+    }
     match f {
         Finder::Random => {
             while !x.out() {
@@ -298,12 +312,7 @@ pub fn find_hooked(cx: &Combat, f: Finder, p: &Price, marks: &[u64], seed: u64, 
         }
     }
     POOL.set(std::mem::take(&mut x.pool));
-    while x.snaps.len() < marks.len() {
-        let s = x.snap();
-        x.snaps.push(s);
-        x.ends.fronts.push(x.ends.front.clone());
-    }
-    (x.snaps, x.ends)
+    x.finish()
 }
 
 fn mix(h: u64, x: u64) -> u64 {
