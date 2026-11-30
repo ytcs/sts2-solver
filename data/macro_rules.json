@@ -1,9 +1,0 @@
-{
-  "_doc": "Residual macro terms (docs/plan.md stage A: only what search cannot see - gold economy, max HP, potion slots - plus the rollouts' structural deadline rule); agent/terms.py: types, variables, syntax. Picks, removals and upgrades are priced by search vs the acts still to clear (price.search_check). MACRO_RULES=off drops all terms.",
-  "terms": {
-    "removal_first": {"type": "flag", "on": ["shop"], "when": "deck_size >= 12 and gold >= removal_cost", "tag": "[hyp]", "skill": "sts2-deckbuilding 2.7c: removals before marginal cards; E66: removal +0.18 at the act-3 shop"},
-    "keep_gold_for_removal": {"type": "flag", "on": ["shop"], "when": "deck_size >= 18", "tag": "[hyp]", "skill": "sts2-deckbuilding 6: keep gold for later; E64: 45-415 gold unspent at act-3 deaths while decks bloated"},
-    "max_hp_value": {"type": "adjust", "on": ["event"], "when": "max_hp_delta != 0", "value": "0.004 * max_hp_delta", "tag": "[hyp]", "skill": "max HP is a whole-run resource the staged price horizon (next-act readiness) barely sees: BASE0015 Tablet of Truth kept deciphering, -21 max HP for 3 random upgrades (Keep Deciphering -12 priced +0.011 ready; search check -0.031); test: A/B + the event's search check"},
-    "deadline": {"type": "margin", "on": ["card_reward"], "when": "safe_now", "value": "0.03", "tag": "[hyp]", "skill": "user: a later floor knows more, an early draft carries more regret: take a card now only if a fight before the next offer needs it; plan stage A skip/deadline (rollouts: structural rule, predictor values)"}
-  }
-}

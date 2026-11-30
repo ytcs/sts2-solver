@@ -4,7 +4,7 @@ blast; data/bench/leaf_values.json, states and play-out targets from tools/leaf_
 Pass: the candidate within 2 se of the target at every state (se floored at 1/n) and its mean |error| below the reference's, and within 2 se
 at >= --holdout-share of the states that have targets in each held-out file (data/bench/contrast_holdout.json: community decks;
 data/bench/contrast_weak.json: weak bot decks; tools/contrast.py). Exit 1 on fail.
-usage: python tools/death_gate.py --ckpt CAND [--ref models/solver_r9.pt] [--bench data/bench/leaf_values.json] [--holdout FILE ...] --out FILE"""
+usage: python tools/death_gate.py --ckpt CAND --ref INCUMBENT [--bench data/bench/leaf_values.json] [--holdout FILE ...] --out FILE"""
 import argparse, json, os, sys
 
 import numpy as np
@@ -29,7 +29,7 @@ def errors(ckpt, items):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
-    ap.add_argument("--ref", default=os.path.join(ROOT, "models", "solver_r9.pt"))
+    ap.add_argument("--ref", required=True)
     ap.add_argument("--bench", default=os.path.join(ROOT, "data", "bench", "leaf_values.json"))
     ap.add_argument("--holdout", nargs="+", default=[os.path.join(ROOT, "data", "bench", f) for f in ("contrast_holdout.json", "contrast_weak.json")])
     ap.add_argument("--holdout-share", type=float, default=0.8)

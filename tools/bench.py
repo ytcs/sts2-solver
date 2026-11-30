@@ -205,64 +205,11 @@ def recorded_slice(runs_dir):
     return out
 
 
-def _expert_card(s):
-    m = re.match(r"^([A-Z_]+)(\+?)(?:\((\w+)\))?\??(?: x(\d+))?$", s.strip())
-    cid, up, ench, n = m.groups()
-    c = {"id": cid, "upgrade": int(bool(up))}
-    if ench:
-        c["enchantment"] = {"id": ench.upper(), "amount": 1}
-    return [c] * int(n or 1)
-
-
-def _hp(s):
-    return tuple(int(x) for x in re.match(r"(\d+)/(\d+)", s).groups())
-
-
-def expert_slice():
-    import sts2
-    import pools
-    out = []
-    names = set(sts2.names()["relic"]) | set(sts2.names()["potion"])
-    clean = lambda xs: [x.rstrip("?") for x in xs if x.rstrip("?") in names]  # noqa: E731
-    for path in sorted(glob.glob(os.path.join(ROOT, "data", "expert", "*.json"))):
-        d = json.load(open(path))
-        who, ch, acts = os.path.splitext(os.path.basename(path))[0], d["meta"]["character"], d["meta"]["acts"]
-        base = dict(ascension=d["meta"]["ascension"], character=ch, max_energy=3, base_orb_slots=3 if ch == "DEFECT" else 0, max_potion_slots=2, gold=0, potions=[])
-        macro = d["macro"]
-        for i, m in enumerate(macro):
-            if m["kind"] != "act_boundary" or not m.get("deck"):
-                continue
-            act = sum(x["kind"] == "act_boundary" for x in macro[:i + 1])
-            anc = next((x for x in macro[i + 1:] if x["kind"] == "ancient"), {})
-            hp, max_hp = _hp(anc.get("hp") or m["hp"])
-            deck = [c for s in m["deck"] for c in _expert_card(s)]
-            sc = dict(base, hp=hp, max_hp=max_hp, act=act, total_floor=ACT_FIRST_FLOOR[act], seed=f"{who}-a{act}", deck=deck,
-                      relics=clean(m["relics"] + [anc.get("choice", "")]))
-            fam = f"expert:{who}:a{act}"
-            for e in _gate_encounters(acts[act]):
-                out.append(_tag(dict(sc, encounter=e), f"{fam}@{e}", source="expert", character=ch, archetype="expert act start", family=fam, deck=fam,
-                                base=None, enabler=None, act_name=acts[act]))
-        for f in d["fights"]:
-            st = f["start"]
-            if not st.get("deck"):
-                continue
-            enc = f["encounter"].rstrip("?")
-            act = next(i for i, a in enumerate(acts) if enc in _gate_encounters(a) + pools.pool(a, "weak") + pools.pool(a, "regular"))
-            hp, max_hp = _hp(st["hp"])
-            sc = dict(base, encounter=enc, hp=hp, max_hp=max_hp, act=act, total_floor=f["floor"], seed=f"{who}-{f['id']}",
-                      deck=[c for s in st["deck"] for c in _expert_card(s)], relics=clean(st["relics"]),
-                      potions=[{"id": p, "slot": k} for k, p in enumerate(clean(st.get("potions", [])))])
-            fam = f"expert:{who}:f{f['floor']}"
-            out.append(_tag(sc, f"{fam}@{enc}", source="expert", character=ch, archetype="expert fight", family=fam, deck=fam, base=None, enabler=None,
-                            act_name=acts[act]))
-    return out
-
-
 def plans_slice(runs_dir):
     import sts2
     mp = _multiplayer_only()
     keep, dropped = [], {}
-    for sc in plan_slice() + recorded_slice(runs_dir) + expert_slice():
+    for sc in plan_slice() + recorded_slice(runs_dir):
         why = "multiplayer-only card" if any(_cid(c) in mp for c in sc["deck"]) else None
         if why is None:
             try:
@@ -548,7 +495,7 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build"); b.add_argument("--force", action="store_true"); b.add_argument("--pairs", type=int, default=300)
-    bp = sub.add_parser("build-plans", help="the plans slice: plan-library, recorded and expert decks, labelled by the live solver")
+    bp = sub.add_parser("build-plans", help="the plans slice: plan-library and recorded decks, labelled by the live solver")
     bp.add_argument("--force", action="store_true"); bp.add_argument("--dry", action="store_true", help="assemble and validate only")
     bp.add_argument("--runs", default=os.path.join(ROOT, "runs")); bp.add_argument("--roots", type=int, default=512); bp.add_argument("--threads", type=int, default=None)
     bp.add_argument("--chunk", type=int, default=32, help="fights per solve call; finished chunks resume from target/bench/plans_partial.json")

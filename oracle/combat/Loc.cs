@@ -53,7 +53,7 @@ public static class Loc
         catch (Exception e) when (e is SmartFormat.Core.Formatting.FormattingException || e is SmartFormat.Core.Parsing.ParsingErrors) { return raw; }
     }
 
-    // Godot 4 pack directory (formats 2 and 3), as tools/dashboard/pck.py.
+    // Godot 4 pack directory (formats 2 and 3).
     public static IEnumerable<(string name, byte[] bytes)> ReadPck(string path, string prefix, string suffix)
     {
         using var f = File.OpenRead(path);

@@ -58,6 +58,6 @@ def act_names(act_index):
 
 @functools.cache
 def reward_values():
-    """measured reward values in P(win) points (data/reward_values.json from tools/reward_values.py); {} when absent"""
+    """measured reward values in P(win) points (data/reward_values.json, E103); {} when absent"""
     p = os.path.join(os.path.dirname(__file__), "..", "data", "reward_values.json")
     return json.load(open(p)) if os.path.exists(p) else {}
