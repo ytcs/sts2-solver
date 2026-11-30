@@ -49,7 +49,7 @@ class Solver:
         res = []
         for i in range(S):
             r = np.array(rows[i::S] if per is None else per[i], dtype=np.float64)
-            valid = (r[:, 0] == 1) | (r[:, 0] == -1) | (r[:, 0] == 2)
+            valid = (r[:, 0] == 1) | (r[:, 0] == -1) | (r[:, 0] == 2) | (r[:, 0] == 5)
             win = (r[:, 0] == 1) & valid
             n = int(valid.sum())
             p = win.sum() / max(n, 1)

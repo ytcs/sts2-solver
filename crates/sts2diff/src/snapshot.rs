@@ -189,7 +189,7 @@ fn run_end(cx: &Combat) -> Value {
         })
         .collect();
     json!({
-        "extra_rewards": {"card": r.hunt, "removal": r.grimoire, "gold": r.royalties, "gold_stolen_back": r.heist, "special_card": r.returned.count_ones()},
+        "extra_rewards": {"card": r.hunt, "removal": r.grimoire, "gold": r.royalties, "gold_stolen_back": r.heist, "special_card": r.returned.count_ones(), "other": 0},
         "gold_share_e6": (cx.gold_share() as f64 * 1e6).round() as i64,
         "ran_out_of_time": cx.ran_out_of_time,
         "deck": deck,
