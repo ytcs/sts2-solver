@@ -10,7 +10,7 @@ In: deck, relics, potions, HP, encounter (A10). Out: play maximising the fight o
 | `rl/predictor.py` | fight-start outcome distribution for macro pricing |
 | `rl/exit.py` | training (expert iteration) |
 | `rl/engine.py` | `Engine`: live decisions and tables (with `rl/proposal.py`, `potions.py`, `pools.py`, `plans.py`) |
-| `tools/gen_train.py` | A10 scenario sets (`--seed`, `--energy-prob`, `--drop-unwinnable`) |
+| `tools/gen_train.py` | A10 scenario sets (`--seed`, `--energy-prob`) |
 
 ## Search
 - Each decision: candidates x determinized futures (`Combat::determinize`: pile orders below the known top cards and all 9 RNG streams resampled, visible state unchanged). Candidates: top-M by policy, or with `cover` every distinct legal action. A future plays the policy for `LEAF_TURNS` = 2 player turns, then the value head. Root plays the best mean q.
@@ -40,5 +40,3 @@ In: deck, relics, potions, HP, encounter (A10). Out: play maximising the fight o
 - Env step (7.9 us, 1 thread): look-ahead ~52%, hook snapshots ~15%. 5x32 search: ~57 snapshots per observation row; `Combat` clones ~30% of a projection.
 - Profilers: `crates/sts2env/examples/searchprof.rs`, `envprof.rs`, `sampleprof.rs` (Windows); feature `obs_prof`.
 
-## Provably unwinnable fights (`sts2.provably_unwinnable`, `crates/sts2sim/src/bounds.rs`)
-Relaxes the game in the player's favour and proves the enemy still cannot die first: every card pure (energy, fixed damage/block, Vulnerable/Weak; 28 Ironclad + 28 Silent cards), fight-irrelevant relics only, no potions/powers/enchantments, one non-reactive enemy, per-turn any affordable subset, DP over turns. Soundness `[sim]`: no policy won a flagged fight (3 seeds x ~530 x 20k). Not in the gate; coverage on random decks is small.

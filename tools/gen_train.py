@@ -22,7 +22,6 @@ def main():
     ap.add_argument("--enchant", type=float, default=0.02)
     ap.add_argument("--no-stratagem", action="store_true")
     ap.add_argument("--energy-prob", type=float, default=0.0, help="fraction of scenarios with 4-7 energy a turn (the base set has 4+ in 3%% and 5+ in 0.03%%: decks with Pyre / Lantern / Seal of Gold are outside it)")
-    ap.add_argument("--drop-unwinnable", action="store_true", help="drop fights `sts2.provably_unwinnable` proves lost (see docs/solver.md)")
     a = ap.parse_args()
     g = fg.Gen(a.catalog)
     chars = a.character.split(",") if a.character else None
@@ -47,20 +46,11 @@ def main():
         s.pop("policy", None)
         if a.energy_prob and random.Random(f"energy/{a.seed}/{i}").random() < a.energy_prob:
             s["max_energy"] = random.Random(f"energy2/{a.seed}/{i}").choices([4, 5, 6, 7], [50, 25, 15, 10])[0]
-        try:
-            import sts2
-            why = sts2.provably_unwinnable(s)
-        except Exception:
-            why = None
-        s.setdefault("meta", {})["proved_unwinnable"] = why or False
-        if why and a.drop_unwinnable:
-            continue
         s["name"] = f"tr{a.seed}_{s['name']}"
         out.append(s)
     json.dump(out, open(a.out, "w"))
     from collections import Counter
-    n_lost = sum(1 for s in out if s['meta'].get('proved_unwinnable'))
-    print(f"{len(out)} scenarios ({n_lost} provably unwinnable) -> {a.out}; characters {dict(Counter(s['character'] for s in out))}; "
+    print(f"{len(out)} scenarios -> {a.out}; characters {dict(Counter(s['character'] for s in out))}; "
           f"rooms/enc sample {dict(Counter(s['encounter'] for s in out).most_common(6))}")
 
 

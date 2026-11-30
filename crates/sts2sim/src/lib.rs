@@ -1,6 +1,5 @@
 #![recursion_limit = "512"]
 
-pub mod bounds;
 pub mod content;
 pub mod dec;
 pub mod defs;

@@ -1,17 +1,13 @@
 import json
 import numpy as np
 
-from ._sts2 import Sim, replay as _replay, replay_rows as _replay_rows, SearchEnginePy as _SearchEngine, BatchEnv as _BatchEnv, FightStartsPy as _FightStarts, obs_size, action_space, layout, names, provably_unwinnable as _provably_unwinnable  # noqa: F401
+from ._sts2 import Sim, replay as _replay, replay_rows as _replay_rows, SearchEnginePy as _SearchEngine, BatchEnv as _BatchEnv, FightStartsPy as _FightStarts, obs_size, action_space, layout, names  # noqa: F401
 
 OBS_SIZE = obs_size()
 ACTIONS = action_space()
 OBS_VERSION = layout()["consts"]["OBS_VERSION"]
 OBS_SIZE_V2 = layout()["consts"]["OBS_SIZE_V2"]
 _ENC = json.JSONEncoder(check_circular=False, separators=(",", ":"))
-
-
-def provably_unwinnable(scenario):
-    return _provably_unwinnable(json.dumps(scenario))
 
 
 class VecEnv:

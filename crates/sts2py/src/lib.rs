@@ -398,12 +398,6 @@ fn action_space() -> usize {
     sts2env::ACTIONS
 }
 
-#[pyfunction]
-fn provably_unwinnable(scenario_json: &str) -> PyResult<Option<String>> {
-    let v: serde_json::Value = serde_json::from_str(scenario_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let (sc, ex) = sts2diff::convert::scenario_ex(&v).map_err(PyValueError::new_err)?;
-    Ok(sts2sim::bounds::provably_unwinnable(&sc, &ex).map(|p| p.describe()))
-}
 
 #[pyfunction]
 fn names(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
@@ -455,6 +449,5 @@ fn _sts2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(action_space, m)?)?;
     m.add_function(wrap_pyfunction!(layout, m)?)?;
     m.add_function(wrap_pyfunction!(names, m)?)?;
-    m.add_function(wrap_pyfunction!(provably_unwinnable, m)?)?;
     Ok(())
 }
