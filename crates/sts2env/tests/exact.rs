@@ -24,6 +24,17 @@ fn ironclad(deck: &[&str], potions: &[&str], hp: i32, seed: &str) -> serde_json:
         "max_potion_slots": 2, "gold": 99, "seed": seed, "deck": deck, "relics": [], "potions": potions})
 }
 
+fn json_enc(mut v: serde_json::Value, enc: &str) -> serde_json::Value {
+    v["encounter"] = enc.into();
+    v
+}
+
+fn silent(deck: &[&str], hp: i32, seed: &str) -> serde_json::Value {
+    let mut v = ironclad(deck, &[], hp, seed);
+    v["character"] = "SILENT".into();
+    v
+}
+
 fn scenarios() -> Vec<(&'static str, Combat, i32)> {
     vec![
         ("strikes", tiny(ironclad(&["STRIKE_IRONCLAD", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD"], &[], 12, "a"), 14), 4),
@@ -32,6 +43,11 @@ fn scenarios() -> Vec<(&'static str, Combat, i32)> {
         ("armaments", tiny(ironclad(&["ARMAMENTS", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "STRIKE_IRONCLAD"], &[], 10, "d"), 18), 3),
         ("true_grit", tiny(ironclad(&["TRUE_GRIT", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "STRIKE_IRONCLAD", "BASH"], &[], 10, "e"), 22), 3),
         ("purity", tiny(ironclad(&["PURITY", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD"], &[], 10, "g"), 6), 1),
+        ("reshuffle", tiny(ironclad(&["STRIKE_IRONCLAD", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "DEFEND_IRONCLAD", "BASH", "STRIKE_IRONCLAD"], &[], 14, "h"), 30), 2),
+        ("boomerang", tiny(json_enc(ironclad(&["SWORD_BOOMERANG", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD"], &[], 12, "i"), "SLIMES_WEAK"), 9), 3),
+        ("infernal", tiny(ironclad(&["INFERNAL_BLADE", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD"], &[], 12, "j"), 16), 2),
+        ("brew", tiny(ironclad(&["STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "BASH"], &["GAMBLERS_BREW"], 12, "k"), 20), 2),
+        ("acrobatics", tiny(silent(&["ACROBATICS", "STRIKE_SILENT", "DEFEND_SILENT", "STRIKE_SILENT", "DEFEND_SILENT", "NEUTRALIZE"], 12, "l"), 22), 2),
         ("hopeless", tiny(ironclad(&["DEFEND_IRONCLAD", "DEFEND_IRONCLAD"], &["BLOCK_POTION"], 3, "f"), 300), 3),
     ]
 }
@@ -58,7 +74,8 @@ fn brute_force_tiny_scenarios() {
         let red = solve(&cx, &cfg(cap, Enum::Reduced));
         let s = &raw.stats;
         println!(
-            "{name}: value {:.4} {:?} hp {} pots_gone {} line {} | raw nodes {} leaves {} branch {:.2} choice {}/{:.2} depth {} cycles {} aborts {} | reduced nodes {} value {:.4}",
+            "{name} ({} enemies): value {:.4} {:?} hp {} pots_gone {} line {} | raw nodes {} leaves {} branch {:.2} choice {}/{:.2} depth {} cycles {} aborts {} | reduced nodes {} value {:.4}",
+            cx.enemies.len(),
             raw.value,
             raw.out.end,
             raw.out.hp,
@@ -524,4 +541,16 @@ fn key_repeats_after_pick_toggle() {
     assert_ne!(key(&c), k0);
     assert!(c.step(Action::Pick { idx: 0 }));
     assert_eq!(key(&c), k0, "deselect returns to the same state");
+}
+
+#[test]
+fn any_abort_unproves() {
+    let (_, cx, cap) = scenarios().remove(0);
+    let s = solve(&cx, &BruteCfg { node_budget: 10, ..cfg(cap, Enum::Raw) });
+    assert!(s.stats.aborts > 0 && !s.proved);
+    let s = solve(&cx, &BruteCfg { max_depth: 3, ..cfg(cap, Enum::Raw) });
+    assert!(s.stats.aborts > 0 && !s.proved);
+    let mut broken = cx.clone();
+    broken.overflow |= 1;
+    assert!(!solve(&broken, &cfg(cap, Enum::Raw)).proved);
 }

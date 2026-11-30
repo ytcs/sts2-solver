@@ -60,7 +60,7 @@ pub struct Solution {
     pub value: f32,
     pub line: Vec<Action>,
     pub out: Outcome,
-    /// Every line was enumerated to its end (no depth cap, budget or dedup cut).
+    /// Every line was enumerated to a real end: no abort anywhere (budget, depth cap, dedup cut, sim error, dead end).
     pub proved: bool,
     pub stats: Stats,
 }
@@ -84,7 +84,7 @@ fn copy_of(pool: &mut Vec<Box<Combat>>, src: &Combat) -> Box<Combat> {
     }
 }
 
-fn actions(cx: &Combat, e: Enum, buf: &mut ActionBuf) -> Vec<Action> {
+pub fn actions(cx: &Combat, e: Enum, buf: &mut ActionBuf) -> Vec<Action> {
     cx.legal_actions(buf);
     if e == Enum::Raw {
         return buf.iter().copied().collect();
@@ -110,14 +110,13 @@ pub fn solve(cx: &Combat, cfg: &BruteCfg) -> Solution {
     let root = Root::of(cx);
     let p = &cfg.price;
     let mut st = Stats::default();
-    let mut proved = true;
     let leaf = |c: &Combat, end: End| -> (f32, Outcome) {
         let o = Outcome::of(c, &root, end);
         (o.price(p), o)
     };
     if let Some(end) = end_of(cx, p) {
         let (value, out) = leaf(cx, end);
-        return Solution { value, line: Vec::new(), out, proved, stats: st };
+        return Solution { value, line: Vec::new(), out, proved: end != End::Abort, stats: st };
     }
     let mut pool: Vec<Box<Combat>> = Vec::new();
     let mut buf = ActionBuf::new();
@@ -155,7 +154,7 @@ pub fn solve(cx: &Combat, cfg: &BruteCfg) -> Solution {
                 None => {
                     let mut line = line;
                     line.reverse();
-                    return Solution { value: v, line, out: o, proved, stats: st };
+                    return Solution { value: v, line, out: o, proved: st.aborts == 0, stats: st };
                 }
             }
             continue;
@@ -163,7 +162,6 @@ pub fn solve(cx: &Combat, cfg: &BruteCfg) -> Solution {
         let a = f.acts[f.next];
         f.next += 1;
         if st.nodes >= cfg.node_budget {
-            proved = false;
             st.aborts += 1;
             let (v, o) = leaf(&f.cx, End::Abort);
             offer(f, a, v, o, Vec::new());
@@ -189,10 +187,8 @@ pub fn solve(cx: &Combat, cfg: &BruteCfg) -> Solution {
                 st.cycles += 1;
                 Some(End::Loss)
             } else if depth >= cfg.max_depth {
-                proved = false;
                 Some(End::Abort)
             } else if cfg.dedup && seen.contains(&k) {
-                proved = false;
                 st.hits += 1;
                 Some(End::Abort)
             } else {
