@@ -3,7 +3,7 @@
 blast; data/bench/leaf_values.json, states and play-out targets from tools/leaf_bench.py build) against the play-out win rate.
 Pass: the candidate within 2 se of the target at every state (se floored at 1/n) and its mean |error| below the reference's, and within 2 se
 at >= --holdout-share of the states that have targets in each held-out file (data/bench/contrast_holdout.json: community decks;
-data/bench/contrast_weak.json: weak bot decks; tools/contrast.py). Exit 1 on fail.
+data/bench/contrast_weak.json: weak bot decks). Exit 1 on fail.
 usage: python tools/death_gate.py --ckpt CAND --ref INCUMBENT [--bench data/bench/leaf_values.json] [--holdout FILE ...] --out FILE"""
 import argparse, json, os, sys
 

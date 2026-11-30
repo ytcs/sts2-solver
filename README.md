@@ -15,10 +15,9 @@ Oracle (the real game's code headless; .NET 9, Steam app 2868840 installed): `do
 - Fuzz: `python tools/fuzz_gen_mix.py --n 1500 --seed r3 --out target/fz/r3 --jobs 6` (`docs/simulator.md`). Per-entity sweep: `tools/card_sweep.py`.
 
 ## Training and evaluation
-- Expert iteration: `tools/collect.sh <rl/exit.py collect args>`, `rl/exit.py train --init --data --out`. Pools: `tools/gen_train.py`, `gen_curriculum.py`, `signal_pool.py`, `round_pool.py`, `round_decks.py`, `round_roots.py`, `round_shards.py`, `contrast.py`. After a simulator change: `tools/prune_divergent.py`.
+- Expert iteration: `tools/collect.sh <rl/exit.py collect args>`, `rl/exit.py train --init --data --out`. Pools: `tools/gen_train.py`, `gen_curriculum.py`; death bench `tools/leaf_bench.py`.
 - Promotion gates: `tools/death_gate.py`, `tools/power_coverage.py gate`, `tools/bench.py score|play`, `tools/nearmiss_bench.py eval`.
-- Benchmarks: `tools/bench_search.py`, `tools/leaf_bench.py`, `tools/engine_ab.py`, `tools/headroom.py`, `tools/fight_calib.py` + `calib_fit.py` (predictor calibration).
-- Community replays: `tools/codex.py`, `tools/codex_replay.py`, `tools/human_gap.py`.
+- Benchmarks: `tools/bench.py build|build-plans|relabel|score|play|screen`, `tools/nearmiss_bench.py build|eval`.
 - Pods: `scripts/pod_job.sh`, `pod_setup.sh`, `pod_guard.sh`.
 
 ## Layout
@@ -26,8 +25,8 @@ Oracle (the real game's code headless; .NET 9, Steam app 2868840 installed): `do
 |---|---|
 | `crates/` | `sts2sim` simulator, `sts2env` batch env + search, `sts2py` bindings, `sts2diff` differential tester |
 | `oracle/` | the game's code headless (`combat/`: traces, run replay, server), regression traces, RNG goldens |
-| `rl/` | network, outcome head, search driver, `Engine`, fight rebuild, training, predictor |
-| `tools/` | gate, fuzz, generators, benches, promotion gates, community replays |
+| `rl/` | network, outcome head, search driver, `Engine`, training, predictor |
+| `tools/` | gate, fuzz, generators, benches, promotion gates |
 | `scripts/` | pod scripts; `porting/` (rerun after a game update: `gen_defs.py`, `gen_ids.py`, `gen_relics.py`, `flag_multiplayer_cards.py`) |
 | `docs/` | `plan.md`, `simulator.md`, `solver.md`, `game-bugs.md`, `research/` (`evidence.md`, `game_code.md`) |
 | `data/`, `models/` | catalog, pools, bench / train sets; network pointers |

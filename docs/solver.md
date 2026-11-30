@@ -9,9 +9,8 @@ In: deck, relics, potions, HP, encounter (A10). Out: play maximising the fight o
 | `rl/solver.py` | `Solver`: batch solver |
 | `rl/predictor.py` | fight-start outcome distribution for macro pricing |
 | `rl/exit.py` | training (expert iteration) |
-| `rl/engine.py` | `Engine`: live decisions and tables (with `rl/proposal.py`, `potions.py`, `pools.py`, `plans.py`; `rl/fight.py`: fight rebuild and replay) |
+| `rl/engine.py` | `Engine`: live decisions and tables (with `rl/proposal.py`, `potions.py`, `pools.py`, `plans.py`) |
 | `tools/gen_train.py` | A10 scenario sets (`--seed`, `--energy-prob`, `--drop-unwinnable`) |
-| `tools/bench_search.py` | search quality vs a Monte Carlo referee |
 
 ## Search
 - Each decision: candidates x determinized futures (`Combat::determinize`: pile orders and all 9 RNG streams resampled, visible state unchanged). Candidates: top-M by policy, or with `cover` every distinct legal action. A future plays the policy for `LEAF_TURNS` = 2 player turns, then the value head. Root plays the best mean q.

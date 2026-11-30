@@ -14,7 +14,6 @@ ATTEMPTS, PAIR_ATTEMPTS, SHUFFLES = 8, 256, 8
 BENCH_SETS = ("eval", "corpus", "mix", "tail")
 SETS = BENCH_SETS + ("plans",)
 PLANS_ATTEMPTS = 16
-ACT_FIRST_FLOOR = (2, 19, 35)
 POOL_KINDS = ("weak", "regular", "elite", "boss")
 RARITY_RANK = {"Rare": 3, "Uncommon": 2, "Common": 1}
 
@@ -96,27 +95,9 @@ def _tag(sc, name, **meta):
     return dict(sc, name=name, meta=meta)
 
 
-def _act_pool_name(act, encounter):
-    import pools
-    return next((n for n, d in pools.ACTS.items() if d["act"] == act and any(encounter in pools.pool(n, k) for k in POOL_KINDS)), None)
-
-
 def _gate_encounters(act_name):
     import pools
     return pools.pool(act_name, "elite") + pools.pool(act_name, "boss")
-
-
-def _enabler(sc):
-    cat = {c["id"]: c for c in _load("data/catalog.json")["cards"].get(sc["character"], [])}
-    buckets = _load("data/card_buckets_ironclad.json") if sc["character"] == "IRONCLAD" else {}
-    scaling = lambda i: bool({"SD", "SB", "ACC"} & set(buckets.get(i, {}).get("buckets", [])))  # noqa: E731
-    cands = [i for i in dict.fromkeys(_deck_ids(sc)) if i in cat and (cat[i]["type"] == "Power" or scaling(i))]
-    return max(cands, key=lambda i: (cat[i]["type"] == "Power", RARITY_RANK.get(cat[i]["rarity"], 0), scaling(i)), default=None)
-
-
-def _without(sc, card):
-    i = _deck_ids(sc).index(card)
-    return dict(sc, deck=sc["deck"][:i] + sc["deck"][i + 1:])
 
 
 def plan_targets(p):
@@ -150,66 +131,11 @@ def plan_slice():
     return out
 
 
-def _plausible_start(sc, prev_act):
-    import plans
-    if sc["act"] > 0:
-        return sc.get("total_floor") == ACT_FIRST_FLOOR[sc["act"]] or prev_act == sc["act"] - 1
-    starter = plans.STARTERS.get(sc["character"])
-    relics = {_cid(r) for r in sc["relics"]}
-    return (sc.get("total_floor") == ACT_FIRST_FLOOR[0] and starter is not None and starter[1] in relics and len(relics) <= 3
-            and len(sc["deck"]) <= len(starter[0]) + 4)
-
-
-def recorded_slice(runs_dir):
-    starts, fights = {}, {}
-    for path in sorted(glob.glob(os.path.join(runs_dir, "*", "events.jsonl"))):
-        run = os.path.basename(os.path.dirname(path))
-        events = []
-        for raw in open(path, encoding="utf-8"):
-            try:
-                events.append(json.loads(raw))
-            except ValueError:
-                continue
-        if not any(e.get("kind") == "macro" and e.get("screen") == "MAP" for e in events):
-            continue
-        seq = None
-        for e in events:
-            sc = e.get("scenario") if e.get("kind") == "fight_start" else None
-            if not sc:
-                continue
-            act, floor, enc = sc["act"], sc.get("total_floor", 0), e["encounter"]
-            name = _act_pool_name(act, enc)
-            if name and _plausible_start(sc, seq and seq[0]) and not (seq and seq[0] == act):
-                seq = (act, name, floor, f"run:{run}:a{act}")
-                key = json.dumps([sc["character"], act, sorted(map(json.dumps, sc["deck"])), sorted(map(json.dumps, sc["relics"])), sc["hp"], sc.get("potions")])
-                starts.setdefault(key, (sc, name, seq[3], run))
-            elif seq is None or act != seq[0] or name != seq[1] or floor < seq[2]:
-                seq = None
-                continue
-            seq = (act, name, floor, seq[3])
-            if enc.endswith(("_ELITE", "_BOSS")):
-                key = json.dumps([enc, sorted(map(json.dumps, sc["deck"])), sorted(map(json.dumps, sc["relics"])), sc["hp"], sc.get("potions")])
-                fights.setdefault(key, (sc, name, seq[3], run))
-    out = []
-    for sc, name, deck, run in starts.values():
-        base = dict(sc, potions=sc.get("potions", []))
-        card = _enabler(base)
-        meta = dict(source="recorded", character=sc["character"], archetype="recorded act start", family=deck, act_name=name, run=run)
-        for e in _gate_encounters(name):
-            out.append(_tag(dict(base, encounter=e), f"{deck}@{e}", deck=deck, base=None, enabler=None, **meta))
-            if card:
-                out.append(_tag(dict(_without(base, card), encounter=e), f"{deck}:-{card}@{e}", deck=f"{deck}:-{card}", base=deck, enabler=card, **meta))
-    for sc, name, deck, run in fights.values():
-        out.append(_tag(dict(sc, potions=sc.get("potions", [])), f"{deck}:f{sc['total_floor']}@{sc['encounter']}", source="recorded", character=sc["character"],
-                        archetype="recorded fight", family=deck, deck=f"{deck}:f{sc['total_floor']}", base=None, enabler=None, act_name=name, run=run))
-    return out
-
-
-def plans_slice(runs_dir):
+def plans_slice():
     import sts2
     mp = _multiplayer_only()
     keep, dropped = [], {}
-    for sc in plan_slice() + recorded_slice(runs_dir):
+    for sc in plan_slice():
         why = "multiplayer-only card" if any(_cid(c) in mp for c in sc["deck"]) else None
         if why is None:
             try:
@@ -229,7 +155,7 @@ def build_plans(a):
     if os.path.exists(path) and not a.force:
         print(f"{path} exists (--force to rebuild)")
         return
-    scen, dropped = plans_slice(a.runs)
+    scen, dropped = plans_slice()
     print(f"{len(scen)} fights (dropped {dropped}); " + ", ".join(f"{k}: {v}" for k, v in Counter((s["meta"]["source"], s["character"]) for s in scen).items()), flush=True)
     if a.dry:
         return
@@ -495,9 +421,9 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build"); b.add_argument("--force", action="store_true"); b.add_argument("--pairs", type=int, default=300)
-    bp = sub.add_parser("build-plans", help="the plans slice: plan-library and recorded decks, labelled by the live solver")
+    bp = sub.add_parser("build-plans", help="the plans slice: plan-library decks, labelled by the live solver")
     bp.add_argument("--force", action="store_true"); bp.add_argument("--dry", action="store_true", help="assemble and validate only")
-    bp.add_argument("--runs", default=os.path.join(ROOT, "runs")); bp.add_argument("--roots", type=int, default=512); bp.add_argument("--threads", type=int, default=None)
+    bp.add_argument("--roots", type=int, default=512); bp.add_argument("--threads", type=int, default=None)
     bp.add_argument("--chunk", type=int, default=32, help="fights per solve call; finished chunks resume from target/bench/plans_partial.json")
     s = sub.add_parser("score"); s.add_argument("ckpts", nargs="+")
     pl = sub.add_parser("play"); pl.add_argument("ckpts", nargs="+"); pl.add_argument("--cover", action="store_true")
