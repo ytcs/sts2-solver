@@ -636,6 +636,38 @@ mod v4 {
         assert_eq!(x[4], ids::power::WUPPYS_LOYALTY_POWER as i32 + 1);
     }
 
+    /// Ki Chant's prompt shows the top cards sorted: their order stays hidden while it is pending, and determinize keeps the set on top.
+    #[test]
+    fn ki_chant_prompt_hides_top_order() {
+        let mut cx = Combat::new(&scenario(5));
+        for &c in cx.player.draw.clone().iter() {
+            cx.move_card(c, PileType::Exhaust, CardPilePosition::Bottom);
+        }
+        for id in [ids::card::BASH, ids::card::SHRUG_IT_OFF, ids::card::ARMAMENTS, ids::card::POMMEL_STRIKE] {
+            let c = cx.new_card(id, 0).unwrap();
+            cx.move_card(c, PileType::Draw, CardPilePosition::Bottom);
+        }
+        let kc = cx.new_card(ids::card::KI_CHANT, 0).unwrap();
+        cx.move_card(kc, PileType::Hand, CardPilePosition::Bottom);
+        cx.player.energy = 3;
+        let pos = cx.player.hand.iter().position(|&c| c == kc).unwrap() as u8;
+        assert!(cx.step(Action::PlayCard { hand_pos: pos, target: NO }));
+        assert_eq!(cx.stage, Stage::AwaitChoice);
+        let n = cx.decision.as_ref().unwrap().cands.len();
+        assert_eq!((n, cx.known_top()), (3, 3));
+        let top: Vec<CardIdx> = cx.player.draw.as_slice()[..n].to_vec();
+        let mut b = cx.clone();
+        b.player.draw.as_mut_slice()[..n].reverse();
+        assert!(section(&cx, "known_top") == section(&b, "known_top"), "the shown cards' order leaked");
+        let mut a = cx.clone();
+        assert!(a.determinize(3));
+        let mut got = a.player.draw.as_slice()[..n].to_vec();
+        let mut want = top.clone();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn known_top_cards_show_in_order() {
         let mut cx = Combat::new(&scenario(5));

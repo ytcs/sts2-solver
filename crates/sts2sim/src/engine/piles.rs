@@ -297,6 +297,14 @@ impl Combat {
         (self.player.known_top as usize).min(self.player.draw.len())
     }
 
+    /// The first `known_top_set()` known cards are known as a set only: Ki Chant's pending prompt shows the top cards sorted.
+    pub fn known_top_set(&self) -> usize {
+        match &self.decision {
+            Some(d) if d.source == DecisionSource::Pile(PileType::Draw) && d.purpose == crate::ids::card::KI_CHANT => d.cands.len().min(self.known_top()),
+            _ => 0,
+        }
+    }
+
     fn move_card_from(&mut self, c: CardIdx, to: PileType, pos: CardPilePosition, from_top: bool) -> bool {
         if self.cards[c as usize].flags & cflag::REMOVED != 0 {
             return false;

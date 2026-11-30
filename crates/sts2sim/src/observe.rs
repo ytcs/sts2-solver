@@ -945,8 +945,15 @@ impl Combat {
         }
         w.zeros(OBS_RELICS - n);
         let k = self.known_top();
+        let mut rows: crate::util::ArrayVec<[i32; CARD_F], KNOWN_TOP_MAX> = crate::util::ArrayVec::new();
         for &c in &self.player.draw.as_slice()[..k] {
-            self.write_card(w, c, Some(false), Some(CardPreview::default()), snaps);
+            rows.push(self.card_feats(c, Some(false), Some(CardPreview::default()), snaps));
+        }
+        rows.as_mut_slice()[..self.known_top_set()].sort_unstable();
+        for r in rows.iter() {
+            for &x in r {
+                w.n(x);
+            }
         }
         w.zeros((KNOWN_TOP_MAX - k) * CARD_F);
     }

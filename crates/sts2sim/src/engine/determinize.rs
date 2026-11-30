@@ -8,7 +8,10 @@ impl Combat {
             return false;
         }
         let mut r = Rng::new(seed ^ 0x5DEECE66D);
-        let k = self.known_top();
+        let (k, set) = (self.known_top(), self.known_top_set());
+        if set > 1 {
+            r.shuffle(&mut self.player.draw.as_mut_slice()[..set]);
+        }
         r.shuffle(&mut self.player.draw.as_mut_slice()[k..]);
         r.shuffle(self.player.discard.as_mut_slice());
         r.shuffle(self.player.exhaust.as_mut_slice());
@@ -21,7 +24,10 @@ impl Combat {
             return false;
         }
         let mut r = Rng::new(shuffle_seed ^ 0x5DEECE66D);
-        let top = self.known_top();
+        let (top, set) = (self.known_top(), self.known_top_set());
+        if set > 1 {
+            r.shuffle(&mut self.player.draw.as_mut_slice()[..set]);
+        }
         r.shuffle(&mut self.player.draw.as_mut_slice()[top..]);
         r.shuffle(self.player.discard.as_mut_slice());
         r.shuffle(self.player.exhaust.as_mut_slice());
