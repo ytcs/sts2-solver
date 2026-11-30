@@ -4,7 +4,9 @@ Slay the Spire 2 (v0.114.0, A10) combat: a Rust simulator checked against the ga
 ## Setup
 ```bash
 cargo test --workspace --profile fast
-uv venv .venv && uv pip install maturin numpy torch --python .venv/Scripts/python.exe
+uv venv .venv && uv pip install maturin numpy --python .venv/Scripts/python.exe
+uv pip install torch --index-url https://download.pytorch.org/whl/cu130 --python .venv/Scripts/python.exe
+uv pip install triton-windows --python .venv/Scripts/python.exe   # torch.compile on Windows
 VIRTUAL_ENV=$PWD/.venv .venv/Scripts/maturin develop --release -m crates/sts2py/Cargo.toml --features obs_v4
 export STS2_DEVICE=cuda
 ```

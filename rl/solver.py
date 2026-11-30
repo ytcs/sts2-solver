@@ -17,7 +17,7 @@ class Solver:
             torch.set_num_threads(threads)
         self.net = load(ckpt)
         cuda = torch.cuda.is_available() and os.environ.get("STS2_DEVICE", "cpu").startswith("cuda")
-        self.fs = FastSearch(self.net, M, K, max_steps=300, roots=roots or (2048 if cuda else 256), groups=groups, amp=cuda, cover=cover)
+        self.fs = FastSearch(self.net, M, K, max_steps=300, roots=roots or (2048 if cuda and torch.cuda.get_device_properties(0).total_memory > 8e9 else 256), groups=groups, amp=cuda, cover=cover)
         self.fs.warm()
 
     def solve(self, scenarios, attempts=32, seed=0, groups=None, worth=None, run=None):
