@@ -529,6 +529,8 @@ impl History {
 
 /// Run-state effects a fight registers for after it (the game's `CombatRoom` extra rewards and gold-proportion inputs).
 /// Written when the game registers them, so they survive the victory clean-up; paid only on a win.
+const _: () = assert!(crate::ids::monster::COUNT <= 128 && MAX_DECK <= 128);
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct RunGains {
     /// Scenario encounter (Battleworn Dummy version, Gremlin Merc gold rule).
