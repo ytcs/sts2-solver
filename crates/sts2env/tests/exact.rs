@@ -1,9 +1,11 @@
 use sts2env::exact::{key, solve, BruteCfg, End, Enum, Outcome, Price, Root};
-use sts2sim::engine::ActionBuf;
-use sts2sim::hooks::Me;
+use sts2sim::engine::{ActionBuf, DamageResult, HistEntry, HIST_CAP};
+use sts2sim::hooks::{CardPlay, Kind, Me};
 use sts2sim::rng::Rng;
-use sts2sim::state::{Power, PLAYER};
-use sts2sim::{Action, Combat};
+use sts2sim::state::*;
+use sts2sim::types::{CardLocation, CardPilePosition, Outcome as Res, Phase, PileType, Side};
+use sts2sim::util::ArrayVec;
+use sts2sim::Action;
 
 fn tiny(v: serde_json::Value, enemy_hp: i32) -> Combat {
     let (sc, ex) = sts2diff::convert::scenario_ex(&v).unwrap();
@@ -29,12 +31,13 @@ fn scenarios() -> Vec<(&'static str, Combat, i32)> {
         ("potion", tiny(ironclad(&["STRIKE_IRONCLAD", "DEFEND_IRONCLAD"], &["FIRE_POTION", "BLOCK_POTION"], 8, "c"), 16), 3),
         ("armaments", tiny(ironclad(&["ARMAMENTS", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "STRIKE_IRONCLAD"], &[], 10, "d"), 18), 3),
         ("true_grit", tiny(ironclad(&["TRUE_GRIT", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "STRIKE_IRONCLAD", "BASH"], &[], 10, "e"), 22), 3),
+        ("purity", tiny(ironclad(&["PURITY", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD"], &[], 10, "g"), 6), 1),
         ("hopeless", tiny(ironclad(&["DEFEND_IRONCLAD", "DEFEND_IRONCLAD"], &["BLOCK_POTION"], 3, "f"), 300), 3),
     ]
 }
 
 fn cfg(turn_cap: i32, e: Enum) -> BruteCfg {
-    BruteCfg { price: Price { turn_cap, ..Price::default() }, enumerate: e, ..BruteCfg::default() }
+    BruteCfg { price: Price { turn_cap, ..Price::default() }, enumerate: e, node_budget: 2_000_000, ..BruteCfg::default() }
 }
 
 fn replay(cx: &Combat, line: &[Action], p: &Price) -> Outcome {
@@ -185,11 +188,11 @@ fn key_sees_every_included_field() {
         ("card upgrade", |c| c.cards[0].upgrade += 1),
         ("card dmg bonus", |c| c.cards[1].dmg_bonus += 1),
         ("card counter", |c| c.cards[2].counter[1] += 1),
-        ("card cost mod", |c| c.cards[3].mods.push(sts2sim::state::CostMod::new(-1, true, false, 2))),
+        ("card cost mod", |c| c.cards[3].mods.push(CostMod::new(-1, true, false, 2))),
         ("history counter", |c| c.hist.skills_finished_this_turn += 1),
         ("finished card", |c| c.hist.finished_cards[0] ^= 1 << 5),
         ("ring suffix entry", |c| {
-            let n = (c.hist_log.n as usize - 1) % sts2sim::engine::HIST_CAP;
+            let n = (c.hist_log.n as usize - 1) % HIST_CAP;
             c.hist_log.entries[n].val += 1;
         }),
         ("ring total", |c| c.hist_log.total[3] += 1),
@@ -205,6 +208,249 @@ fn key_sees_every_included_field() {
         ("enemy cont", |c| c.enemy_cont = Some((Default::default(), 0, 0))),
         ("held deaths", |c| c.held_deaths += 1),
         ("overflow", |c| c.overflow |= 1),
+        ("round", |c| c.round += 1),
+        ("side", |c| c.side = Side::Enemy),
+        ("in progress", |c| c.in_progress ^= true),
+        ("is starting", |c| c.is_starting ^= true),
+        ("pending loss", |c| c.pending_loss ^= true),
+        ("stage", |c| c.stage = Stage::AwaitChoice),
+        ("outcome", |c| c.outcome = Res::Defeat),
+        ("creature active", |c| c.creatures[11].active ^= true),
+        ("creature side", |c| c.creatures[PLAYER as usize].side = Side::Enemy),
+        ("creature is player", |c| c.creatures[1].is_player ^= true),
+        ("creature is pet", |c| c.creatures[1].is_pet ^= true),
+        ("creature in combat", |c| c.creatures[1].in_combat ^= true),
+        ("creature owner", |c| c.creatures[1].owner ^= 1),
+        ("creature slot", |c| c.creatures[1].slot ^= 1),
+        ("creature attacking", |c| c.creatures[1].is_attacking ^= true),
+        ("monster id", |c| c.creatures[1].monster.id ^= 1),
+        ("monster state", |c| c.creatures[1].monster.cur_state ^= 1),
+        ("monster performed first", |c| c.creatures[1].monster.performed_first ^= true),
+        ("monster spawned", |c| c.creatures[1].monster.spawned_this_turn ^= true),
+        ("monster performing", |c| c.creatures[1].monster.is_performing ^= true),
+        ("monster log", |c| c.creatures[1].monster.log[3] ^= 1),
+        ("monster log len", |c| c.creatures[1].monster.log_len += 1),
+        ("monster ever logged", |c| c.creatures[1].monster.ever_logged ^= 1 << 40),
+        ("monster performed once", |c| c.creatures[1].monster.performed_once ^= 1 << 50),
+        ("monster performed", |c| c.creatures[1].monster.performed[3] ^= 1),
+        ("monster stun follow up", |c| c.creatures[1].monster.stun_follow_up ^= 1),
+        ("monster stunned", |c| c.creatures[1].monster.stunned ^= true),
+        ("monster stun performed", |c| c.creatures[1].monster.stun_performed ^= true),
+        ("monster stun move", |c| c.creatures[1].monster.stun_move = Some(mv)),
+        ("monster var 5", |c| c.creatures[1].monster.vars[5] += 1),
+        ("power", |c| c.creatures[0].powers.push(Power::default())),
+        ("power id", |c| c.creatures[0].powers.push(Power { id: 3, ..Power::default() })),
+        ("power uid", |c| c.creatures[0].powers.push(Power { uid: 3, ..Power::default() })),
+        ("power amount", |c| c.creatures[0].powers.push(Power { amount: 3, ..Power::default() })),
+        ("power amount at turn start", |c| c.creatures[0].powers.push(Power { amount_on_turn_start: 3, ..Power::default() })),
+        ("power aux", |c| c.creatures[0].powers.push(Power { aux: 3, ..Power::default() })),
+        ("power applier", |c| c.creatures[0].powers.push(Power { applier: 3, ..Power::default() })),
+        ("power skip tick", |c| c.creatures[0].powers.push(Power { skip_next_tick: true, ..Power::default() })),
+        ("allies", |c| c.allies.push(5)),
+        ("enemies", |c| c.enemies.push(5)),
+        ("removed power", |c| c.removed_powers.push(RemovedPower::default())),
+        ("removed power owner", |c| c.removed_powers.push(RemovedPower { owner: 1, ..RemovedPower::default() })),
+        ("removed power amount", |c| c.removed_powers.push(RemovedPower { p: Power { amount: 2, ..Power::default() }, ..RemovedPower::default() })),
+        ("max energy", |c| c.player.max_energy += 1),
+        ("stars", |c| c.player.stars += 1),
+        ("phase", |c| c.player.phase = Phase::End),
+        ("exhaust pile", |c| c.player.exhaust.push(0)),
+        ("play pile", |c| c.player.play.push(0)),
+        ("relic", |c| c.player.relics.push(Relic::default())),
+        ("relic id", |c| c.player.relics.push(Relic { id: 2, ..Relic::default() })),
+        ("relic counter", |c| c.player.relics.push(Relic { counter: 2, ..Relic::default() })),
+        ("relic flags", |c| c.player.relics.push(Relic { flags: 2, ..Relic::default() })),
+        ("relic aux", |c| c.player.relics.push(Relic { aux: 2, ..Relic::default() })),
+        ("potion slots", |c| c.player.potion_slots += 1),
+        ("orb", |c| c.player.orbs.push(Orb::default())),
+        ("orb kind", |c| c.player.orbs.push(Orb { kind: 2, ..Orb::default() })),
+        ("orb uid", |c| c.player.orbs.push(Orb { uid: 2, ..Orb::default() })),
+        ("orb val", |c| c.player.orbs.push(Orb { val: 2, ..Orb::default() })),
+        ("orb slots", |c| c.player.orb_slots += 1),
+        ("next orb uid", |c| c.player.next_orb_uid += 1),
+        ("effect depth", |c| c.player.effect_depth += 1),
+        ("arrow", |c| c.player.arrows.push(ArrowSlot::default())),
+        ("arrow status", |c| c.player.arrows.push(ArrowSlot { status: ArrowStatus::Away, ..ArrowSlot::default() })),
+        ("arrow impaled", |c| c.player.arrows.push(ArrowSlot { impaled: 1, ..ArrowSlot::default() })),
+        ("arrow detached", |c| c.player.arrows.push(ArrowSlot { detached: true, ..ArrowSlot::default() })),
+        ("arrow seq", |c| c.player.arrows.push(ArrowSlot { seq: 2, ..ArrowSlot::default() })),
+        ("arrow seq counter", |c| c.player.arrow_seq += 1),
+        ("card id", |c| c.cards[4].id ^= 1),
+        ("card pile", |c| c.cards[4].pile ^= 1),
+        ("card flags", |c| c.cards[4].flags ^= 1),
+        ("card kw add", |c| c.cards[4].kw_add ^= 1),
+        ("card kw remove", |c| c.cards[4].kw_remove ^= 1),
+        ("card kw out add", |c| c.cards[4].kw_out_add ^= 1),
+        ("card kw out remove", |c| c.cards[4].kw_out_remove ^= 1),
+        ("card enchant", |c| c.cards[4].enchant ^= 1),
+        ("card enchant amount", |c| c.cards[4].enchant_amount += 1),
+        ("card enchant status", |c| c.cards[4].enchant_status ^= 1),
+        ("card enchant aux", |c| c.cards[4].enchant_aux += 1),
+        ("card affliction", |c| c.cards[4].affliction ^= 1),
+        ("card affliction amount", |c| c.cards[4].affliction_amount += 1),
+        ("card base replay", |c| c.cards[4].base_replay += 1),
+        ("card cost base", |c| c.cards[4].cost_base -= 1),
+        ("card x value", |c| c.cards[4].x_value += 1),
+        ("card star mod", |c| c.cards[4].star_mods.push(CostMod::new(-1, true, false, 2))),
+        ("card cost mod reduce only", |c| c.cards[3].mods.push(CostMod::new(-1, true, true, 2))),
+        ("card cost mod expire", |c| c.cards[3].mods.push(CostMod::new(-1, true, false, 4))),
+        ("card counter 0", |c| c.cards[4].counter[0] += 1),
+        ("card deck idx", |c| c.cards[4].deck_idx ^= 1),
+        ("card dupe of", |c| c.cards[4].dupe_of ^= 1),
+        ("card dampen saved", |c| c.cards[4].dampen_saved ^= 1),
+        ("n cards", |c| c.n_cards += 1),
+        ("cards played this turn", |c| c.hist.cards_played_this_turn += 1),
+        ("attacks played this turn", |c| c.hist.attacks_played_this_turn += 1),
+        ("skills played this turn", |c| c.hist.skills_played_this_turn += 1),
+        ("cards exhausted this turn", |c| c.hist.cards_exhausted_this_turn += 1),
+        ("cards finished this turn", |c| c.hist.cards_finished_this_turn += 1),
+        ("attacks finished this turn", |c| c.hist.attacks_finished_this_turn += 1),
+        ("shivs finished this turn", |c| c.hist.shivs_finished_this_turn += 1),
+        ("melody", |c| c.hist.melody_started_this_turn ^= 1),
+        ("finished card 200", |c| c.hist.finished_cards[3] ^= 1 << 7),
+        ("play amount", |c| c.hist.play_amounts.push(PlayAmount::default())),
+        ("play amount uid", |c| c.hist.play_amounts.push(PlayAmount { uid: 1, ..PlayAmount::default() })),
+        ("play amount card", |c| c.hist.play_amounts.push(PlayAmount { card: 1, ..PlayAmount::default() })),
+        ("play amount amount", |c| c.hist.play_amounts.push(PlayAmount { amount: 1, ..PlayAmount::default() })),
+        ("play ctx", |c| c.play_stack.push(pc())),
+        ("play serial in ctx", |c| c.play_stack.push(PlayCtx { play: CardPlay { serial: 1, ..pc().play }, ..pc() })),
+        ("play card", |c| c.play_stack.push(PlayCtx { play: CardPlay { card: 1, ..pc().play }, ..pc() })),
+        ("play target", |c| c.play_stack.push(PlayCtx { play: CardPlay { target: 1, ..pc().play }, ..pc() })),
+        ("play auto", |c| c.play_stack.push(PlayCtx { play: CardPlay { is_auto: true, ..pc().play }, ..pc() })),
+        ("play index", |c| c.play_stack.push(PlayCtx { play: CardPlay { play_index: 1, ..pc().play }, ..pc() })),
+        ("play count", |c| c.play_stack.push(PlayCtx { play: CardPlay { play_count: 1, ..pc().play }, ..pc() })),
+        ("play result pile", |c| c.play_stack.push(PlayCtx { play: CardPlay { result_pile: PileType::Hand, ..pc().play }, ..pc() })),
+        ("play energy spent", |c| c.play_stack.push(PlayCtx { play: CardPlay { energy_spent: 1, ..pc().play }, ..pc() })),
+        ("play stars spent", |c| c.play_stack.push(PlayCtx { play: CardPlay { stars_spent: 1, ..pc().play }, ..pc() })),
+        ("play energy value", |c| c.play_stack.push(PlayCtx { play: CardPlay { energy_value: 1, ..pc().play }, ..pc() })),
+        ("play step", |c| c.play_stack.push(PlayCtx { step: PlayStep::OnPlay(1), ..pc() })),
+        ("play step arg", |c| c.play_stack.push(PlayCtx { step: PlayStep::OnPlay(2), ..pc() })),
+        ("play ctx count", |c| c.play_stack.push(PlayCtx { count: 1, ..pc() })),
+        ("play result", |c| c.play_stack.push(PlayCtx { result: CardLocation::new(PileType::Hand, CardPilePosition::Bottom), ..pc() })),
+        ("play result pos", |c| c.play_stack.push(PlayCtx { result: CardLocation::new(PileType::Discard, CardPilePosition::Top), ..pc() })),
+        ("play hook resume", |c| c.play_stack.push(PlayCtx { hook_resume: Some(sp()), ..pc() })),
+        ("potion ctx", |c| c.potion_ctx = Some(PotionCtx { potion: 0, target: 0, phase: 0 })),
+        ("potion ctx potion", |c| c.potion_ctx = Some(PotionCtx { potion: 1, target: 0, phase: 0 })),
+        ("potion ctx target", |c| c.potion_ctx = Some(PotionCtx { potion: 0, target: 1, phase: 0 })),
+        ("potion ctx phase", |c| c.potion_ctx = Some(PotionCtx { potion: 0, target: 0, phase: 1 })),
+        ("decision", |c| c.decision = Some(dec())),
+        ("decision source", |c| c.decision = Some(Decision { source: DecisionSource::Pile(PileType::Draw), ..dec() })),
+        ("decision pile", |c| c.decision = Some(Decision { source: DecisionSource::Pile(PileType::Discard), ..dec() })),
+        ("decision min", |c| c.decision = Some(Decision { min: 1, ..dec() })),
+        ("decision max", |c| c.decision = Some(Decision { max: 2, ..dec() })),
+        ("decision cands", |c| c.decision = Some(Decision { cands: ArrayVec::new(), ..dec() })),
+        ("decision selected", |c| {
+            let mut d = dec();
+            d.selected.push(0);
+            c.decision = Some(d)
+        }),
+        ("decision confirm", |c| c.decision = Some(Decision { confirm_required: false, ..dec() })),
+        ("decision skip", |c| c.decision = Some(Decision { can_skip: true, ..dec() })),
+        ("decision purpose", |c| c.decision = Some(Decision { purpose: 7, ..dec() })),
+        ("choice", |c| c.choice.cards.push(1)),
+        ("hook ctx kind", |c| c.hook_ctx = Some((Me { kind: Kind::Relic, ..Me::default() }, 0))),
+        ("hook ctx owner", |c| c.hook_ctx = Some((Me { owner: 1, ..Me::default() }, 0))),
+        ("hook ctx idx", |c| c.hook_ctx = Some((Me { idx: 1, ..Me::default() }, 0))),
+        ("hook ctx id", |c| c.hook_ctx = Some((Me { id: 1, ..Me::default() }, 0))),
+        ("hook ctx amount", |c| c.hook_ctx = Some((Me { amount: 1, ..Me::default() }, 0))),
+        ("hook ctx arg", |c| c.hook_ctx = Some((Me::default(), 1))),
+        ("draw resume n", |c| c.draw_resume = Some((2, false))),
+        ("draw resume flag", |c| c.draw_resume = Some((1, true))),
+        ("drawing hand", |c| c.drawing_hand ^= true),
+        ("draw depth", |c| c.draw_depth += 1),
+        ("draw nosuspend", |c| c.draw_nosuspend += 1),
+        ("hook shuffle", |c| c.hook_shuffle ^= true),
+        ("strat possible", |c| c.strat_possible ^= true),
+        ("replay", |c| c.replay = Some(Box::new(rp(c)))),
+        ("replay s0", |c| {
+            let mut r = rp(c);
+            r.s0.gold += 1;
+            c.replay = Some(Box::new(r))
+        }),
+        ("replay action", |c| c.replay = Some(Box::new(Replay { action: Action::Confirm, ..rp(c) }))),
+        ("replay answers", |c| {
+            let mut r = rp(c);
+            r.answers.push(ArrayVec::new());
+            c.replay = Some(Box::new(r))
+        }),
+        ("replay pos", |c| c.replay = Some(Box::new(Replay { pos: 1, ..rp(c) }))),
+        ("replay at prompt", |c| c.replay = Some(Box::new(Replay { at_prompt: true, ..rp(c) }))),
+        ("replay done", |c| c.replay = Some(Box::new(Replay { done: true, ..rp(c) }))),
+        ("replay capture", |c| c.replay = Some(Box::new(Replay { capture: Some(Box::new(c.clone())), ..rp(c) }))),
+        ("turn cont", |c| c.turn_cont += 1),
+        ("susp", |c| c.susp.push(sp())),
+        ("susp bit", |c| c.susp.push(SuspPass { bit: 1, ..sp() })),
+        ("susp me", |c| c.susp.push(SuspPass { me: Me { id: 1, ..Me::default() }, ..sp() })),
+        ("susp pos", |c| c.susp.push(SuspPass { pos: 1, ..sp() })),
+        ("susp full", |c| c.susp.push(SuspPass { full: true, ..sp() })),
+        ("susp rest", |c| {
+            let mut s = sp();
+            s.rest.push(Me::default());
+            c.susp.push(s)
+        }),
+        ("draw pass", |c| c.draw_pass = Some((0, 0))),
+        ("draw pass card", |c| c.draw_pass = Some((1, 0))),
+        ("draw pass arg", |c| c.draw_pass = Some((0, 1))),
+        ("enemy cont list", |c| {
+            let mut l = ArrayVec::new();
+            l.push(1);
+            c.enemy_cont = Some((l, 0, 0))
+        }),
+        ("enemy cont a", |c| c.enemy_cont = Some((Default::default(), 1, 0))),
+        ("enemy cont b", |c| c.enemy_cont = Some((Default::default(), 0, 1))),
+        ("end turn resume", |c| c.end_turn_resume = Some(Me::default())),
+        ("missing", |c| c.missing = Some((Kind::Card, 0))),
+        ("missing kind", |c| c.missing = Some((Kind::Relic, 0))),
+        ("missing id", |c| c.missing = Some((Kind::Card, 1))),
+        ("hook depth", |c| c.hook_depth += 1),
+        ("player hooks active", |c| c.player_hooks_active ^= true),
+        ("escaped", |c| c.escaped += 1),
+        ("ran out of time", |c| c.ran_out_of_time ^= true),
+        ("extra turn", |c| c.extra_turn ^= true),
+        ("dmg card", |c| c.dmg_card ^= 1),
+        ("dmg receiver", |c| c.dmg_result.receiver ^= 1),
+        ("dmg unblocked", |c| c.dmg_result.unblocked += 1),
+        ("dmg overkill", |c| c.dmg_result.overkill += 1),
+        ("dmg killed", |c| c.dmg_result.killed ^= true),
+        ("dmg blocked", |c| c.dmg_result.blocked += 1),
+        ("dmg block broken", |c| c.dmg_result.block_broken ^= true),
+        ("dmg fully blocked", |c| c.dmg_result.fully_blocked ^= true),
+        ("dmg hit", |c| c.dmg_result.hit ^= 1),
+        ("attack results", |c| c.attack_results.push(DamageResult::default())),
+        ("attack hit sizes", |c| c.attack_hit_sizes.push(1)),
+        ("attack unblocked hits", |c| c.attack_unblocked_hits += 1),
+        ("attack player hits", |c| c.attack_player_hits += 1),
+        ("autoplay", |c| c.autoplay_stack.push(aq())),
+        ("autoplay cards", |c| {
+            let mut q = aq();
+            q.cards.push(1);
+            c.autoplay_stack.push(q)
+        }),
+        ("autoplay force exhaust", |c| c.autoplay_stack.push(AutoQueue { force_exhaust: true, ..aq() })),
+        ("autoplay sly", |c| c.autoplay_stack.push(AutoQueue { sly: true, ..aq() })),
+        ("autoplay plain", |c| c.autoplay_stack.push(AutoQueue { plain: true, ..aq() })),
+        ("autoplay owner", |c| c.autoplay_stack.push(AutoQueue { owner: 1, ..aq() })),
+        ("ethereal finished", |c| c.hist_log.ethereal_finished += 1),
+        ("player hits taken", |c| c.hist_log.player_hits_taken += 1),
+        ("generated by player", |c| c.hist_log.generated_by_player += 1),
+        ("lightning channeled", |c| c.hist_log.lightning_channeled += 1),
+        ("sadness generated", |c| c.hist_log.sadness_generated_by_player += 1),
+        ("ring kind", |c| last(c).kind = sts2sim::engine::HKind::ArrowShot),
+        ("ring side", |c| last(c).side = Side::Enemy),
+        ("ring flags", |c| last(c).flags ^= 1),
+        ("ring props", |c| last(c).props ^= 1),
+        ("ring round", |c| last(c).round += 1),
+        ("ring turn", |c| last(c).turn += 1),
+        ("ring actor", |c| last(c).actor ^= 1),
+        ("ring other", |c| last(c).other ^= 1),
+        ("ring card", |c| last(c).card ^= 1),
+        ("ring aux", |c| last(c).aux ^= 1),
+        ("ring id", |c| last(c).id ^= 1),
+        ("deck enchant", |c| c.deck_enchant_inc[3] += 1),
+        ("deck len", |c| c.deck_len += 1),
+        ("deck upgradable low", |c| c.deck_upgradable ^= 1),
+        ("cur power card", |c| c.cur_power_card ^= 1),
+        ("auto select", |c| c.auto_select ^= true),
     ];
     let mut keys = vec![k0];
     for (name, f) in changes {
@@ -234,4 +480,48 @@ fn key_sees_every_included_field() {
         f(&mut c);
         assert_eq!(key(&c), k0, "{name} changes the key");
     }
+}
+
+fn mv(_: &mut Combat, _: u8) {}
+
+fn pc() -> PlayCtx {
+    let play = CardPlay { serial: 0, card: 0, target: 0, is_auto: false, play_index: 0, play_count: 0, result_pile: PileType::Discard, energy_spent: 0, stars_spent: 0, energy_value: 0 };
+    PlayCtx { play, step: PlayStep::Before, count: 0, result: CardLocation::new(PileType::Discard, CardPilePosition::Bottom), hook_resume: None }
+}
+
+fn sp() -> SuspPass {
+    SuspPass { bit: 0, me: Me::default(), pos: 0, full: false, rest: ArrayVec::new() }
+}
+
+fn dec() -> Decision {
+    let mut cands = ArrayVec::new();
+    cands.push(0);
+    Decision { source: DecisionSource::Hand, min: 0, max: 1, cands, selected: ArrayVec::new(), confirm_required: true, can_skip: false, purpose: 0 }
+}
+
+fn aq() -> AutoQueue {
+    AutoQueue { cards: ArrayVec::new(), force_exhaust: false, sly: false, plain: false, owner: 0 }
+}
+
+fn rp(c: &Combat) -> Replay {
+    Replay { s0: c.clone(), action: Action::EndTurn, answers: ArrayVec::new(), pos: 0, at_prompt: false, done: false, capture: None }
+}
+
+fn last(c: &mut Combat) -> &mut HistEntry {
+    &mut c.hist_log.entries[(c.hist_log.n as usize - 1) % HIST_CAP]
+}
+
+#[test]
+fn key_repeats_after_pick_toggle() {
+    let (_, cx, _) = scenarios().into_iter().find(|s| s.0 == "purity").unwrap();
+    let mut c = cx.clone();
+    let pos = c.player.hand.iter().position(|&k| sts2sim::ids::card::NAMES[c.cards[k as usize].id as usize] == "PURITY").unwrap();
+    assert!(c.step(Action::PlayCard { hand_pos: pos as u8, target: sts2sim::types::NO }));
+    let d = c.decision.as_ref().expect("Purity asks");
+    assert!(d.max >= 2, "multi-select");
+    let k0 = key(&c);
+    assert!(c.step(Action::Pick { idx: 0 }));
+    assert_ne!(key(&c), k0);
+    assert!(c.step(Action::Pick { idx: 0 }));
+    assert_eq!(key(&c), k0, "deselect returns to the same state");
 }
