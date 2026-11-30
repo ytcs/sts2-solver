@@ -1,5 +1,5 @@
 # Combat solver (`rl/`, `crates/sts2env/src/search.rs`)
-In: deck, relics, potions, HP, encounter (A10). Out: play maximising the fight objective (default linear: win +1 + 0.5 x HP fraction left, loss/stall -1; aborted 0). Networks: `models/current.json` (`policy`, `predictor`). Sets: `data/train/eval.json` (1,500 held-out fights), `data/bench/*.json`.
+In: deck, relics, potions, HP, encounter (A10). Out: play maximising the fight objective (default linear: win +1 + 0.5 x HP fraction left, loss/stall -1; aborted 0; Battleworn Dummy time-out = a win without the +1, `OUTCOME_TIMEOUT`). Networks: `models/current.json` (`policy`, `predictor`). Sets: `data/train/eval.json` (1,500 held-out fights), `data/bench/*.json`.
 
 | file | role |
 |---|---|
@@ -29,6 +29,7 @@ In: deck, relics, potions, HP, encounter (A10). Out: play maximising the fight o
 - Precision: 32 attempts per deck ~ +-5.3 win points.
 
 ## Line finders (`crates/sts2env/src/exact/`)
+- Outcome vector `exact/objective.rs` `Outcome` (axes: `docs/plan.md` stage 1 step 6), `price` (same terms as `search.rs`), `dominates` (Pareto; death below every survive, Win / Timeout incomparable, relic state equal).
 - Clairvoyant label lines: `finders.rs` (`find_at`; `GeWin` = Go-Explore until a win, then NRPA seeded with it); bake-off `examples/finders.rs` (game seeding, `LINES=dir` writes won / not-won lines as oracle scripts); `tools/oracle_lines.sh DIR` replays those scripts in the oracle and diffs each trace with sts2diff.
 
 ## Performance invariants (a perf change keeps all)

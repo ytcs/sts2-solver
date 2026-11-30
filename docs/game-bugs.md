@@ -23,3 +23,9 @@ Found while porting the game bit-exactly (v0.111.0; not re-checked on v0.113.1).
 **Cause:** `CardCmd.Transform(IEnumerable<CardTransformation>, ...)` returns an empty array when `CombatManager.IsEnding`; `TransformToRandom` calls `.First()` on it and throws `InvalidOperationException`.
 **Fix:** `FirstOrDefault()` in `TransformToRandom` (callers already handle a missing result), or stop Entropy's loop once the combat is ending.
 **Simulator:** an Entropy transform while ending trips the loop guard: scored as a loss, like 1.
+
+## 4. Gold share counts monster types, not creatures (latent)
+**Effect:** a monster room's gold reward after an escape is scaled by `1 - escaped creatures / distinct monster types spawned`; the doc comment says "fraction of spawned enemies that were defeated". Two of one type with one escaping pays 0; one escapee among three creatures of two types pays 1/2 instead of 2/3. No v0.114.0 encounter hits it (escapers: Thieving Hopper alone; Fat Gremlin under the Gremlin Merc override; Battleworn Dummy is an event).
+**Cause:** `EncounterModel.OnCreatureSpawned` adds `creature.Monster.CanonicalInstance` once per model (`SpawnedEnemies`), `CalculateGoldProportion` divides `CombatState.EscapedCreatures.Count` by it.
+**Fix:** count spawned creatures.
+**Simulator:** ported as the game does (`Combat::gold_share`).
