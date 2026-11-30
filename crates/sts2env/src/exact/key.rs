@@ -162,11 +162,12 @@ fn card(h: &mut H, c: &Card) {
 }
 
 fn player(h: &mut H, p: &PlayerState) {
-    let PlayerState { energy, max_energy, stars, turn_number, phase, hand, draw, discard, exhaust, play, relics, potions, potion_slots, orbs, orb_slots, next_orb_uid, effect_depth, arrows, arrow_seq } = p;
+    let PlayerState { energy, max_energy, stars, turn_number, phase, hand, draw, discard, exhaust, play, relics, potions, potion_slots, orbs, orb_slots, next_orb_uid, effect_depth, arrows, arrow_seq, known_top } = p;
     for x in [*energy, *max_energy, *stars, *turn_number] {
         h.i(x as i64);
     }
     h.u(*phase as u64 | (*potion_slots as u64) << 8 | (*orb_slots as u64) << 16 | (*next_orb_uid as u64) << 24 | (*effect_depth as u64) << 40 | (*arrow_seq as u64) << 48);
+    h.u(*known_top as u64);
     for pile in [hand, draw, discard, exhaust, play] {
         h.bytes(pile.as_slice());
     }

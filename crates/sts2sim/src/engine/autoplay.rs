@@ -115,7 +115,11 @@ impl Combat {
                 self.upgrade_in_combat(c);
             }
             cards.push(c);
-            self.move_card(c, PileType::Play, CardPilePosition::Bottom);
+            if pos == CardPilePosition::Top {
+                self.move_top_card(c, PileType::Play, CardPilePosition::Bottom);
+            } else {
+                self.move_card(c, PileType::Play, CardPilePosition::Bottom);
+            }
         }
         let owner = self.play_stack.len() as i8 - 1;
         self.autoplay_stack.push(AutoQueue { cards, force_exhaust, sly: false, plain: false, owner });
@@ -276,6 +280,9 @@ impl Combat {
                     (opts[self.rng.combat_card_generation.next_int_range(0, opts.len() as i32) as usize], 0)
                 }
             };
+            if pile == PileType::Draw {
+                self.known_top_cut(o);
+            }
             self.pile_mut(pile).remove_value(o);
             work.push((pile as u8, idx as u8, o, rid, rup));
         }
@@ -323,6 +330,9 @@ impl Combat {
         }
         let pt = self.card_pile_type(orig);
         let idx = self.pile(pt).iter().position(|&x| x == orig).unwrap_or(0);
+        if pt == PileType::Draw {
+            self.known_top_cut(orig);
+        }
         self.pile_mut(pt).remove_value(orig);
         let at = idx.min(self.pile(pt).len());
         self.pile_mut(pt).insert(at, replacement);

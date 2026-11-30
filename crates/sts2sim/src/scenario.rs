@@ -356,6 +356,7 @@ impl Combat {
             effect_depth,
             arrows,
             arrow_seq,
+            known_top,
         } = player;
         *energy = 0;
         *max_energy = sc.max_energy;
@@ -379,6 +380,7 @@ impl Combat {
             arrows.push(ArrowSlot::default());
         }
         *arrow_seq = 0;
+        *known_top = 0;
 
         let cx = self;
         cx.creatures[PLAYER as usize] = Creature {
@@ -464,6 +466,7 @@ impl Combat {
             effect_depth: 0,
             arrows: ArrayVec::new(),
             arrow_seq: 0,
+            known_top: 0,
         };
         Combat {
             character: 0,

@@ -66,7 +66,8 @@ fn hidden_state_does_not_leak() {
 
         let mut a = cx.clone();
         let mut rng = Rng::new(seed ^ 0xABCD);
-        rng.shuffle(a.player.draw.as_mut_slice());
+        let k = cx.known_top();
+        rng.shuffle(&mut a.player.draw.as_mut_slice()[k..]);
         assert!(obs(&a) == base, "draw order leaked (seed {seed})");
 
         let mut a2 = cx.clone();
@@ -271,6 +272,48 @@ fn determinize_changes_only_hidden_state() {
         }
     }
     assert!(changed > 10, "the draw order was resampled in only {changed} of 40 fights");
+}
+
+/// Cards the player saw put on top of the draw pile stay there through `determinize`; the count follows public events only.
+#[test]
+fn known_top_block() {
+    let mut cx = Combat::new(&scenario(5));
+    let hand: Vec<CardIdx> = cx.player.hand.iter().copied().collect();
+    let strike = |cx: &Combat, c: CardIdx| cx.cards[c as usize].id == ids::card::STRIKE_IRONCLAD;
+    let s = *hand.iter().find(|&&c| strike(&cx, c)).expect("a Strike in the opening hand");
+    let u = *hand.iter().find(|&&c| !strike(&cx, c) && cx.player.draw.iter().chain(hand.iter()).filter(|&&x| cx.cards[x as usize].id == cx.cards[c as usize].id).count() == 1).expect("a unique card in hand");
+    cx.move_card(u, PileType::Draw, CardPilePosition::Top);
+    cx.move_card(s, PileType::Draw, CardPilePosition::Top);
+    assert_eq!(cx.known_top(), 2);
+    for seed in 0..20 {
+        let mut a = cx.clone();
+        assert!(a.determinize(seed));
+        assert_eq!(&a.player.draw.as_slice()[..2], &[s, u]);
+        let mut b = cx.clone();
+        assert!(b.determinize_strat(seed, seed, (seed % 4) as usize, 4));
+        assert_eq!(&b.player.draw.as_slice()[..2], &[s, u]);
+    }
+    let other = cx.player.draw.iter().copied().skip(2).find(|&c| strike(&cx, c));
+    let mut a = cx.clone();
+    a.move_card(u, PileType::Hand, CardPilePosition::Bottom);
+    assert_eq!(a.known_top(), 1, "the only card of its id left: the rest of the block stays");
+    if let Some(o) = other {
+        let mut a = cx.clone();
+        a.move_card(o, PileType::Hand, CardPilePosition::Bottom);
+        assert_eq!(a.known_top(), 0, "a Strike left, which one is hidden: the block ends at the first Strike");
+    }
+    let mut a = cx.clone();
+    a.draw_cards(1, false);
+    assert_eq!((a.known_top(), a.player.draw.first()), (1, Some(u)), "drawing takes the top card");
+    let mut a = cx.clone();
+    let h = a.player.hand.first().unwrap();
+    a.move_card(h, PileType::Draw, CardPilePosition::Random);
+    assert_eq!(a.known_top(), 0, "a random insert may split the block");
+    let mut a = cx.clone();
+    let h = a.player.hand.first().unwrap();
+    a.move_card(h, PileType::Discard, CardPilePosition::Bottom);
+    a.shuffle_discard_into_draw();
+    assert_eq!(a.known_top(), 0, "a shuffle forgets the block");
 }
 
 #[cfg(feature = "obs_v3")]
@@ -554,6 +597,17 @@ mod v4 {
         let x = section(&cx, "pets");
         assert_eq!(&x[..4], &[ids::monster::WUPPY as i32 + 1, 7, 7, 0]);
         assert_eq!(x[4], ids::power::WUPPYS_LOYALTY_POWER as i32 + 1);
+    }
+
+    #[test]
+    fn known_top_cards_show_in_order() {
+        let mut cx = Combat::new(&scenario(5));
+        let h: Vec<CardIdx> = cx.player.hand.iter().copied().take(2).collect();
+        cx.move_card(h[0], PileType::Draw, CardPilePosition::Top);
+        cx.move_card(h[1], PileType::Draw, CardPilePosition::Top);
+        let x = section(&cx, "known_top");
+        let f = sts2sim::observe::CARD_F;
+        assert_eq!((x[0], x[f], x[2 * f]), (cx.cards[h[1] as usize].id as i32 + 1, cx.cards[h[0] as usize].id as i32 + 1, 0));
     }
 
     /// Cost mods, outside keyword changes, replay and enchant status mark a pile card; the rows stay sorted (pile order hidden).

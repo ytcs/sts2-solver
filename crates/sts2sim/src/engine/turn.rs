@@ -726,6 +726,7 @@ impl Combat {
         self.cr_mut(PLAYER).set_block(0);
         self.player.hand.clear();
         self.player.draw.clear();
+        self.player.known_top = 0;
         self.player.discard.clear();
         self.player.exhaust.clear();
         self.player.play.clear();

@@ -8,7 +8,8 @@ impl Combat {
             return false;
         }
         let mut r = Rng::new(seed ^ 0x5DEECE66D);
-        r.shuffle(self.player.draw.as_mut_slice());
+        let k = self.known_top();
+        r.shuffle(&mut self.player.draw.as_mut_slice()[k..]);
         r.shuffle(self.player.discard.as_mut_slice());
         r.shuffle(self.player.exhaust.as_mut_slice());
         self.rng = RngSet::from_run_seed(seed);
@@ -20,10 +21,11 @@ impl Combat {
             return false;
         }
         let mut r = Rng::new(shuffle_seed ^ 0x5DEECE66D);
-        r.shuffle(self.player.draw.as_mut_slice());
+        let top = self.known_top();
+        r.shuffle(&mut self.player.draw.as_mut_slice()[top..]);
         r.shuffle(self.player.discard.as_mut_slice());
         r.shuffle(self.player.exhaust.as_mut_slice());
-        let d = self.player.draw.as_mut_slice();
+        let d = &mut self.player.draw.as_mut_slice()[top..];
         if !d.is_empty() && k > 0 {
             let n = d.len();
             d.rotate_left(i * n / k);

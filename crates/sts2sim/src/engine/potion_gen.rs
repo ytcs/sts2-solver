@@ -169,6 +169,9 @@ impl Combat {
             if pile == PileType::Hand && self.player.hand.len() >= MAX_HAND {
                 target = PileType::Discard;
             }
+            if old == PileType::Draw {
+                self.known_top_leave(c, false);
+            }
             if old != PileType::None {
                 self.pile_mut(old).remove_value(c);
             }
@@ -179,6 +182,9 @@ impl Combat {
                 CardPilePosition::Random => self.rng.shuffle.next_int((n + 1) as i32) as usize,
             };
             self.pile_mut(target).insert(index, c);
+            if target == PileType::Draw {
+                self.known_top_enter(pos);
+            }
             self.cards[c as usize].pile = target as u8;
             if old == PileType::None {
                 self.dispatch_g(hookbit::after_card_entered_combat, |cx, me, l| l.after_card_entered_combat(cx, me, c));

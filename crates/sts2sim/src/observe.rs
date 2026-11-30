@@ -70,7 +70,7 @@ pub const ARROW_F: usize = MAX_ARROWS;
 /// One pet per pet relic (`pets_forge.rs`: Byrdpip, Byrdine, Wuppy, Pael's Legion); Osty has its own section.
 pub const OBS_PETS: usize = 4;
 pub const PET_F: usize = 4 + OBS_POWERS * POWER_F;
-pub const V4_TAIL: usize = OBS_MAX_ENEMIES * DEATH_F + PLAYERX_F + ARROW_F + OBS_PETS * PET_F + OBS_RELICS;
+pub const V4_TAIL: usize = OBS_MAX_ENEMIES * DEATH_F + PLAYERX_F + ARROW_F + OBS_PETS * PET_F + OBS_RELICS + KNOWN_TOP_MAX * CARD_F;
 #[cfg(feature = "obs_v4")]
 pub const OBS_VERSION: usize = 4;
 #[cfg(all(feature = "obs_v3", not(feature = "obs_v4")))]
@@ -715,7 +715,7 @@ impl Combat {
                         None => w.zeros(DEATH_F),
                     }
                 }
-                self.write_v4_x(&mut w, marked);
+                self.write_v4_x(&mut w, marked, &snaps);
             }
             #[cfg(not(feature = "obs_v4"))]
             let _ = marked;
@@ -893,9 +893,9 @@ impl Combat {
     }
 
     /// The v4 player block (`PLAYERX_F`), the Fool's arrow slots (0 none, 1 retrieved, 2 away; `NFoolArrowUi` draws one per slot),
-    /// the non-Osty pets, each relic slot's on-screen status (`relic_status`).
+    /// the non-Osty pets, each relic slot's on-screen status (`relic_status`), the known top draw-pile cards in order.
     #[cfg(feature = "obs_v4")]
-    fn write_v4_x(&self, w: &mut W, marked: [usize; 3]) {
+    fn write_v4_x(&self, w: &mut W, marked: [usize; 3], snaps: &ModSnaps) {
         use crate::engine::HKIND_COUNT;
         w.n(self.gold);
         for t in [tag::WAH, tag::CHO, tag::KI] {
@@ -944,6 +944,11 @@ impl Combat {
             n += 1;
         }
         w.zeros(OBS_RELICS - n);
+        let k = self.known_top();
+        for &c in &self.player.draw.as_slice()[..k] {
+            self.write_card(w, c, Some(false), Some(CardPreview::default()), snaps);
+        }
+        w.zeros((KNOWN_TOP_MAX - k) * CARD_F);
     }
 
     /// `RelicModel.Status` on screen: 0 Normal, 1 Active, 2 Disabled (greyed). EmotionChip and MeatOnTheBone are derived (the game keeps
@@ -1124,6 +1129,7 @@ pub fn layout() -> Vec<(&'static str, usize, usize)> {
         ("arrows", ARROW_F),
         ("pets", OBS_PETS * PET_F),
         ("relic_status", OBS_RELICS),
+        ("known_top", KNOWN_TOP_MAX * CARD_F),
     ];
     let mut out = vec![];
     let mut off = 0;
@@ -1153,6 +1159,7 @@ pub fn layout_consts() -> Vec<(&'static str, usize)> {
         ("OBS_PETS", OBS_PETS),
         ("PET_F", PET_F),
         ("HKIND_COUNT", crate::engine::HKIND_COUNT),
+        ("KNOWN_TOP_MAX", KNOWN_TOP_MAX),
         ("CARDX_F", CARDX_F),
         ("OBS_CREATURES", OBS_CREATURES),
         ("ACTION_SPACE", ACTION_SPACE),

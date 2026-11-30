@@ -54,7 +54,7 @@ X_POW, X_PILE = 24, 40  # v3 extra widths of the power bags (24 -> 48) and the p
 X_PILEX, X_REL = 32, 16  # pile cards with counters / enchantments / afflictions; relic state
 N_CTYPE, N_RARITY = 7, 11
 DEATH_KINDS = 5
-V4_TAIL = ("relic_status.", "pet_mon.", "x_v4.", "pilex_v4.", "card.x_v4.")
+V4_TAIL = ("relic_status.", "pet_mon.", "x_v4.", "pilex_v4.", "card.x_v4.", "x_top.")
 DEATH_NUM = [1, 2, 4, 7, 8, 9]  # HP back next, HP behind, pending damage, Str, block, gold: log-scaled; lives, turns, dying raw
 
 
@@ -178,6 +178,7 @@ class Net(nn.Module):
             self.pet_mon = nn.Embedding(C["N_MONSTERS"] + 1, e, padding_idx=0)
             self.x_v4 = zlin(C["PLAYERX_F"] + 2 + e + 3 + e + X_REL, 2 * d)
             self.pilex_v4 = zlin(12, X_PILEX)
+            self.x_top = zlin(C["KNOWN_TOP_MAX"] * (e + 2), 2 * d)
         self.card = CardEnc(d, e, nx=0 if obs == 2 else N_CTYPE + N_RARITY + 2 * (e + 3 + 2) + 2, x4=C["CARD_F"] - 15 if obs >= 4 else 0)
         self.mon = nn.Embedding(C["N_MONSTERS"] + 1, e, padding_idx=0)
         self.kind = nn.Embedding(16, 8)
@@ -277,7 +278,7 @@ class Net(nn.Module):
             rxb = self.relic_x(rid, S(rx) / 2.0)
             side = self.x_player(torch.cat([xs["player"], rxb], -1))
             if self.obs >= 4:
-                side = side + self.x_v4(self.v4_player(obs, rid))
+                side = side + self.x_v4(self.v4_player(obs, rid)) + self.x_top(self.known_top(obs))
             player = mlp_x(self.player, player_in, side)
         ep = enemies[..., 0] > 0.5
         mon = self.mon(enemies[..., 2].long().clamp(0, C["N_MONSTERS"]))
@@ -394,6 +395,13 @@ class Net(nn.Module):
         st = sl(obs, "relic_status", self.SEC)
         rs = self.relic_status(rid, torch.stack([(st == 1).to(obs.dtype), (st == 2).to(obs.dtype)], -1))
         return torch.cat([px, arrows, (pet * present).sum(1), rs], -1)
+
+    def known_top(self, obs):
+        """the known top draw-pile cards, by position: card embedding, upgrade, present"""
+        x = sl(obs, "known_top", self.SEC).view(obs.shape[0], self.C["KNOWN_TOP_MAX"], self.C["CARD_F"])
+        present = (x[..., :1] > 0).to(obs.dtype)
+        f = torch.cat([self.card.card(x[..., 0].long().clamp(0, self.C["N_CARDS"])), x[..., 1:2], present], -1) * present
+        return f.flatten(1)
 
     def v3_pile_extras(self, px):
         """pile cards with counters / enchantment / affliction / damage bonus (v4: shown cost, keywords, replay, enchant status): a summed per-card encoding"""

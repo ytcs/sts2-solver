@@ -1396,10 +1396,11 @@ fn state_key(cx: &Combat, clairvoyant: bool, h: &mut Fx) {
             h.add(w);
         }
     }
-    let PlayerState { energy, max_energy, stars, turn_number, phase, hand, draw, discard, exhaust, play, relics, potions, potion_slots, orbs, orb_slots, next_orb_uid, effect_depth, arrows, arrow_seq } = player;
+    let PlayerState { energy, max_energy, stars, turn_number, phase, hand, draw, discard, exhaust, play, relics, potions, potion_slots, orbs, orb_slots, next_orb_uid, effect_depth, arrows, arrow_seq, known_top } = player;
     h.add(*energy as u32 as u64 | (*max_energy as u32 as u64) << 32);
     h.add(*stars as u32 as u64 | (*turn_number as u32 as u64) << 32);
     h.add(*phase as u64 | (*potion_slots as u64) << 8 | (*orb_slots as u64) << 16 | (*next_orb_uid as u64) << 24 | (*effect_depth as u64) << 40 | (*arrow_seq as u64) << 48);
+    h.add(*known_top as u64);
     h.slice(hand.as_slice());
     h.slice(draw.as_slice());
     h.slice(play.as_slice());

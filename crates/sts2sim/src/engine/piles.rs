@@ -247,6 +247,57 @@ impl Combat {
     }
 
     pub fn move_card(&mut self, c: CardIdx, to: PileType, pos: CardPilePosition) -> bool {
+        self.move_card_from(c, to, pos, false)
+    }
+
+    /// `move_card` of the draw pile's top card (draw, autoplay from the top).
+    pub fn move_top_card(&mut self, c: CardIdx, to: PileType, pos: CardPilePosition) -> bool {
+        self.move_card_from(c, to, pos, true)
+    }
+
+    // `known_top` is a function of public events only (which card left or arrived, from where to which end), never of a
+    // hidden index, or the count would reveal draw order.
+    /// The known block loses a card leaving the draw pile: the top one (`from_top`), the only card of its id, or else a
+    /// look-alike whose position is hidden, which ends the block at the first card of that id.
+    pub(crate) fn known_top_leave(&mut self, c: CardIdx, from_top: bool) {
+        let k = self.known_top();
+        if k == 0 {
+            return;
+        }
+        if from_top {
+            self.player.known_top = k as u8 - 1;
+            return;
+        }
+        let id = self.cards[c as usize].id;
+        let d = self.player.draw.as_slice();
+        let Some(j) = d[..k].iter().position(|&x| self.cards[x as usize].id == id) else { return };
+        self.player.known_top = if d.iter().filter(|&&x| self.cards[x as usize].id == id).count() == 1 { k - 1 } else { j } as u8;
+    }
+
+    /// A card put on top joins the block; one inserted at a random place may split it, so the block is forgotten.
+    pub(crate) fn known_top_enter(&mut self, pos: CardPilePosition) {
+        match pos {
+            CardPilePosition::Top => self.player.known_top = (self.known_top() + 1).min(KNOWN_TOP_MAX) as u8,
+            CardPilePosition::Random => self.player.known_top = 0,
+            CardPilePosition::Bottom => {}
+        }
+    }
+
+    /// A draw-pile card replaced in place (transform): the block ends at the first card of its id.
+    pub(crate) fn known_top_cut(&mut self, c: CardIdx) {
+        let k = self.known_top();
+        let id = self.cards[c as usize].id;
+        if let Some(j) = self.player.draw.as_slice()[..k].iter().position(|&x| self.cards[x as usize].id == id) {
+            self.player.known_top = j as u8;
+        }
+    }
+
+    #[inline]
+    pub fn known_top(&self) -> usize {
+        (self.player.known_top as usize).min(self.player.draw.len())
+    }
+
+    fn move_card_from(&mut self, c: CardIdx, to: PileType, pos: CardPilePosition, from_top: bool) -> bool {
         if self.cards[c as usize].flags & cflag::REMOVED != 0 {
             return false;
         }
@@ -261,6 +312,9 @@ impl Combat {
         if to == PileType::Hand && self.player.hand.len() >= MAX_HAND {
             target = PileType::Discard;
         }
+        if old == PileType::Draw {
+            self.known_top_leave(c, from_top);
+        }
         if old != PileType::None {
             self.pile_mut(old).remove_value(c);
         }
@@ -271,6 +325,9 @@ impl Combat {
             CardPilePosition::Random => self.rng.shuffle.next_int((n + 1) as i32) as usize,
         };
         self.pile_mut(target).insert(index, c);
+        if target == PileType::Draw {
+            self.known_top_enter(pos);
+        }
         self.cards[c as usize].pile = target as u8;
         self.note_card_added_to_pile(c);
         if old == PileType::None {
@@ -298,6 +355,9 @@ impl Combat {
 
     pub fn remove_card_from_combat(&mut self, c: CardIdx) {
         let old = self.card_pile_type(c);
+        if old == PileType::Draw {
+            self.known_top_leave(c, false);
+        }
         if old != PileType::None {
             self.pile_mut(old).remove_value(c);
         }
@@ -370,6 +430,7 @@ impl Combat {
         let mut list = self.player.draw;
         self.modify_shuffle_order(list.as_mut_slice(), true);
         self.player.draw = list;
+        self.player.known_top = 0;
     }
 
     pub fn modify_shuffle_order(&self, list: &mut [CardIdx], is_initial: bool) {
@@ -400,6 +461,12 @@ impl Combat {
         intro_sort(list.as_mut_slice(), |a, b| me.card_cmp(a, b));
         self.rng.shuffle.shuffle(list.as_mut_slice());
         self.modify_shuffle_order(list.as_mut_slice(), false);
+        // Perfect Fit puts its card on top after every shuffle but the first.
+        self.player.known_top = if self.listen.has(hookbit::modify_shuffle_order) && self.hooks_enabled() {
+            list.iter().filter(|&&c| self.cards[c as usize].enchant as u16 == crate::ids::enchantment::PERFECT_FIT).count().min(KNOWN_TOP_MAX) as u8
+        } else {
+            0
+        };
         let from_discard = self.player.discard;
         self.player.discard.clear();
         self.player.draw.clear();
@@ -493,7 +560,7 @@ impl Combat {
             if self.player.hand.len() >= MAX_HAND {
                 break;
             }
-            self.move_card(card, PileType::Hand, CardPilePosition::Bottom);
+            self.move_top_card(card, PileType::Hand, CardPilePosition::Bottom);
             out.push(card);
             let id = self.cards[card as usize].id;
             self.hist_push(HKind::CardDrawn, PLAYER, NO, id, card, 0, from_hand_draw as u8, 0, 0);

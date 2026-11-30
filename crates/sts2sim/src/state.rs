@@ -12,6 +12,7 @@ pub const MAX_POTIONS: usize = if cfg!(feature = "obs_v4") { 9 } else { 8 };
 pub const MAX_HAND: usize = 10;
 pub const MAX_ORBS: usize = 10;
 pub const MAX_DECK: usize = 80;
+pub const KNOWN_TOP_MAX: usize = 8;
 pub const MAX_ARROWS: usize = 24; // the game has no cap; only Quiver plays (and their copies) add slots
 
 pub mod ov {
@@ -369,6 +370,8 @@ pub struct PlayerState {
     pub effect_depth: u8,
     pub arrows: ArrayVec<ArrowSlot, MAX_ARROWS>,
     pub arrow_seq: u16,
+    /// The top `known_top` draw-pile cards are known to the player in order (`Combat::known_top_*`); <= KNOWN_TOP_MAX.
+    pub known_top: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -638,7 +641,7 @@ impl Creature {
 impl PlayerState {
     #[inline]
     pub fn copy_from(&mut self, src: &PlayerState) {
-        let PlayerState { energy, max_energy, stars, turn_number, phase, hand, draw, discard, exhaust, play, relics, potions, potion_slots, orbs, orb_slots, next_orb_uid, effect_depth, arrows, arrow_seq } = self;
+        let PlayerState { energy, max_energy, stars, turn_number, phase, hand, draw, discard, exhaust, play, relics, potions, potion_slots, orbs, orb_slots, next_orb_uid, effect_depth, arrows, arrow_seq, known_top } = self;
         *energy = src.energy;
         *max_energy = src.max_energy;
         *stars = src.stars;
@@ -658,6 +661,7 @@ impl PlayerState {
         *effect_depth = src.effect_depth;
         arrows.copy_from(&src.arrows);
         *arrow_seq = src.arrow_seq;
+        *known_top = src.known_top;
     }
 }
 

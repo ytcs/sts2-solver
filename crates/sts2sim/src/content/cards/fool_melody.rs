@@ -243,6 +243,8 @@ listener!(KiChant {
                 if top.is_empty() {
                     return Flow::Done;
                 }
+                // The prompt shows the top cards.
+                cx.player.known_top = cx.known_top().max(top.len().min(KNOWN_TOP_MAX)) as u8;
                 match cx.ask_pile(ids::card::KI_CHANT, PileType::Draw, 1, 1, |_, c| top.contains(c)) {
                     Ask::Resolved(cards) => ki_chant_finish(cx, p, cards.first()),
                     Ask::Pending => Flow::Suspend(1),
