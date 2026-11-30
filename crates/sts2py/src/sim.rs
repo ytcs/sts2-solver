@@ -98,6 +98,45 @@ fn obs_card(c: &Value, with_cost: bool, known: bool) -> Option<ObsCard> {
 }
 
 impl Sim {
+    fn play(&mut self, hand_pos: usize, target: Option<usize>) -> PyResult<()> {
+        let t = match target {
+            Some(i) => self.enemy_cid(i)?,
+            None => NO,
+        };
+        self.do_step(Action::PlayCard { hand_pos: hand_pos as u8, target: t })
+    }
+
+    fn use_potion(&mut self, slot: usize, target: Option<usize>) -> PyResult<()> {
+        let t = match target {
+            Some(i) => self.enemy_cid(i)?,
+            None => NO,
+        };
+        self.do_step(Action::UsePotion { slot: slot as u8, target: t })
+    }
+
+    fn end_turn(&mut self) -> PyResult<()> {
+        self.do_step(Action::EndTurn)
+    }
+
+    fn choose(&mut self, picks: Vec<usize>) -> PyResult<()> {
+        if self.cx.stage != Stage::AwaitChoice {
+            return Err(PyValueError::new_err("no selection is pending"));
+        }
+        let seq = self.cx.decision_seq;
+        for p in picks {
+            if !self.cx.step_pick_game_order(p as u8) {
+                return Err(PyValueError::new_err(format!("pick {p} rejected")));
+            }
+            if self.cx.stage != Stage::AwaitChoice || self.cx.decision_seq != seq {
+                break;
+            }
+        }
+        if self.cx.stage == Stage::AwaitChoice && self.cx.decision_seq == seq && !self.cx.step(Action::Confirm) {
+            return Err(PyValueError::new_err("selection still pending after the picks"));
+        }
+        Ok(())
+    }
+
     fn pick_card_name(&self, display: usize) -> Option<&'static str> {
         let d = self.cx.decision.as_ref()?;
         let g = self.cx.decision_view(d).get(display)? as usize;
@@ -134,28 +173,6 @@ impl Sim {
         Ok(Sim { cx })
     }
 
-    /// Offline fidelity only (logged human fights): keeps the scenario's RNG streams instead of sampling them; the screen never shows stream
-    /// counters, so live play cannot feed it.
-    #[staticmethod]
-    fn exact(scenario_json: &str) -> PyResult<Self> {
-        let v: Value = serde_json::from_str(scenario_json).map_err(err)?;
-        let (sc, ex) = sts2diff::convert::scenario_ex(&v).map_err(PyValueError::new_err)?;
-        Ok(Sim { cx: Combat::try_new_with(&sc, &ex).map_err(err)? })
-    }
-
-    /// the scenario's stream counters after the pre-combat setup (enemy HP rolls, opening shuffle), before any combat-start hook: where a
-    /// replay's combat_start rng_state is logged
-    #[staticmethod]
-    fn setup_counters(scenario_json: &str) -> PyResult<Vec<(&'static str, i32)>> {
-        let v: Value = serde_json::from_str(scenario_json).map_err(err)?;
-        let (sc, ex) = sts2diff::convert::scenario_ex(&v).map_err(PyValueError::new_err)?;
-        Ok(counters(&Combat::try_setup_with(&sc, &ex).map_err(err)?.rng))
-    }
-
-    fn rng_counters(&self) -> Vec<(&'static str, i32)> {
-        counters(&self.cx.rng)
-    }
-
     fn copy(&self) -> Sim {
         self.clone()
     }
@@ -178,20 +195,6 @@ impl Sim {
         self.cx.determinize(seed)
     }
 
-    /// Moves draw-pile cards (id, upgrade) to the top in the given order (first = top); returns how many were found.
-    fn stack_draw(&mut self, cards: Vec<(String, u8)>) -> usize {
-        let mut top = 0;
-        for (name, up) in cards {
-            let Some(id) = card_ids(&name) else { continue };
-            let d = self.cx.player.draw.as_mut_slice();
-            if let Some(j) = (top..d.len()).find(|&j| self.cx.cards[d[j] as usize].id == id && self.cx.cards[d[j] as usize].upgrade == up) {
-                d[top..=j].rotate_right(1);
-                top += 1;
-            }
-        }
-        top
-    }
-
     fn stage(&self) -> &'static str {
         match self.cx.stage {
             Stage::AwaitAction => "play",
@@ -200,61 +203,12 @@ impl Sim {
         }
     }
 
-    fn cards_escaped(&self) -> u8 {
-        self.cx.cards_escaped
-    }
-
     fn outcome(&self) -> i32 {
         match self.cx.outcome {
             Outcome::Victory => 1,
             Outcome::Defeat => -1,
             _ => 0,
         }
-    }
-
-    fn missing(&self) -> Option<String> {
-        self.cx.missing.map(|(k, id)| format!("{k:?} {id}"))
-    }
-
-    #[pyo3(signature = (hand_pos, target=None))]
-    fn play(&mut self, hand_pos: usize, target: Option<usize>) -> PyResult<()> {
-        let t = match target {
-            Some(i) => self.enemy_cid(i)?,
-            None => NO,
-        };
-        self.do_step(Action::PlayCard { hand_pos: hand_pos as u8, target: t })
-    }
-
-    #[pyo3(signature = (slot, target=None))]
-    fn use_potion(&mut self, slot: usize, target: Option<usize>) -> PyResult<()> {
-        let t = match target {
-            Some(i) => self.enemy_cid(i)?,
-            None => NO,
-        };
-        self.do_step(Action::UsePotion { slot: slot as u8, target: t })
-    }
-
-    fn end_turn(&mut self) -> PyResult<()> {
-        self.do_step(Action::EndTurn)
-    }
-
-    fn choose(&mut self, picks: Vec<usize>) -> PyResult<()> {
-        if self.cx.stage != Stage::AwaitChoice {
-            return Err(PyValueError::new_err("no selection is pending"));
-        }
-        let seq = self.cx.decision_seq;
-        for p in picks {
-            if !self.cx.step_pick_game_order(p as u8) {
-                return Err(PyValueError::new_err(format!("pick {p} rejected")));
-            }
-            if self.cx.stage != Stage::AwaitChoice || self.cx.decision_seq != seq {
-                break;
-            }
-        }
-        if self.cx.stage == Stage::AwaitChoice && self.cx.decision_seq == seq && !self.cx.step(Action::Confirm) {
-            return Err(PyValueError::new_err("selection still pending after the picks"));
-        }
-        Ok(())
     }
 
     fn apply(&mut self, action_json: &str) -> PyResult<()> {
@@ -307,14 +261,6 @@ impl Sim {
             .collect()
     }
 
-    /// upgrade level of the card behind a pick action (legal() index), None if not a card pick
-    fn pick_upgrade(&self, idx: usize) -> Option<u8> {
-        let Some(Action::Pick { idx: display }) = Action::from_index(idx) else { return None };
-        let d = self.cx.decision.as_ref()?;
-        let g = self.cx.decision_view(d).get(display as usize)? as usize;
-        Some(self.cx.cards[d.cands.get(g)? as usize].upgrade)
-    }
-
     fn action_json(&self, idx: usize) -> PyResult<String> {
         let a = Action::from_index(idx).ok_or_else(|| PyValueError::new_err("bad action index"))?;
         let enemy_idx = |t: Cid| self.cx.enemies.iter().position(|&e| e == t);
@@ -339,40 +285,6 @@ impl Sim {
             Action::Confirm => json!({"confirm": true}),
         };
         Ok(v.to_string())
-    }
-
-    fn pick_game_index(&self, display: usize) -> Option<usize> {
-        let d = self.cx.decision.as_ref()?;
-        self.cx.decision_view(d).get(display).map(|g| g as usize)
-    }
-
-    fn lookahead(&self) -> Vec<(usize, Vec<f32>)> {
-        self.cx
-            .enemies
-            .iter()
-            .enumerate()
-            .filter(|(_, &c)| self.cx.cr(c).is_alive())
-            .map(|(i, &c)| (i, self.cx.lookahead(c).iter().map(|r| r.exp_damage).collect()))
-            .collect()
-    }
-
-    fn intent_plan(&self) -> Vec<(usize, Vec<Vec<(String, f32, String)>>)> {
-        self.cx
-            .enemies
-            .iter()
-            .enumerate()
-            .filter(|(_, &c)| self.cx.cr(c).is_alive())
-            .map(|(i, &c)| (i, self.cx.intent_plan(c)))
-            .collect()
-    }
-
-    fn intent_now(&self) -> Vec<(usize, String, String)> {
-        self.cx
-            .enemies
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &c)| self.cx.intent_now(c).map(|(id, text)| (i, id, text)))
-            .collect()
     }
 
     fn step(&mut self, idx: usize) -> bool {
@@ -431,96 +343,8 @@ impl Sim {
         Ok(())
     }
 
-    /// Diagnostics (observation audits): pile cards with their counters / enchant / affliction, power counts, decision source, relic display.
-    fn diag(&self) -> String {
-        let cx = &self.cx;
-        let card = |c: &CardIdx| {
-            let k = &cx.cards[*c as usize];
-            json!([k.id, k.upgrade, k.counter[0], k.counter[1], k.enchant, k.enchant_amount, k.affliction, k.affliction_amount])
-        };
-        let creatures: Vec<usize> = std::iter::once(PLAYER).chain(cx.enemies.iter().copied()).chain(cx.osty()).map(|c| cx.cr(c).powers.len()).collect();
-        let dec = cx.decision.as_ref().map(|d| {
-            let (kind, id) = Combat::decision_source(d);
-            json!([kind, id, d.cands.len(), d.min, d.max])
-        });
-        let relics: Vec<Value> = cx
-            .player
-            .relics
-            .as_slice()
-            .iter()
-            .map(|r| {
-                let l = sts2sim::content::relic_listener(r.id);
-                let props: Vec<(&str, i32)> = l.meta_props().iter().filter(|d| d.lit.is_empty()).map(|d| (d.name, r.get(d.slot))).collect();
-                json!([r.id, sts2sim::relic_mask::OBSERVED.get(r.id as usize).copied().unwrap_or(true), l.meta_display(cx, r), props])
-            })
-            .collect();
-        json!({
-            "draw": cx.player.draw.iter().map(card).collect::<Vec<_>>(),
-            "discard": cx.player.discard.iter().map(card).collect::<Vec<_>>(),
-            "exhaust": cx.player.exhaust.iter().map(card).collect::<Vec<_>>(),
-            "hand": cx.player.hand.iter().map(card).collect::<Vec<_>>(),
-            "powers": creatures,
-            "decision": dec,
-            "relics": relics,
-        })
-        .to_string()
-    }
-
     fn snapshot(&self) -> String {
         visible(sts2diff::snapshot::snapshot(&self.cx)).to_string()
-    }
-
-    fn diff(&self, real_json: &str) -> PyResult<Vec<String>> {
-        let real = visible(serde_json::from_str(real_json).map_err(err)?);
-        let mine = visible(sts2diff::snapshot::snapshot(&self.cx));
-        let mut out = vec![];
-        sts2diff::diff::compare("", &mine, &real, &mut out);
-        out.retain(|l| !l.starts_with(".combat_over:"));
-        Ok(out)
-    }
-
-    fn sync_choice(&mut self, real_json: &str, options: Vec<(String, u8)>) -> PyResult<bool> {
-        if self.cx.decision.is_none() || self.cx.replay.is_some() {
-            return Ok(false);
-        }
-        if matches!(self.cx.decision, Some(sts2sim::state::Decision { source: DecisionSource::Options, .. })) {
-            let mut want = vec![];
-            for (name, up) in &options {
-                match card_ids(name) {
-                    Some(id) => want.push((id, *up)),
-                    None => return Ok(false),
-                }
-            }
-            return Ok(self.cx.sync_options(&want));
-        }
-        let real: Value = serde_json::from_str(real_json).map_err(err)?;
-        let known = real["cost_mods"].is_number();
-        let hand: Vec<ObsCard> = real["hand"].as_array().map_or(vec![], |h| h.iter().filter_map(|c| obs_card(c, true, known)).collect());
-        let mut want = vec![];
-        for (name, up) in &options {
-            match card_ids(name) {
-                Some(id) => want.push((id, *up)),
-                None => return Ok(false),
-            }
-        }
-        let fits = |cx: &Combat| {
-            let mut used = vec![false; cx.player.hand.len()];
-            let mut out = Pile::new();
-            for &(id, up) in &want {
-                let j = cx.player.hand.iter().enumerate().position(|(j, &c)| !used[j] && cx.cards[c as usize].id == id && cx.cards[c as usize].upgrade == up)?;
-                used[j] = true;
-                out.push(cx.player.hand.as_slice()[j]);
-            }
-            Some(out)
-        };
-        let mut trial = self.cx.clone();
-        trial.sync_hand(&hand);
-        let Some(cands) = fits(&trial) else { return Ok(false) };
-        let d = trial.decision.as_mut().expect("pending decision");
-        d.cands = cands;
-        d.selected.clear();
-        self.cx = trial;
-        Ok(true)
     }
 
     fn sync(&mut self, real_json: &str) -> PyResult<String> {
@@ -537,12 +361,6 @@ impl Sim {
         let state: Value = serde_json::from_str(state_json).map_err(err)?;
         Ok(Sim { cx: *start_combat(&sc, &ex, seed, &state).map_err(PyValueError::new_err)? })
     }
-}
-
-fn counters(r: &RngSet) -> Vec<(&'static str, i32)> {
-    vec![("shuffle", r.shuffle.counter), ("combat_card_generation", r.combat_card_generation.counter), ("combat_potion_generation", r.combat_potion_generation.counter),
-         ("combat_card_selection", r.combat_card_selection.counter), ("combat_energy_costs", r.combat_energy_costs.counter), ("combat_targets", r.combat_targets.counter),
-         ("monster_ai", r.monster_ai.counter), ("niche", r.niche.counter), ("combat_orbs", r.combat_orbs.counter)]
 }
 
 pub(crate) fn start_combat(sc: &sts2sim::Scenario, ex: &sts2sim::ScenarioExtras, seed: u64, state: &Value) -> Result<Box<Combat>, String> {

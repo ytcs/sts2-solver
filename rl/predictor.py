@@ -30,20 +30,3 @@ class Predictor:
             out[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
         P = out.reshape(shuffles, n, H.NC).mean(0)
         return P
-
-
-def p_win(P):
-    return 1.0 - P[..., 0]
-
-
-def end_hp(P):
-    c = H.CENTERS
-    w = P[..., 1:].sum(-1)
-    return np.where(w > 0, (P[..., 1:] * c).sum(-1) / np.maximum(w, 1e-12), 0.0)
-
-
-def sample_end(P, rng):
-    c = H.CENTERS0
-    cum = np.cumsum(P, -1)
-    u = rng.random(len(P))[:, None]
-    return c[np.minimum((u > cum).sum(-1), H.NC - 1)]

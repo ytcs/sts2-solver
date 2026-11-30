@@ -1,4 +1,3 @@
-import json
 import math
 import os
 import sys
@@ -38,8 +37,6 @@ POT_COST = 0.06
 POT_MARGIN_SE, POT_MARGIN_MIN = 2.0, 0.01
 # objective units: a card a Thieving Hopper escapes with (~16 HP), per gold stolen (100 gold ~8 HP), per max HP lost (= max_hp_value)
 STOLEN_COST, GOLD_COST, MAXHP_COST = 0.1, 0.0005, 0.008
-# live play-outs: jobs per fs.run call and roots at a time. On the 12 GB RTX 4070 SUPER the play-outs are GPU-bound (~7 jobs/s at 32 roots, no
-# faster at 64-256); above ~12 GB reserved the card pages and a chunk slows 5-10x (E150)
 LIVE_CHUNK, LIVE_ROOTS = 256, 32
 
 
@@ -200,7 +197,6 @@ class Engine:
                 fs.pot_cost = c
                 out[j] = fs.run([scenarios[u] for u in used], local.astype(np.uint32), jd[j], worth=ws if any(w is not None for w in ws) else None)
                 if fs.cuda:
-                    # live batches fragment the allocator's cache past the card's memory chunk by chunk (the GPU then pages)
                     torch.cuda.empty_cache()
         return out
 
@@ -220,16 +216,3 @@ class Engine:
         finally:
             fs.record = old
         return out
-
-
-def play_fight(eng, scenario, seed, budget, tol_hp=0.25, max_steps=400, keep_potions=False, worth=None):
-    import sts2
-    sim = sts2.Sim(json.dumps(scenario), seed)
-    hp0 = json.loads(sim.snapshot())["player"]["hp"]
-    steps = 0
-    while sim.outcome() == 0 and steps < max_steps and sim.stage() != "over":
-        d = eng.decide(scenario, sim, 0.3 if sim.stage() == "choice" else budget, tol_hp=tol_hp, keep_potions=keep_potions, worth=worth)
-        sim.step(d["action"])
-        steps += 1
-    hp1 = json.loads(sim.snapshot())["player"]["hp"]
-    return sim.outcome(), hp0 - max(hp1, 0), steps

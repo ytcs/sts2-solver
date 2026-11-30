@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, glob, json, os, random, re, sys, time
+import argparse, json, os, random, sys, time
 from collections import Counter
 
 import numpy as np
@@ -14,8 +14,6 @@ ATTEMPTS, PAIR_ATTEMPTS, SHUFFLES = 8, 256, 8
 BENCH_SETS = ("eval", "corpus", "mix", "tail")
 SETS = BENCH_SETS + ("plans",)
 PLANS_ATTEMPTS = 16
-POOL_KINDS = ("weak", "regular", "elite", "boss")
-RARITY_RANK = {"Rare": 3, "Uncommon": 2, "Common": 1}
 
 
 def _load(p):
