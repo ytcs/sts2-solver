@@ -201,6 +201,11 @@ fn draw_pile_prompt_does_not_reveal_order_of_marked_cards() {
         }
         cx.move_card(c, PileType::Draw, CardPilePosition::Bottom);
     }
+    for status in [0, 1] {
+        let c = cx.new_card_ex(ids::card::STRIKE_IRONCLAD, 0, 1, 1).unwrap();
+        cx.cards[c as usize].enchant_status = status;
+        cx.move_card(c, PileType::Draw, CardPilePosition::Bottom);
+    }
     for scratch in [0, 4896] {
         let c = cx.new_card(ids::card::BEAT_DOWN, 0).unwrap();
         cx.cards[c as usize].counter[0] = scratch;
@@ -485,6 +490,103 @@ mod v4 {
 
     fn of(cx: &Combat, monster: u16) -> Cid {
         cx.enemies.iter().copied().find(|&e| cx.cr(e).monster.id == monster).expect("monster in the fight")
+    }
+
+    fn section(cx: &Combat, name: &str) -> Vec<i32> {
+        let (_, o, n) = *observe::layout().iter().find(|s| s.0 == name).unwrap();
+        obs(cx)[o..o + n].iter().map(|&x| x as i32).collect()
+    }
+
+    #[test]
+    fn caps_match_the_state_containers() {
+        use sts2sim::observe::OBS_POWERS;
+        assert_eq!(OBS_POWERS, MAX_POWERS);
+        assert_eq!(OBS_RELICS, MAX_RELICS);
+        assert!(OBS_MAX_ENEMIES >= MAX_CREATURES - 1, "every creature but the player can be an enemy");
+        let mut cx = Combat::new(&scenario(1));
+        for k in 0..MAX_POWERS {
+            cx.creatures[PLAYER as usize].powers.push(Power { id: k as u16, uid: 900 + k as u16, amount: 1, ..Default::default() });
+        }
+        let pl = section(&cx, "player");
+        assert!((0..MAX_POWERS).all(|k| pl[8 + 3 * k] == k as i32 + 1), "a power past the old cap of 16 is missing");
+        cx.player.relics.clear();
+        let observed: Vec<u16> = (0..ids::relic::COUNT as u16).filter(|&r| sts2sim::relic_mask::OBSERVED.get(r as usize).copied().unwrap_or(true)).take(MAX_RELICS).collect();
+        for &id in &observed {
+            cx.player.relics.push(Relic { id, ..Default::default() });
+        }
+        let rel = section(&cx, "relics");
+        assert!(observed.iter().enumerate().all(|(k, &id)| rel[2 * k] == id as i32 + 1), "a relic past the old cap of 24 is missing");
+    }
+
+    #[test]
+    fn player_block_shows_gold_melody_history_arrows() {
+        let mut cx = midfight(3);
+        cx.gold = 123;
+        cx.hist.melody_started_this_turn = sts2sim::types::tag::CHO;
+        cx.player.arrows.push(ArrowSlot::default());
+        cx.player.arrows.push(ArrowSlot { status: ArrowStatus::Away, ..Default::default() });
+        let x = section(&cx, "player_x");
+        assert_eq!(&x[..4], &[123, 0, 1, 0]);
+        assert_eq!(x[7], cx.hist.cards_played_this_turn as i32);
+        assert_eq!(x[10], cx.hist.cards_exhausted_this_turn as i32);
+        let n = sts2sim::engine::HKIND_COUNT;
+        let turn_plays = cx.hist_this_turn_iter().filter(|e| e.kind == engine::HKind::CardPlayStarted).count() as i32;
+        assert_eq!(x[15 + engine::HKind::CardPlayStarted as usize], turn_plays);
+        assert_eq!(x[15 + n + engine::HKind::CardPlayStarted as usize], cx.hist_log.total[engine::HKind::CardPlayStarted as usize] as i32);
+        assert_eq!(&section(&cx, "arrows")[..3], &[1, 2, 0]);
+    }
+
+    #[test]
+    fn relic_status_greys_and_primes() {
+        let mut cx = Combat::new(&scenario(1));
+        cx.player.relics.clear();
+        cx.player.relics.push(Relic { id: ids::relic::PEN_NIB, counter: 9, ..Default::default() });
+        cx.player.relics.push(Relic { id: ids::relic::LIZARD_TAIL, flags: 1, ..Default::default() });
+        cx.player.relics.push(Relic { id: ids::relic::KUNAI, counter: 1, ..Default::default() });
+        assert_eq!(&section(&cx, "relic_status")[..3], &[1, 2, 0]);
+    }
+
+    #[test]
+    fn pets_other_than_osty_show() {
+        let mut cx = Combat::new(&scenario(1));
+        let p = cx.add_pet(ids::monster::WUPPY, 7).unwrap();
+        cx.apply_power(ids::power::WUPPYS_LOYALTY_POWER, p, Dec::ONE, NO, NO);
+        let x = section(&cx, "pets");
+        assert_eq!(&x[..4], &[ids::monster::WUPPY as i32 + 1, 7, 7, 0]);
+        assert_eq!(x[4], ids::power::WUPPYS_LOYALTY_POWER as i32 + 1);
+    }
+
+    /// Cost mods, outside keyword changes, replay and enchant status mark a pile card; the rows stay sorted (pile order hidden).
+    #[test]
+    fn pile_rows_show_cost_keywords_replay_without_order() {
+        let mut cx = Combat::new(&scenario(3));
+        for &c in cx.player.draw.clone().iter() {
+            cx.move_card(c, PileType::Exhaust, CardPilePosition::Bottom);
+        }
+        for k in 0..4 {
+            let c = cx.new_card(ids::card::DEFEND_IRONCLAD, 0).unwrap();
+            match k {
+                0 => cx.push_cost_mod(c, CostMod::new(0, false, false, 0)),
+                1 => cx.cards[c as usize].kw_out_add = kw::RETAIN,
+                2 => cx.cards[c as usize].base_replay = 1,
+                _ => {}
+            }
+            if k == 1 {
+                cx.cards[c as usize].kw_add |= kw::RETAIN;
+            }
+            cx.move_card(c, PileType::Draw, CardPilePosition::Bottom);
+        }
+        let x = section(&cx, "player_x");
+        assert_eq!(x[4], 3, "three marked draw-pile cards");
+        let mut b = cx.clone();
+        b.player.draw.as_mut_slice().reverse();
+        assert!(section(&cx, "draw_x") == section(&b, "draw_x"));
+        let d = section(&cx, "draw_x");
+        let f = observe::layout_consts().into_iter().find(|c| c.0 == "PILEX_F").unwrap().1;
+        let rows: Vec<&[i32]> = d.chunks(f).take(3).collect();
+        assert!(rows.iter().any(|r| r[9] == 0), "the cost mod shows: {rows:?}");
+        assert!(rows.iter().any(|r| r[10] as u8 & kw::RETAIN != 0), "the keyword shows: {rows:?}");
+        assert!(rows.iter().any(|r| r[11] == 1), "the replay shows: {rows:?}");
     }
 
     /// Information contract: rolled HP (the fight's own enemies, and the spawns rolled at death) never reaches the block.

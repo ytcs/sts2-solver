@@ -7,13 +7,13 @@ use crate::state::*;
 use crate::engine::{LOOK_H, LOOK_NODES};
 use crate::types::*;
 
-pub const OBS_MAX_ENEMIES: usize = 8;
+pub const OBS_MAX_ENEMIES: usize = if V4 { MAX_CREATURES } else { 8 };
 pub const OBS_MAX_PILE: usize = 64;
 pub const OBS_MAX_CANDS: usize = 64;
-pub const OBS_POWERS: usize = 16;
+pub const OBS_POWERS: usize = if V4 { MAX_POWERS } else { 16 };
 pub const OBS_INTENTS: usize = 3;
 
-pub const CARD_F: usize = 15;
+pub const CARD_F: usize = if V4 { 16 } else { 15 };
 pub const POWER_F: usize = 3;
 pub const ENEMY_F: usize = 8 + OBS_POWERS * POWER_F + OBS_INTENTS * 3 + 4;
 const GLOBAL_F: usize = 10;
@@ -55,13 +55,22 @@ pub const OBS_CREATURES: usize = 1 + OBS_MAX_ENEMIES + 1;
 pub const CARDX_F: usize = 2 + 2 * 3;
 pub const HAND_TGT_F: usize = MAX_HAND * OBS_MAX_ENEMIES;
 pub const PILEX_N: usize = 32;
-pub const PILEX_F: usize = 9;
+pub const PILEX_F: usize = if V4 { 13 } else { 9 };
 pub const RELICX_F: usize = 2;
 pub const V3_TAIL: usize =
     OBS_CREATURES * CX_F + (MAX_HAND + OBS_MAX_CANDS + 1) * CARDX_F + HAND_TGT_F + 3 * PILEX_N * PILEX_F + OBS_RELICS * RELICX_F;
 // v4 (feature `obs_v4`, implies `obs_v3`, MAX_POTIONS 9) = the v3 row + what each enemy's death does (`death_x`).
 pub const DEATH_F: usize = 10;
-pub const V4_TAIL: usize = OBS_MAX_ENEMIES * DEATH_F;
+// v4 caps equal the state's containers (lossless); v4 adds `enchant_status` to a card row and the shown cost / keywords /
+// replay / enchant status to a pile_x row.
+const V4: bool = cfg!(feature = "obs_v4");
+/// gold, melody tags (3), marked pile_x rows (3), History counters (8), this turn's log entries per kind, the log's totals per kind, its 5 counters.
+pub const PLAYERX_F: usize = 1 + 3 + 3 + 8 + 2 * crate::engine::HKIND_COUNT + 5;
+pub const ARROW_F: usize = MAX_ARROWS;
+/// One pet per pet relic (`pets_forge.rs`: Byrdpip, Byrdine, Wuppy, Pael's Legion); Osty has its own section.
+pub const OBS_PETS: usize = 4;
+pub const PET_F: usize = 4 + OBS_POWERS * POWER_F;
+pub const V4_TAIL: usize = OBS_MAX_ENEMIES * DEATH_F + PLAYERX_F + ARROW_F + OBS_PETS * PET_F + OBS_RELICS;
 #[cfg(feature = "obs_v4")]
 pub const OBS_VERSION: usize = 4;
 #[cfg(all(feature = "obs_v3", not(feature = "obs_v4")))]
@@ -319,7 +328,8 @@ impl Combat {
         if card.flags & cflag::SINGLE_TURN_SLY != 0 {
             kw |= kw::SLY;
         }
-        [
+        let mut f = [0; CARD_F];
+        f[..15].copy_from_slice(&[
             card.id as i32 + 1,
             card.upgrade as i32,
             if d.x_cost { -1 } else { self.card_cost(c, true).max(0) },
@@ -335,7 +345,11 @@ impl Combat {
             p.count,
             if card.affliction != 0 { card.affliction_amount as i32 } else { 0 },
             self.enchanted_replay_count(c),
-        ]
+        ]);
+        if V4 {
+            f[CARD_F - 1] = (card.enchant != 0 && card.enchant_status != 0) as i32;
+        }
+        f
     }
 
     #[inline(always)]
@@ -677,9 +691,7 @@ impl Combat {
                     }
                 }
             }
-            self.write_pile_x(&mut w, self.player.draw.as_slice());
-            self.write_pile_x(&mut w, self.player.discard.as_slice());
-            self.write_pile_x(&mut w, self.player.exhaust.as_slice());
+            let marked = [self.player.draw, self.player.discard, self.player.exhaust].map(|p| self.write_pile_x(&mut w, p.as_slice(), &snaps));
             let mut n_relics = 0;
             for r in self.player.relics.as_slice().iter().filter(|r| crate::relic_mask::OBSERVED.get(r.id as usize).copied().unwrap_or(true)).take(OBS_RELICS) {
                 n_relics += 1;
@@ -692,16 +704,21 @@ impl Combat {
             }
             w.zeros((OBS_RELICS - n_relics) * RELICX_F);
             #[cfg(feature = "obs_v4")]
-            for k in 0..OBS_MAX_ENEMIES {
-                match self.enemies.get(k) {
-                    Some(e) => {
-                        for v in self.death_x(e) {
-                            w.f(v);
+            {
+                for k in 0..OBS_MAX_ENEMIES {
+                    match self.enemies.get(k) {
+                        Some(e) => {
+                            for v in self.death_x(e) {
+                                w.f(v);
+                            }
                         }
+                        None => w.zeros(DEATH_F),
                     }
-                    None => w.zeros(DEATH_F),
                 }
+                self.write_v4_x(&mut w, marked);
             }
+            #[cfg(not(feature = "obs_v4"))]
+            let _ = marked;
         }
         debug_assert_eq!(w.i, size);
         size
@@ -837,17 +854,32 @@ impl Combat {
     /// by the full key (the pile order stays hidden), the first `PILEX_N`: [id + 1, upgrade, enchant, amount, affliction, amount, counter 0, counter 1,
     /// damage bonus].
     #[cfg(feature = "obs_v3")]
-    fn write_pile_x(&self, w: &mut W, pile: &[CardIdx]) {
+    #[cfg_attr(not(feature = "obs_v4"), allow(unused_variables))]
+    fn write_pile_x(&self, w: &mut W, pile: &[CardIdx], snaps: &ModSnaps) -> usize {
         let mut keys = crate::util::ArrayVec::<[i32; PILEX_F], MAX_CARDS>::new();
         for &c in pile.iter().take(MAX_CARDS) {
             let k = &self.cards[c as usize];
             let bonus = k.dmg_bonus / 10_000;
             let counter = shown_counter(k);
-            if k.enchant == 0 && k.affliction == 0 && counter == [0, 0] && bonus == 0 {
+            let plain = k.enchant == 0 && k.affliction == 0 && counter == [0, 0] && bonus == 0;
+            #[cfg(feature = "obs_v4")]
+            let plain = plain
+                && k.mods.is_empty()
+                && k.star_mods.is_empty()
+                && k.kw_out_add | k.kw_out_remove == 0
+                && k.flags & (cflag::SINGLE_TURN_RETAIN | cflag::SINGLE_TURN_SLY) == 0
+                && k.base_replay == 0;
+            if plain {
                 continue;
             }
-            keys.push([k.id as i32 + 1, k.upgrade as i32, k.enchant as i32, k.enchant_amount as i32, k.affliction as i32, k.affliction_amount as i32,
-                       counter[0], counter[1], bonus]);
+            #[cfg(feature = "obs_v4")]
+            let f = self.card_feats(c, Some(false), Some(CardPreview::default()), snaps);
+            let mut row = [0; PILEX_F];
+            row[..9].copy_from_slice(&[k.id as i32 + 1, k.upgrade as i32, k.enchant as i32, k.enchant_amount as i32, k.affliction as i32, k.affliction_amount as i32,
+                                      counter[0], counter[1], bonus]);
+            #[cfg(feature = "obs_v4")]
+            row[9..].copy_from_slice(&[f[2], f[4], f[14], f[15]]);
+            keys.push(row);
         }
         keys.as_mut_slice().sort_unstable();
         let n = keys.len().min(PILEX_N);
@@ -857,6 +889,114 @@ impl Combat {
             }
         }
         w.zeros((PILEX_N - n) * PILEX_F);
+        keys.len()
+    }
+
+    /// The v4 player block (`PLAYERX_F`), the Fool's arrow slots (0 none, 1 retrieved, 2 away; `NFoolArrowUi` draws one per slot),
+    /// the non-Osty pets, each relic slot's on-screen status (`relic_status`).
+    #[cfg(feature = "obs_v4")]
+    fn write_v4_x(&self, w: &mut W, marked: [usize; 3]) {
+        use crate::engine::HKIND_COUNT;
+        w.n(self.gold);
+        for t in [tag::WAH, tag::CHO, tag::KI] {
+            w.n((self.hist.melody_started_this_turn & t != 0) as i32);
+        }
+        for m in marked {
+            w.n(m as i32);
+        }
+        let h = &self.hist;
+        for x in [h.cards_played_this_turn, h.attacks_played_this_turn, h.skills_played_this_turn, h.cards_exhausted_this_turn, h.cards_finished_this_turn,
+                  h.attacks_finished_this_turn, h.skills_finished_this_turn, h.shivs_finished_this_turn] {
+            w.n(x as i32);
+        }
+        let mut turn = [0i32; HKIND_COUNT];
+        for e in self.hist_this_turn_iter() {
+            turn[e.kind as usize] += 1;
+        }
+        for x in turn {
+            w.n(x);
+        }
+        let l = &self.hist_log;
+        for x in l.total {
+            w.n(x as i32);
+        }
+        for x in [l.ethereal_finished, l.player_hits_taken, l.generated_by_player, l.lightning_channeled, l.sadness_generated_by_player] {
+            w.n(x as i32);
+        }
+        for k in 0..ARROW_F {
+            w.n(self.player.arrows.get(k).map_or(0, |a| 1 + (a.status == ArrowStatus::Away) as i32));
+        }
+        let osty = self.osty();
+        let mut n = 0;
+        for c in self.allies.iter().copied().filter(|&c| self.cr(c).is_pet && Some(c) != osty).take(OBS_PETS) {
+            let cr = self.cr(c);
+            w.n(cr.monster.id as i32 + 1);
+            w.n(cr.hp);
+            w.n(cr.max_hp);
+            w.n(cr.block);
+            self.write_powers(w, cr);
+            n += 1;
+        }
+        w.zeros((OBS_PETS - n) * PET_F);
+        let mut n = 0;
+        for r in self.player.relics.as_slice().iter().filter(|r| crate::relic_mask::OBSERVED.get(r.id as usize).copied().unwrap_or(true)).take(OBS_RELICS) {
+            w.n(self.relic_status(r));
+            n += 1;
+        }
+        w.zeros(OBS_RELICS - n);
+    }
+
+    /// `RelicModel.Status` on screen: 0 Normal, 1 Active, 2 Disabled (greyed). EmotionChip and MeatOnTheBone are derived (the game keeps
+    /// them as status only); BathRobes' Active (map position) is not modelled.
+    pub fn relic_status(&self, r: &Relic) -> i32 {
+        use crate::content::gen_relics as g;
+        use crate::engine::HKind;
+        use crate::ids::relic as rl;
+        let (c, f0, f1) = (r.counter, r.flag(0), r.flag(1));
+        let cyc = |n: i32| n > 0 && c % n == n - 1;
+        let active = match r.id {
+            rl::ART_OF_WAR => !f1,
+            rl::BELT_BUCKLE => self.in_progress && !self.has_potions(),
+            rl::BURNING_STICKS | rl::THROWING_AXE | rl::UNSETTLING_LAMP => !f0,
+            rl::EMOTION_CHIP => self.hist_count_this_turn(HKind::DamageReceived, |e| e.actor == PLAYER && e.val > 0) > 0,
+            rl::FAKE_HAPPY_FLOWER => c == g::fake_happy_flower::TURNS - 1,
+            rl::GALACTIC_DUST => c == g::galactic_dust::STARS - 1,
+            rl::HAPPY_FLOWER => c == g::happy_flower::TURNS - 1,
+            rl::IRON_CLUB => cyc(g::iron_club::CARDS),
+            rl::KUNAI => cyc(g::kunai::CARDS),
+            rl::KUSARIGAMA => cyc(g::kusarigama::CARDS),
+            rl::LETTER_OPENER => cyc(g::letter_opener::CARDS),
+            rl::MEAT_ON_THE_BONE => {
+                let me = self.cr(PLAYER);
+                me.hp <= (Dec::int(me.max_hp as i64) * Dec::frac(g::meat_on_the_bone::HP_THRESHOLD as i64, 2)).trunc()
+            }
+            rl::METRONOME => c == g::metronome::ORB_COUNT - 1,
+            rl::NUNCHAKU => cyc(g::nunchaku::CARDS),
+            rl::ORNAMENTAL_FAN => cyc(g::ornamental_fan::CARDS),
+            rl::PAELS_EYE => !f0 && f1 && self.hist_count_this_turn(HKind::CardPlayStarted, |e| e.flags & 1 == 0) == 0,
+            rl::PAELS_FLESH | rl::RED_SKULL => f0,
+            rl::PAELS_LEGION => c <= 0,
+            rl::PEN_NIB => c == 9,
+            rl::PENDULUM => c == g::pendulum::TURNS - 1,
+            rl::POCKETWATCH => c <= g::pocketwatch::CARD_THRESHOLD,
+            rl::POLLINOUS_CORE => c == g::pollinous_core::TURNS - 1,
+            rl::RIPPLE_BASIN => self.hist.attacks_played_this_turn == 0,
+            rl::SHURIKEN => cyc(g::shuriken::CARDS),
+            rl::STONE_CALENDAR => self.turn_number() == g::stone_calendar::DAMAGE_TURN,
+            rl::TUNING_FORK => c == g::tuning_fork::CARDS - 1,
+            rl::VAMBRACE => r.aux == 0,
+            _ => false,
+        };
+        let disabled = match r.id {
+            rl::BATH_ROBES => self.room_type == 2 && f0,
+            rl::BONE_TEA | rl::EMBER_TEA | rl::TEA_OF_DISCOURTESY => c <= 0,
+            rl::LAVA_ROCK | rl::LIZARD_TAIL | rl::MAW_BANK | rl::SILKEN_TRESS | rl::WONGOS_MYSTERY_TICKET => f0,
+            rl::SILVER_CRUCIBLE => c >= g::silver_crucible::CARDS && r.aux > 0,
+            rl::TOY_BOX => c >= g::toy_box::COMBATS * g::toy_box::RELICS,
+            rl::WINGED_BOOTS => c >= 3,
+            _ => false,
+        };
+        if disabled { 2 } else { active as i32 }
     }
 
     /// What enemy `e`'s death does, from public knowledge only (the power on screen, the move shown, the game's constants; a spawn's HP is its
@@ -980,6 +1120,10 @@ pub fn layout() -> Vec<(&'static str, usize, usize)> {
         ("exhaust_x", PILEX_N * PILEX_F),
         ("relic_x", OBS_RELICS * RELICX_F),
         ("enemy_death_x", OBS_MAX_ENEMIES * DEATH_F),
+        ("player_x", PLAYERX_F),
+        ("arrows", ARROW_F),
+        ("pets", OBS_PETS * PET_F),
+        ("relic_status", OBS_RELICS),
     ];
     let mut out = vec![];
     let mut off = 0;
@@ -1003,6 +1147,12 @@ pub fn layout_consts() -> Vec<(&'static str, usize)> {
         ("CX_F", CX_F),
         ("CX_DERIVED", CX_DERIVED),
         ("DEATH_F", DEATH_F),
+        ("PILEX_F", PILEX_F),
+        ("PILEX_N", PILEX_N),
+        ("PLAYERX_F", PLAYERX_F),
+        ("OBS_PETS", OBS_PETS),
+        ("PET_F", PET_F),
+        ("HKIND_COUNT", crate::engine::HKIND_COUNT),
         ("CARDX_F", CARDX_F),
         ("OBS_CREATURES", OBS_CREATURES),
         ("ACTION_SPACE", ACTION_SPACE),

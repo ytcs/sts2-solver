@@ -43,5 +43,5 @@ pub use turn::BASE_HAND_DRAW;
 pub use cost::CostMods;
 pub use sync::{EnemySync, HandSync, ObsCard, ObsCostMods, ObsEnemy, ObsRelic, RelicSync};
 pub use play::RunResult;
-pub use history::{HKind, HistEntry, HistLog, HIST_CAP};
+pub use history::{HKind, HistEntry, HistLog, HIST_CAP, HKIND_COUNT};
 pub use orbs::VALID_ORBS;

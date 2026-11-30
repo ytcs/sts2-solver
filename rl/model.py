@@ -54,6 +54,7 @@ X_POW, X_PILE = 24, 40  # v3 extra widths of the power bags (24 -> 48) and the p
 X_PILEX, X_REL = 32, 16  # pile cards with counters / enchantments / afflictions; relic state
 N_CTYPE, N_RARITY = 7, 11
 DEATH_KINDS = 5
+V4_TAIL = ("relic_status.", "pet_mon.", "x_v4.", "pilex_v4.", "card.x_v4.")
 DEATH_NUM = [1, 2, 4, 7, 8, 9]  # HP back next, HP behind, pending damage, Str, block, gold: log-scaled; lives, turns, dying raw
 
 
@@ -107,10 +108,13 @@ class PowerPool(nn.Module):
 
 
 class CardEnc(nn.Module):
-    def __init__(self, d, e, nx=0):
+    def __init__(self, d, e, nx=0, x4=0):
         super().__init__()
         if nx:
             self.x = zlin(nx, 2 * d)
+        self.x4 = x4  # v4: enchant status, a side input
+        if x4:
+            self.x_v4 = zlin(x4, 2 * d)
         self.card = nn.Embedding(C["N_CARDS"] + 1, e, padding_idx=0)
         self.upg = nn.Embedding(4, 8)
         self.ench = nn.Embedding(C["N_ENCHANTMENTS"] + 1, 8)
@@ -135,7 +139,10 @@ class CardEnc(nn.Module):
                        self.aff(f[..., 11].long().clamp(0, self.aff.num_embeddings - 1)), bits, num], -1)
         if xin is None:
             return self.net(x)
-        return mlp_x(self.net, x, self.x(xin))
+        side = self.x(xin)
+        if self.x4:
+            side = side + self.x_v4(f[..., 15:15 + self.x4])
+        return mlp_x(self.net, x, side)
 
 
 class Net(nn.Module):
@@ -166,7 +173,12 @@ class Net(nn.Module):
         if obs >= 4:
             self.death_kind = nn.Embedding(DEATH_KINDS, 4)
             self.x_death = zlin(4 + len(DEATH_NUM) + 3 + 2, d)
-        self.card = CardEnc(d, e, nx=0 if obs == 2 else N_CTYPE + N_RARITY + 2 * (e + 3 + 2) + 2)
+            # v4 player block, arrows, non-Osty pets, relic status
+            self.relic_status = Bag(C["N_RELICS"], X_REL, 2)
+            self.pet_mon = nn.Embedding(C["N_MONSTERS"] + 1, e, padding_idx=0)
+            self.x_v4 = zlin(C["PLAYERX_F"] + 2 + e + 3 + e + X_REL, 2 * d)
+            self.pilex_v4 = zlin(12, X_PILEX)
+        self.card = CardEnc(d, e, nx=0 if obs == 2 else N_CTYPE + N_RARITY + 2 * (e + 3 + 2) + 2, x4=C["CARD_F"] - 15 if obs >= 4 else 0)
         self.mon = nn.Embedding(C["N_MONSTERS"] + 1, e, padding_idx=0)
         self.kind = nn.Embedding(16, 8)
         self.node = nn.Embedding(C["LOOK_NODES"] + 8, 8, padding_idx=0)
@@ -263,7 +275,10 @@ class Net(nn.Module):
         else:
             rx = sl(obs, "relic_x").view(B, -1, 2)
             rxb = self.relic_x(rid, S(rx) / 2.0)
-            player = mlp_x(self.player, player_in, self.x_player(torch.cat([xs["player"], rxb], -1)))
+            side = self.x_player(torch.cat([xs["player"], rxb], -1))
+            if self.obs >= 4:
+                side = side + self.x_v4(self.v4_player(obs, rid))
+            player = mlp_x(self.player, player_in, side)
         ep = enemies[..., 0] > 0.5
         mon = self.mon(enemies[..., 2].long().clamp(0, C["N_MONSTERS"]))
         esc = scale(torch.cat([senemies[..., 3:4], (enemies[..., 3] / enemies[..., 4].clamp(min=1)).unsqueeze(-1), senemies[..., 5:6], senemies[..., 4:5],
@@ -366,13 +381,32 @@ class Net(nn.Module):
         return torch.cat([self.death_kind(x[..., 0].long().clamp(0, DEATH_KINDS - 1)), S(x[..., DEATH_NUM]) / 3.0, x[..., [3, 5, 6]],
                           (S(margin) / 3.0).unsqueeze(-1), (margin.clamp(-20, 20) / 20.0).unsqueeze(-1)], -1)
 
+    def v4_player(self, obs, rid):
+        """v4 tail: gold, melody, marked pile rows, history counters (log-scaled); arrows retrieved / away; pets summed; relic status bag"""
+        B, P, PF = obs.shape[0], self.C["OBS_POWERS"], self.C["POWER_F"]
+        px = S(sl(obs, "player_x", self.SEC)) / 2.0
+        ar = sl(obs, "arrows", self.SEC)
+        arrows = torch.stack([(ar == 1).sum(1), (ar == 2).sum(1)], -1).to(obs.dtype) / 4.0
+        pets = sl(obs, "pets", self.SEC).view(B, self.C["OBS_PETS"], self.C["PET_F"])
+        present = (pets[..., 0] > 0).to(obs.dtype).unsqueeze(-1)
+        pet = torch.cat([self.pet_mon(pets[..., 0].long().clamp(0, self.C["N_MONSTERS"])), S(pets[..., 1:4]) / 3.0,
+                         self.pp_osty(pets[..., 4:4 + P * PF].reshape(B, -1, P, PF))], -1)
+        st = sl(obs, "relic_status", self.SEC)
+        rs = self.relic_status(rid, torch.stack([(st == 1).to(obs.dtype), (st == 2).to(obs.dtype)], -1))
+        return torch.cat([px, arrows, (pet * present).sum(1), rs], -1)
+
     def v3_pile_extras(self, px):
-        """pile cards with counters / enchantment / affliction / damage bonus: a summed per-card encoding"""
-        px = px.view(px.shape[0], -1, 9)
+        """pile cards with counters / enchantment / affliction / damage bonus (v4: shown cost, keywords, replay, enchant status): a summed per-card encoding"""
+        PX = self.C["PILEX_F"]
+        px = px.view(px.shape[0], -1, PX)
         ce = self.card
         f = torch.cat([ce.card(px[..., 0].long().clamp(0, self.C["N_CARDS"])), ce.ench(px[..., 2].long().clamp(0, ce.ench.num_embeddings - 1)),
                        ce.aff(px[..., 4].long().clamp(0, ce.aff.num_embeddings - 1)), px[..., 1:2], S(px[..., [3, 5, 6, 7, 8]]) / 2.0], -1)
-        return (F.relu(self.pilex(f)) * (px[..., :1] > 0).to(f.dtype)).sum(1)
+        h = self.pilex(f)
+        if self.obs >= 4:
+            bits = ((px[..., 10].long().unsqueeze(-1) >> ce.bit_idx) & 1).to(px.dtype)
+            h = h + self.pilex_v4(torch.cat([px[..., 9:10] / 3.0, (px[..., 9:10] < 0).to(px.dtype), bits, px[..., 11:13]], -1))
+        return (F.relu(h) * (px[..., :1] > 0).to(f.dtype)).sum(1)
 
     def v3_cards(self, xc, tgt_f=None):
         """v3 card tail: type, rarity, and per applied power its embedding in the target side's table, the target and the amount"""
@@ -483,6 +517,8 @@ def load(path):
     args = ck.get("args", {})
     net = Net(d=args.get("d", 64), rounds=args.get("rounds", 2), heads=bool(args.get("heads", False)), obs=int(args.get("obs_version", 2)))
     missing, unexpected = net.load_state_dict(ck["net"] if "net" in ck else ck, strict=False)
+    # a checkpoint from before the v4 tail: those inputs enter through zero-initialised projections, so the net computes as trained
+    missing = [k for k in missing if not k.startswith(V4_TAIL)]
     if missing or unexpected:
         raise RuntimeError(f"checkpoint does not match the network: {(list(missing) + list(unexpected))[:6]}")
     return net.to(DEV).eval()
