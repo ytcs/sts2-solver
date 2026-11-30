@@ -8,6 +8,18 @@ usage: tools/codex.py table target/codex/runs-v0.111.0.jsonl.gz --out target/cod
        tools/codex.py fidelity | corpus | repro ...         (tools/codex_replay.py: the replay reconstruction)"""
 import argparse, collections, gzip, json, os, re, sys, time
 
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+
+
+def codex_path():
+    d = os.path.abspath(ROOT)
+    while d != os.path.dirname(d):
+        p = os.path.join(d, "target", "codex", "a10.jsonl.gz")
+        if os.path.exists(p):
+            return p
+        d = os.path.dirname(d)
+    sys.exit("target/codex/a10.jsonl.gz not found")
+
 STARTERS = {"STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "STRIKE_SILENT", "DEFEND_SILENT", "STRIKE_DEFECT", "DEFEND_DEFECT", "STRIKE_NECROBINDER",
             "DEFEND_NECROBINDER", "STRIKE_REGENT", "DEFEND_REGENT"}
 
@@ -35,8 +47,8 @@ def _floor(pt):
 
 def table(src, out):
     n, kept, why = 0, 0, collections.Counter()
-    from agent.macro import card_id_set
-    known = card_id_set()
+    with open(os.path.join(ROOT, "crates", "sts2sim", "src", "content", "gen_cards.rs"), encoding="utf-8") as f:
+        known = set(re.findall(r"CardDef::new\(ids::card::([A-Z0-9_]+)", f.read()))
     with gzip.open(src, "rt", encoding="utf-8") as f, gzip.open(out, "wt", encoding="utf-8") as g:
         for line in f:
             n += 1

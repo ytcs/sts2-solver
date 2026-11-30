@@ -24,8 +24,8 @@ def kind(enc):
 
 
 def _codex():
-    from reward_values import _codex_path
-    return _codex_path()
+    import codex
+    return codex.codex_path()
 
 
 def fights(r, N):
@@ -187,7 +187,7 @@ def search(a):
     have = {(x["hash"], x["g"]) for x in pick}
     pick += [dict(x, stratum="control") for x in rng.sample(ctrl, a.control) if (x["hash"], x["g"]) not in have]
     import sts2, codex
-    from agent.engine import Engine
+    from engine import Engine
     N = {k: set(v) for k, v in sts2.names().items() if isinstance(v, list)}
     want = collections.defaultdict(dict)
     for x in pick:

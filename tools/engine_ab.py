@@ -46,7 +46,7 @@ def main():
     ap.add_argument("--out", default="target/engine_ab.jsonl")
     ap.add_argument("--arms", default="batched,sequential")
     a = ap.parse_args()
-    from agent.engine import Engine
+    from engine import Engine
     i, n = map(int, a.shard.split("/"))
     jobs = [(src, sc, s) for src, sc in scenarios(a.logs, a.enc, {int(x) for x in a.acts.split(",")}) for s in range(a.seeds)][i::n]
     eng = Engine()

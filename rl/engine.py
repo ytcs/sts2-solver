@@ -7,11 +7,9 @@ import time
 import numpy as np
 import torch
 
-from agent import pools, potions, proposal
-
-_RL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "rl")
-sys.path.insert(0, _RL)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import heads  # noqa: E402
+import pools, potions, proposal  # noqa: E402
 from fastsearch import FastSearch  # noqa: E402
 from solver import Solver  # noqa: E402
 
@@ -72,7 +70,7 @@ class Engine:
         self._live = None
         self.pot_cost, self.pot_margin_se = pot_cost, pot_margin_se
         self.worth_ok = bool(self.fs.dist and self.solver.fs.dist)
-        assert (proposal.HEAD_BIN, proposal.HEAD_NC) == (heads.BIN, heads.NC), "agent/proposal.py and rl/heads.py disagree on the outcome classes"
+        assert (proposal.HEAD_BIN, proposal.HEAD_NC) == (heads.BIN, heads.NC), "rl/proposal.py and rl/heads.py disagree on the outcome classes"
         self.fs.warm()
         self.seed = 0
         self.table_seed = 0

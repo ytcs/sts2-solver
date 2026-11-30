@@ -561,7 +561,7 @@ public sealed class RunReplay
         MapPointType.Treasure => "T", MapPointType.Unknown => "?", MapPointType.Boss => "B", MapPointType.Ancient => "A", _ => "."
     };
 
-    // Same text as mods/AgentBridge Decisions.FullMap (the live replay log's `map` event).
+    // Same text as the retired mod's Decisions.FullMap (the live replay log's `map` event).
     public string FullMap()
     {
         var rs = _run;

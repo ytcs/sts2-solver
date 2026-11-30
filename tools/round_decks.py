@@ -37,7 +37,7 @@ def _key(sc):
 
 
 def _act_name(scs, act):
-    from agent import pools
+    import pools
     names = pools.act_names(act)
     encs = {s["encounter"] for s in scs}
     return next((n for n in names if encs & {e for k in ("weak", "regular", "elite", "boss") for e in pools.pool(n, k)}), names[0])
@@ -74,7 +74,7 @@ def arms(a):
 def codex_decks(a):
     import codex, sts2
     import gen_curriculum as gc
-    from agent import pools
+    import pools
     C = gc.Curriculum(os.path.join(ROOT, "data", "catalog.json"))
     cards, relics = set(sts2.names()["card"]), set(sts2.names()["relic"])
     path = os.path.join(os.path.dirname(_main_target()), "target", "codex", "a10.jsonl.gz")
@@ -110,7 +110,7 @@ def codex_decks(a):
 
 
 def strong(a):
-    from agent import pools
+    import pools
     from predictor import Predictor, p_win
     decks = [sc for fn in a.decks for sc in json.load(open(fn))]
     rng = random.Random(a.seed)
@@ -154,7 +154,7 @@ def strong(a):
 
 
 def boss(a):
-    from agent import pools
+    import pools
     rng = random.Random(a.seed)
     drop = {r for fn in a.exclude_runs for r in json.load(open(fn))["runs"]}
     seen = {(sc["meta"]["run"], sc["act"], sc["encounter"]) for fn in a.seen for sc in json.load(open(fn))}

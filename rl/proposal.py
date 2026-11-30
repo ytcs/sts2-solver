@@ -2,7 +2,7 @@ import re
 
 import numpy as np
 
-from agent import potions
+import potions
 
 HEAD_BIN, HEAD_NB = 2, 75
 HEAD_NC = HEAD_NB + 1

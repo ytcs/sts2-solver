@@ -184,7 +184,7 @@ def holdout(a):
     os.environ.setdefault("STS2_DEVICE", "cpu")
     import torch
     torch.set_num_threads(a.threads)
-    from agent.engine import Engine
+    from engine import Engine
     from leaf_bench import playouts
     eng = Engine()
     for it in doc["items"]:

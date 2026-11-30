@@ -97,12 +97,12 @@ def _tag(sc, name, **meta):
 
 
 def _act_pool_name(act, encounter):
-    from agent import pools
+    import pools
     return next((n for n, d in pools.ACTS.items() if d["act"] == act and any(encounter in pools.pool(n, k) for k in POOL_KINDS)), None)
 
 
 def _gate_encounters(act_name):
-    from agent import pools
+    import pools
     return pools.pool(act_name, "elite") + pools.pool(act_name, "boss")
 
 
@@ -121,7 +121,7 @@ def _without(sc, card):
 
 def plan_targets(p):
     """{(act, hp): encounters}"""
-    from agent import plans, pools
+    import plans, pools
     targets = {}
     for t in p["threats"]:
         act, hp = t.get("act", 1), t.get("hp") or plans.STARTERS[p["character"]][2]
@@ -133,7 +133,7 @@ def plan_targets(p):
 
 
 def plan_slice():
-    from agent import plans, pools
+    import plans, pools
     mp = _multiplayer_only()
     out = []
     for p in plans.load():
@@ -151,7 +151,7 @@ def plan_slice():
 
 
 def _plausible_start(sc, prev_act):
-    from agent import plans
+    import plans
     if sc["act"] > 0:
         return sc.get("total_floor") == ACT_FIRST_FLOOR[sc["act"]] or prev_act == sc["act"] - 1
     starter = plans.STARTERS.get(sc["character"])
@@ -220,7 +220,7 @@ def _hp(s):
 
 def expert_slice():
     import sts2
-    from agent import pools
+    import pools
     out = []
     names = set(sts2.names()["relic"]) | set(sts2.names()["potion"])
     clean = lambda xs: [x.rstrip("?") for x in xs if x.rstrip("?") in names]  # noqa: E731

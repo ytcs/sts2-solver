@@ -60,7 +60,7 @@ def main():
     for x, w, h, p in zip(F, PR.p_win(P), PR.end_hp(P), P):
         x.update(won=float(x["end"] > 0), p_win=float(w), p_end=float(h), dist=[round(float(v), 5) for v in p])
     if a.search:
-        from agent.engine import Engine
+        from engine import Engine
         eng = Engine()
         for k in range(0, len(F), 256):
             for x, r in zip(F[k:k + 256], eng.solve([dict(x["sc"], name=str(j)) for j, x in enumerate(F[k:k + 256])], attempts=a.search, seed=104729)):

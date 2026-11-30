@@ -30,7 +30,7 @@ def distinct_actions(sim):
 
 
 def collect_states(max_states, seed, max_cands=8):
-    from agent.fight import Replayer
+    from fight import Replayer
     rng = random.Random(seed)
     out = []
     for path in sorted(glob.glob(os.path.join(ROOT, "runs", "*", "fights", "*.json"))):
@@ -242,7 +242,7 @@ def prior_of(net, st):
 
 
 def make_engines(names):
-    from agent.engine import Engine
+    from engine import Engine
     engines = {}
     for n in names:
         k = engine_key(CONFIGS[n])

@@ -11,7 +11,7 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "rl"), os.path.join(ROOT, "tools")]
 import bench  # noqa: E402
 import gen_curriculum as gc  # noqa: E402
 import signal_pool as sp  # noqa: E402
-from agent import plans  # noqa: E402
+import plans  # noqa: E402
 
 UPGRADE_P = (0.15, 0.35, 0.5)
 OFFERED = ("Common", "Uncommon", "Rare")

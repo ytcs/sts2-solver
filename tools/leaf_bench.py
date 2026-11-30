@@ -153,7 +153,7 @@ def se(x):
 def playouts(eng, it, n):
     """the item's state, play-out target (live search with the encounter's live objective sans pair table, no potion reserve at a final-act
     boss as at the live pair; n attempts, hidden info re-sampled) and the value head at build, in place"""
-    from agent.proposal import LAST_ACT, fight_objective
+    from proposal import LAST_ACT, fight_objective
     sim = build_state(it)
     assert sim.outcome() == 0, it["name"]
     starts = []
@@ -180,7 +180,7 @@ def playouts(eng, it, n):
 
 def cmd_build(a):
     os.environ.setdefault("STS2_DEVICE", "cpu")
-    from agent.engine import Engine
+    from engine import Engine
     eng = Engine()
     items = ts_items() + giant_items()
     if a.only:

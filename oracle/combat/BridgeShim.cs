@@ -1,4 +1,4 @@
-// What the shared mod sources (mods/AgentBridge/src/{Text,Snap,AgentSelector,PromptPatch}.cs) take from the mod's GlobalUsings.cs and Main.cs.
+// What the bridge sources (bridge/{Text,Snap,AgentSelector,PromptPatch}.cs, from the retired in-game mod) take from the mod's GlobalUsings.cs and Main.cs.
 global using MegaCrit.Sts2.Core.Combat;
 global using MegaCrit.Sts2.Core.Context;
 global using MegaCrit.Sts2.Core.Entities.Cards;

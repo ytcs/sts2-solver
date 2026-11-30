@@ -42,7 +42,7 @@ public sealed class Decision
     }
 }
 
-// Model-side port of mods/AgentBridge/src/Decisions.cs + Commands.cs (same screens and labels); holds the UI state the mod reads from Godot nodes.
+// Model-side port of the retired mod's Decisions.cs + Commands.cs (same screens and labels); holds the UI state the mod reads from Godot nodes.
 public static class Ui
 {
     public sealed class PendingRewards
