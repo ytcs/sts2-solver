@@ -80,7 +80,7 @@ fn brute_force_tiny_scenarios() {
             raw.value,
             raw.out.end,
             raw.out.hp,
-            raw.out.pots_gone,
+            raw.out.pots_gone(),
             raw.line.len(),
             s.nodes,
             s.leaves,
@@ -129,11 +129,249 @@ fn brute_force_tiny_scenarios() {
 fn default_price_is_linear_plus_engine_costs() {
     let lin = Price::linear();
     assert_eq!((lin.win, lin.loss, lin.hp_bonus, lin.pot_cost, lin.stolen_cost, lin.gold_cost, lin.maxhp_cost), (1.0, -1.0, 0.5, 0.0, 0.0, 0.0, 0.0));
-    let o = Outcome { end: End::Win, hp: 30, max_hp: 40, turns: 3, pots_gone: 1, cards_held: 1, gold_lost: 20, max_hp_lost: 2 };
+    let o = Outcome { end: End::Win, hp: 30, max_hp: 40, turns: 3, pots_root: 0b11, pots_kept: 0b10, cards_held: 1, gold_delta: -20, max_hp_delta: -2, ..Outcome::default() };
     assert_eq!(o.price(&lin), 1.0 + 0.5 * 0.75);
     assert_eq!(o.price(&Price::default()), 1.0 + 0.5 * 0.75 - (0.06 + 0.1 + 0.0005 * 20.0 + 0.008 * 2.0));
     assert_eq!(Outcome { end: End::Loss, ..o }.price(&lin), -1.0);
     assert_eq!(Outcome { end: End::Abort, ..o }.price(&lin), -1.0);
+    // gains are kept signed in the vector and never priced as losses
+    assert_eq!(Outcome { gold_delta: 20, max_hp_delta: 2, ..o }.price(&Price::default()), 1.0 + 0.5 * 0.75 - (0.06 + 0.1));
+    // a time-out survives: HP valued, no win bonus
+    assert_eq!(Outcome { end: End::Timeout, ..o }.price(&lin), 0.5 * 0.75);
+    assert_eq!(Outcome { end: End::Timeout, ..o }.price(&Price::default()), 0.5 * 0.75 - (0.06 + 0.1 + 0.0005 * 20.0 + 0.008 * 2.0));
+}
+
+#[test]
+fn outcome_dominance() {
+    let w = Outcome { end: End::Win, hp: 30, max_hp: 40, turns: 3, pots_root: 0b11, pots_kept: 0b01, gold_share: 1.0, ..Outcome::default() };
+    let d = |a: &Outcome, b: &Outcome| (a.dominates(b), b.dominates(a));
+    assert_eq!(d(&w, &w), (false, false), "equal vectors");
+    assert_eq!(d(&w, &Outcome { turns: 9, ..w }), (false, false), "turns is not an axis");
+    assert_eq!(d(&Outcome { hp: 31, ..w }, &w), (true, false));
+    assert_eq!(d(&Outcome { hp: 31, gold_delta: -1, ..w }, &w), (false, false), "trade-off");
+    assert_eq!(d(&Outcome { max_hp_delta: 3, ..w }, &w), (true, false), "max HP gain is better");
+    assert_eq!(d(&Outcome { gold_delta: 5, ..w }, &w), (true, false), "gold gain is better");
+    assert_eq!(d(&Outcome { pots_kept: 0b11, ..w }, &w), (true, false), "a root potion kept");
+    assert_eq!(d(&Outcome { pots_kept: 0b10, ..w }, &w), (false, false), "different root potion kept");
+    let mut g = w;
+    g.pots_end[1] = 7;
+    assert_eq!(d(&g, &w), (true, false), "potion gained");
+    let mut g2 = w;
+    g2.pots_end[1] = 8;
+    assert_eq!(d(&g, &g2), (false, false), "different potion gained");
+    let mut g3 = g;
+    g3.pots_end[1] = u16::MAX;
+    g3.pots_end[2] = 7;
+    assert_eq!(d(&g, &g3), (false, false), "same potion, other slot: equal");
+    assert_eq!(d(&w, &Outcome { lost: 0b100, cards_held: 1, ..w }), (true, false), "fewer cards lost");
+    assert_eq!(d(&Outcome { lost: 0b010, cards_held: 1, ..w }, &Outcome { lost: 0b100, cards_held: 1, ..w }), (false, false), "different card lost");
+    for better in [
+        Outcome { upgrades: 1, ..w },
+        Outcome { growth: 2, ..w },
+        Outcome { enchant_inc: 1, ..w },
+        Outcome { hunt: 1, ..w },
+        Outcome { grimoire: 1, ..w },
+        Outcome { royalties: 10, ..w },
+        Outcome { heist: 20, ..w },
+        Outcome { lava_lamp: true, ..w },
+        Outcome { dummy: 2, ..w },
+        Outcome { pet_hp: 5, ..w },
+    ] {
+        assert_eq!(d(&better, &w), (true, false), "{better:?}");
+    }
+    assert_eq!(d(&w, &Outcome { gold_share: 0.5, ..w }), (true, false), "gold share");
+    assert_eq!(d(&w, &Outcome { lizard_used: true, ..w }), (true, false), "Lizard Tail kept");
+    assert_eq!(d(&w, &Outcome { relics: 1, ..w }), (false, false), "relic state has no direction");
+    let t = Outcome { end: End::Timeout, ..w };
+    assert_eq!(d(&Outcome { hp: 40, ..w }, &t), (false, false), "win vs time-out is not ordered");
+    assert_eq!(d(&Outcome { end: End::Timeout, hp: 31, ..w }, &t), (true, false));
+    let dead = Outcome { end: End::Loss, hp: 0, ..w };
+    assert_eq!(d(&Outcome { hp: 1, max_hp_delta: -30, gold_delta: -99, ..w }, &dead), (true, false), "death is worst");
+    assert_eq!(d(&t, &dead), (true, false));
+    assert_eq!(d(&Outcome { end: End::Abort, ..w }, &dead), (false, false), "an abort dominates nothing");
+    assert_eq!(d(&Outcome { end: End::Abort, ..w }, &w), (false, true));
+}
+
+fn json_char(mut v: serde_json::Value, ch: &str) -> serde_json::Value {
+    v["character"] = ch.into();
+    v
+}
+
+fn first_play(cx: &Combat) -> Option<Action> {
+    let mut buf = ActionBuf::new();
+    cx.clone().legal_actions(&mut buf);
+    buf.iter().copied().find(|a| matches!(a, Action::PlayCard { .. }))
+}
+
+/// Plays the first playable card (at the first enemy) or ends the turn, first option in a prompt, until the fight ends.
+fn play_out(cx: &mut Combat, attack: bool) -> End {
+    let p = Price::default();
+    let mut buf = ActionBuf::new();
+    for _ in 0..400 {
+        if let Some(e) = sts2env::exact::objective::end_of(cx, &p) {
+            return e;
+        }
+        cx.legal_actions(&mut buf);
+        let a = if cx.stage == Stage::AwaitChoice {
+            buf[0]
+        } else if attack {
+            buf.iter().copied().find(|a| matches!(a, Action::PlayCard { .. })).unwrap_or(Action::EndTurn)
+        } else {
+            Action::EndTurn
+        };
+        assert!(cx.step(a));
+    }
+    panic!("fight did not end");
+}
+
+fn set_enemy_hp(cx: &mut Combat, hp: i32) {
+    for e in cx.enemies.clone().iter() {
+        cx.cr_mut(*e).set_hp(hp);
+    }
+}
+
+fn end_vector(cx: &Combat, attack: bool) -> Outcome {
+    let root = Root::of(cx);
+    let mut c = cx.clone();
+    let e = play_out(&mut c, attack);
+    Outcome::of(&c, &root, e)
+}
+
+fn power(cx: &mut Combat, id: u16, n: i64) {
+    cx.apply_power(id, PLAYER, sts2sim::dec::Dec::int(n), PLAYER, sts2sim::types::NO);
+}
+
+#[test]
+fn reward_the_hunt() {
+    let o = end_vector(&tiny(silent(&["THE_HUNT"; 5], 30, "h1"), 5), true);
+    assert_eq!((o.end, o.hunt), (End::Win, 1));
+    // the first Hunt is not fatal, the second is
+    let o = end_vector(&tiny(silent(&["THE_HUNT"; 5], 30, "h1"), 12), true);
+    assert_eq!((o.end, o.hunt), (End::Win, 1));
+    assert_eq!(end_vector(&tiny(silent(&["STRIKE_SILENT"; 5], 30, "h1"), 5), true).hunt, 0);
+}
+
+#[test]
+fn reward_royalties_grimoire_paid_on_win_only() {
+    let mut cx = tiny(ironclad(&["STRIKE_IRONCLAD"; 5], &[], 30, "r1"), 5);
+    power(&mut cx, sts2sim::ids::power::ROYALTIES_POWER, 30);
+    power(&mut cx, sts2sim::ids::power::FORBIDDEN_GRIMOIRE_POWER, 2);
+    let o = end_vector(&cx, true);
+    assert_eq!((o.end, o.royalties, o.grimoire, o.gold_share), (End::Win, 30, 2, 1.0));
+    let mut dying = cx.clone();
+    dying.cr_mut(PLAYER).set_hp(1);
+    set_enemy_hp(&mut dying, 300);
+    let o = end_vector(&dying, false);
+    assert_eq!((o.end, o.royalties, o.grimoire), (End::Loss, 0, 0));
+}
+
+#[test]
+fn reward_heist_and_merc_gold_share() {
+    let start = tiny(json_enc(ironclad(&["STRIKE_IRONCLAD"; 8], &[], 40, "m1"), "GREMLIN_MERC_NORMAL"), 60);
+    let root = Root::of(&start);
+    let p = Price::default();
+    let mut c = start.clone();
+    c.step(Action::EndTurn);
+    let stolen = 99 - c.gold;
+    assert!(stolen > 0, "the merc steals on its first move");
+    // kill the merc: Surprise brings the Fat Gremlin (Heist = stolen gold) and the Sneaky Gremlin
+    set_enemy_hp(&mut c, 1);
+    let merc = sts2sim::ids::monster::GREMLIN_MERC;
+    while c.enemies.iter().any(|&e| c.cr(e).monster.id == merc && c.cr(e).is_alive()) {
+        let a = first_play(&c).unwrap_or(Action::EndTurn);
+        assert!(c.step(a));
+    }
+    assert!(c.run.merc_stole);
+    let mut fled = c.clone();
+    set_enemy_hp(&mut c, 1);
+    let e = play_out(&mut c, true);
+    let o = Outcome::of(&c, &root, e);
+    assert_eq!((o.end, o.heist, o.gold_delta, o.gold_share), (End::Win, stolen, -stolen, 1.0));
+    assert_eq!(o.price(&p), Outcome { heist: 0, ..o }.price(&p), "returned gold is an axis, not priced");
+    // the Fat Gremlin escapes with the gold: no Heist, share 0 (GremlinMercNormal override)
+    let fat = fled.enemies.iter().copied().find(|&e| fled.cr(e).monster.id == sts2sim::ids::monster::FAT_GREMLIN).unwrap();
+    fled.escape(fat);
+    assert!(fled.run.fat_escaped);
+    set_enemy_hp(&mut fled, 1);
+    let e = play_out(&mut fled, true);
+    let o = Outcome::of(&fled, &root, e);
+    assert_eq!((o.end, o.heist, o.gold_share), (End::Win, 0, 0.0));
+}
+
+#[test]
+fn hopper_escape_loses_the_card() {
+    let mut v = json_enc(ironclad(&["STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "BASH", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "STRIKE_IRONCLAD"], &[], 400, "t1"), "THIEVING_HOPPER_WEAK");
+    v["max_hp"] = 400.into();
+    let cx = tiny(v, 500);
+    let o = end_vector(&cx, false);
+    assert_eq!(o.end, End::Win, "the hopper escaping ends the fight");
+    // one creature escaped of one monster type spawned: share 0
+    assert_eq!((o.cards_held, o.lost.count_ones(), o.gold_share), (1, 1, 0.0));
+    assert!((o.lost.trailing_zeros() as usize) < cx.deck_len as usize);
+}
+
+#[test]
+fn lava_lamp_and_dummy() {
+    let mut v = ironclad(&["STRIKE_IRONCLAD"; 5], &[], 30, "l1");
+    v["relics"] = serde_json::json!(["LAVA_LAMP"]);
+    assert!(end_vector(&tiny(v.clone(), 5), true).lava_lamp, "won before taking damage");
+    let mut hurt = tiny(v, 5);
+    hurt.cr_mut(PLAYER).set_hp(29);
+    let lamp = hurt.player.relics.iter().position(|r| r.id == sts2sim::ids::relic::LAVA_LAMP).unwrap();
+    hurt.player.relics[lamp].flags |= 1;
+    assert!(!end_vector(&hurt, true).lava_lamp, "took damage");
+    for (enc, ver) in [("BATTLEWORN_DUMMY_EVENT_V1_ENCOUNTER", 1), ("BATTLEWORN_DUMMY_EVENT_V2_ENCOUNTER", 2), ("BATTLEWORN_DUMMY_EVENT_V3_ENCOUNTER", 3)] {
+        let mut cx = tiny(json_enc(ironclad(&["STRIKE_IRONCLAD"; 5], &[], 30, "d1"), enc), 1);
+        power(&mut cx, sts2sim::ids::power::ROYALTIES_POWER, 30);
+        let o = end_vector(&cx, true);
+        assert_eq!((o.end, o.dummy, o.royalties), (End::Win, ver, 30));
+        let o = end_vector(&cx, false);
+        assert_eq!((o.end, o.dummy, o.royalties, o.hp), (End::Timeout, 0, 0, 30), "time-out: survived, extra rewards dropped");
+        assert_eq!(o.price(&Price::linear()), 0.5 * (30.0 / 40.0));
+    }
+}
+
+#[test]
+fn deck_growth_upgrades_and_signed_gains() {
+    let mut cx = tiny(json_char(ironclad(&["GENETIC_ALGORITHM", "GENETIC_ALGORITHM", "STRIKE_DEFECT", "STRIKE_DEFECT", "STRIKE_DEFECT"], &[], 30, "g1"), "DEFECT"), 1);
+    power(&mut cx, sts2sim::ids::power::IMPROVEMENT_POWER, 2);
+    let root = Root::of(&cx);
+    let mut c = cx.clone();
+    let mut buf = ActionBuf::new();
+    c.legal_actions(&mut buf);
+    let ga = buf.iter().copied().find(|a| matches!(a, Action::PlayCard { hand_pos, .. } if c.cards[c.player.hand[*hand_pos as usize] as usize].id == sts2sim::ids::card::GENETIC_ALGORITHM)).unwrap();
+    assert!(c.step(ga));
+    c.gold += 25;
+    c.cr_mut(PLAYER).max_hp += 4;
+    let e = play_out(&mut c, true);
+    let o = Outcome::of(&c, &root, e);
+    assert_eq!(o.end, End::Win);
+    assert!(o.growth > 0, "Genetic Algorithm grew its deck card");
+    assert_eq!(o.upgrades, 2, "Improvement upgraded two deck cards");
+    assert_eq!((o.gold_delta, o.max_hp_delta), (25, 4));
+    assert_eq!(o.price(&Price::default()), Outcome { gold_delta: 0, max_hp_delta: 0, ..o }.price(&Price::default()));
+}
+
+#[test]
+fn transformed_deck_card_keeps_its_index() {
+    let cx0 = tiny(ironclad(&["STRIKE_IRONCLAD"; 5], &[], 30, "x1"), 50);
+    let mut cx = cx0.clone();
+    let c = cx.player.hand[0];
+    assert!((c as usize) < cx.deck_len as usize && cx.cards[c as usize].deck_idx == c);
+    let out = cx.transform_cards(&[c], &[Some((sts2sim::ids::card::BASH, 0))]);
+    let n = out[0];
+    assert_eq!(cx.cards[c as usize].id, sts2sim::ids::card::STRIKE_IRONCLAD, "deck card untouched (the game transforms the combat copy only)");
+    assert_eq!(cx.cards[n as usize].deck_idx, sts2sim::types::NO);
+    assert_eq!(Root::of(&cx).upgrades, Root::of(&cx0).upgrades);
+}
+
+#[test]
+fn root_sees_start_of_combat_potions() {
+    let mut v = ironclad(&["STRIKE_IRONCLAD"; 5], &[], 30, "p1");
+    v["relics"] = serde_json::json!(["PETRIFIED_TOAD"]);
+    let cx = tiny(v, 50);
+    let rock = sts2sim::ids::potion::POTION_SHAPED_ROCK;
+    assert!(Root::of(&cx).pots.contains(&rock), "Root::of runs after the combat-start hooks: the rock is a root potion");
 }
 
 // A mid-turn state with a ring suffix, cards in every pile and an old ring entry before the suffix.
