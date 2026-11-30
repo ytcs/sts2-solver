@@ -1,4 +1,4 @@
-use sts2env::exact::finders::{find, Finder};
+use sts2env::exact::finders::{find, find_at, Finder};
 use sts2env::exact::{key, solve, BruteCfg, End, Enum, Outcome, Price, Root};
 use sts2sim::engine::{ActionBuf, DamageResult, HistEntry, HIST_CAP};
 use sts2sim::hooks::{CardPlay, Kind, Me};
@@ -597,7 +597,7 @@ pub const FINDERS: [(&str, Finder); 4] = [
     ("random", Finder::Random),
     ("nrpa", Finder::Nrpa { level: 2, iters: 32 }),
     ("go-explore", Finder::GoExplore { explore: 20 }),
-    ("beam", Finder::Beam { width: 4, turn_cap: 2000, rollouts: 2 }),
+    ("ge-nrpa", Finder::GeNrpa { explore: 20, level: 2, iters: 32 }),
 ];
 
 #[test]
@@ -619,4 +619,18 @@ fn finders_reach_the_optimum_on_tiny_fights() {
         }
     }
     assert!(misses.iter().all(|m| m.ends_with("random")), "missed optimum: {misses:?}");
+}
+
+#[test]
+fn find_at_marks_equal_separate_budgets() {
+    for (name, cx, cap) in scenarios().into_iter().chain(multi_pick_fights()) {
+        let p = cfg(cap, Enum::Reduced).price;
+        for (fname, f) in FINDERS.into_iter().filter(|(n, _)| *n != "ge-nrpa") {
+            let (at, _) = find_at(&cx, f, &p, &[700, 3_000, 20_000], 7);
+            for (k, m) in [700, 3_000, 20_000].into_iter().enumerate() {
+                let r = find(&cx, f, &p, m, 7);
+                assert_eq!((at[k].value, &at[k].line), (r.value, &r.line), "{name} {fname} mark {m}");
+            }
+        }
+    }
 }

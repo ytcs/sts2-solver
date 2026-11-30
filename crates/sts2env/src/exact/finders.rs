@@ -1,20 +1,19 @@
 //! Line finders under a sim-step budget. A finder's value is realised by its line replayed from the root through the sim, so
-//! it is a lower bound whatever key it dedups with (the optimistic key included). Every finder uses the reduced enumeration.
+//! it is a lower bound. Every finder uses the reduced enumeration.
 use std::collections::HashMap;
 use sts2sim::engine::ActionBuf;
+use sts2sim::hooks::Kind;
 use sts2sim::rng::Rng;
-use sts2sim::state::{DecisionSource, PLAYER};
+use sts2sim::state::{DecisionSource, Stage, PLAYER};
+use sts2sim::types::Outcome as Res;
 use sts2sim::{Action, Combat};
 
 use super::brute::{actions, Enum};
 use super::objective::{end_of, Outcome, Price, Root};
-use super::okey::optimistic;
 
 const MAX_LINE: usize = 4000;
-// Memory caps: an archived cell or beam state holds a full `Combat` (~tens of KB).
+// Memory cap: an archived cell holds a full `Combat` (~26 KB).
 const MAX_CELLS: usize = 4096;
-const MAX_WIDTH: usize = 64;
-const MAX_ENDS: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Finder {
@@ -23,8 +22,9 @@ pub enum Finder {
     Nrpa { level: u32, iters: u32 },
     /// Go-Explore: random steps per exploration from a selected cell.
     GoExplore { explore: u32 },
-    /// Turn-level beam: starting width (doubled per pass), node cap per turn, play-outs per ranked state.
-    Beam { width: usize, turn_cap: u64, rollouts: u32 },
+    /// Go-Explore on half the budget, then NRPA restarts that each start with Go-Explore's best line as the incumbent their
+    /// policy adapts toward.
+    GeNrpa { explore: u32, level: u32, iters: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -33,6 +33,48 @@ pub struct Found {
     pub value: f32,
     pub line: Vec<Action>,
     pub steps: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EndKind {
+    Win,
+    Death,
+    /// The game's own time-out (`ran_out_of_time`).
+    Timeout,
+    TurnCap,
+    Loop,
+    Missing,
+    Overflow,
+}
+
+/// `end_of`'s verdict with the loss and abort causes told apart.
+pub fn end_kind(cx: &Combat, p: &Price) -> Option<EndKind> {
+    end_of(cx, p)?;
+    Some(if cx.missing.is_some() {
+        EndKind::Missing
+    } else if crate::looped(cx) {
+        EndKind::Loop
+    } else if cx.overflow != 0 {
+        EndKind::Overflow
+    } else if cx.stage == Stage::Over {
+        match (cx.outcome == Res::Victory, cx.ran_out_of_time) {
+            (_, true) => EndKind::Timeout,
+            (true, false) => EndKind::Win,
+            (false, false) => EndKind::Death,
+        }
+    } else {
+        EndKind::TurnCap
+    })
+}
+
+/// Terminal states a search offered, by kind.
+#[derive(Clone, Debug, Default)]
+pub struct Ends {
+    /// Indexed by `EndKind as usize`.
+    pub n: [u64; 7],
+    pub missing: Option<(Kind, u16)>,
+    /// Fewest enemy HP left at a non-win end, with its turn.
+    pub closest: Option<(i32, i32)>,
 }
 
 struct Ctx<'a> {
@@ -46,15 +88,32 @@ struct Ctx<'a> {
     rng: Rng,
     // Spare states: a `Combat` (~26 KB) is past the Windows low-fragmentation heap, so fresh boxes serialise threads on the heap lock.
     pool: Vec<Box<Combat>>,
+    marks: &'a [u64],
+    snaps: Vec<Found>,
+    ends: Ends,
 }
 
 type Trace = Vec<(usize, Vec<u64>)>;
+type Best = (f32, Vec<Action>, Trace);
+
+fn none() -> Best {
+    (f32::NEG_INFINITY, Vec::new(), Vec::new())
+}
 
 impl Ctx<'_> {
     fn out(&self) -> bool {
         self.steps >= self.budget
     }
+    fn snap(&self) -> Found {
+        let value = if self.best == f32::NEG_INFINITY { self.p.loss } else { self.best };
+        Found { value, line: self.line.clone(), steps: self.steps }
+    }
     fn step(&mut self, c: &mut Combat, a: Action) -> bool {
+        // A run with budget m stops before step m + 1, so the incumbent here is exactly what it returns.
+        while self.marks.get(self.snaps.len()) == Some(&self.steps) {
+            let s = self.snap();
+            self.snaps.push(s);
+        }
         self.steps += 1;
         c.step(a)
     }
@@ -81,6 +140,17 @@ impl Ctx<'_> {
     /// Terminal value of `c`, offering its line.
     fn end(&mut self, c: &Combat, line: &[Action]) -> Option<f32> {
         let e = end_of(c, self.p)?;
+        let k = end_kind(c, self.p).expect("terminal");
+        self.ends.n[k as usize] += 1;
+        if k == EndKind::Missing && self.ends.missing.is_none() {
+            self.ends.missing = c.missing;
+        }
+        if k != EndKind::Win {
+            let left = (c.enemies.iter().map(|&m| c.cr(m).hp.max(0)).sum::<i32>(), c.player.turn_number);
+            if self.ends.closest.is_none_or(|b| left.0 < b.0) {
+                self.ends.closest = Some(left);
+            }
+        }
         let v = Outcome::of(c, &self.root, e).price(self.p);
         if v > self.best {
             self.best = v;
@@ -116,7 +186,28 @@ thread_local! {
 
 /// Best line from `cx` within `budget` sim steps.
 pub fn find(cx: &Combat, f: Finder, p: &Price, budget: u64, seed: u64) -> Found {
-    let mut x = Ctx { p, root: Root::of(cx), steps: 0, budget, best: f32::NEG_INFINITY, line: Vec::new(), buf: ActionBuf::new(), rng: Rng::new(seed), pool: POOL.take() };
+    find_at(cx, f, p, &[budget], seed).0.pop().expect("one mark")
+}
+
+/// One run to the last of the increasing `marks`, returning what a run with each mark as its budget returns (identical
+/// trajectories up to the mark), and the terminal states it offered. `GeNrpa` splits the last mark, so it takes one mark.
+pub fn find_at(cx: &Combat, f: Finder, p: &Price, marks: &[u64], seed: u64) -> (Vec<Found>, Ends) {
+    assert!(marks.windows(2).all(|w| w[0] < w[1]) && !(matches!(f, Finder::GeNrpa { .. }) && marks.len() != 1));
+    let budget = *marks.last().expect("a mark");
+    let mut x = Ctx {
+        p,
+        root: Root::of(cx),
+        steps: 0,
+        budget,
+        best: f32::NEG_INFINITY,
+        line: Vec::new(),
+        buf: ActionBuf::new(),
+        rng: Rng::new(seed),
+        pool: POOL.take(),
+        marks,
+        snaps: Vec::new(),
+        ends: Ends::default(),
+    };
     match f {
         Finder::Random => {
             while !x.out() {
@@ -126,23 +217,27 @@ pub fn find(cx: &Combat, f: Finder, p: &Price, budget: u64, seed: u64) -> Found 
         }
         Finder::Nrpa { level, iters } => {
             while !x.out() {
-                nrpa(&mut x, cx, level, iters, HashMap::new());
+                nrpa(&mut x, cx, level, iters, HashMap::new(), none());
             }
         }
         Finder::GoExplore { explore } => go_explore(&mut x, cx, explore),
-        Finder::Beam { width, turn_cap, rollouts } => {
-            let mut w = width;
+        Finder::GeNrpa { explore, level, iters } => {
+            x.budget = budget / 2;
+            go_explore(&mut x, cx, explore);
+            x.budget = budget;
+            let line = x.line.clone();
+            let inc = (x.best, line.clone(), trace_of(&mut x, cx, &line));
             while !x.out() {
-                beam(&mut x, cx, w, turn_cap, rollouts);
-                w = (w * 2).min(MAX_WIDTH);
+                nrpa(&mut x, cx, level, iters, HashMap::new(), inc.clone());
             }
         }
     }
     POOL.set(std::mem::take(&mut x.pool));
-    if x.best == f32::NEG_INFINITY {
-        return Found { value: p.loss, line: Vec::new(), steps: x.steps };
+    while x.snaps.len() < marks.len() {
+        let s = x.snap();
+        x.snaps.push(s);
     }
-    Found { value: x.best, line: x.line, steps: x.steps }
+    (x.snaps, x.ends)
 }
 
 fn mix(h: u64, x: u64) -> u64 {
@@ -213,16 +308,32 @@ fn adapt(pol: &mut HashMap<u64, f32>, trace: &Trace) {
     }
 }
 
-fn nrpa(x: &mut Ctx, cx: &Combat, level: u32, iters: u32, mut pol: HashMap<u64, f32>) -> (f32, Vec<Action>, Trace) {
+// The policy features of `line` replayed from `cx` (steps counted); stops where the line leaves the reduced enumeration.
+fn trace_of(x: &mut Ctx, cx: &Combat, line: &[Action]) -> Trace {
+    let mut c = x.take(cx);
+    let mut trace = Vec::new();
+    for &a in line {
+        let acts = x.acts(&c);
+        let Some(i) = acts.iter().position(|&b| b == a) else { break };
+        trace.push((i, acts.iter().map(|&b| feature(&c, b)).collect()));
+        if !x.step(&mut c, a) {
+            break;
+        }
+    }
+    x.give(c);
+    trace
+}
+
+/// `best` is the incumbent the policy adapts toward until a play-out matches it.
+fn nrpa(x: &mut Ctx, cx: &Combat, level: u32, iters: u32, mut pol: HashMap<u64, f32>, mut best: Best) -> Best {
     if level == 0 {
         return policy_playout(x, cx, &pol);
     }
-    let mut best: (f32, Vec<Action>, Trace) = (f32::NEG_INFINITY, Vec::new(), Vec::new());
     for _ in 0..iters {
         if x.out() {
             break;
         }
-        let r = nrpa(x, cx, level - 1, iters, pol.clone());
+        let r = nrpa(x, cx, level - 1, iters, pol.clone(), none());
         if r.0 >= best.0 {
             best = r;
         }
@@ -300,108 +411,4 @@ fn go_explore(x: &mut Ctx, cx: &Combat, explore: u32) {
         x.give(c);
     }
     cells.into_iter().for_each(|c| x.give(c.cx));
-}
-
-// The states one player turn after `cx` (reduced enumeration up to `cap` nodes, then random completions), deduped by the
-// optimistic key; finished lines are offered on the way.
-fn expand_turn(x: &mut Ctx, cx: &Combat, prefix: &[Action], cap: u64, ends: &mut HashMap<u128, (Box<Combat>, Vec<Action>)>) {
-    let t0 = cx.player.turn_number;
-    let mut stack: Vec<(Box<Combat>, Vec<Action>, usize, Vec<Action>)> = Vec::new();
-    let acts = x.acts(cx);
-    let root = x.take(cx);
-    stack.push((root, acts, 0, prefix.to_vec()));
-    let mut nodes = 0u64;
-    let mut capped = false;
-    let keep = |x: &mut Ctx, ends: &mut HashMap<u128, (Box<Combat>, Vec<Action>)>, c: Box<Combat>, line: Vec<Action>| {
-        if x.end(&c, &line).is_some() {
-            x.give(c);
-            return;
-        }
-        let k = optimistic(&c);
-        if ends.len() >= MAX_ENDS || ends.contains_key(&k) {
-            x.give(c);
-        } else {
-            ends.insert(k, (c, line));
-        }
-    };
-    loop {
-        let Some((c, acts, next, line)) = stack.last_mut() else { break };
-        if *next == acts.len() {
-            if let Some(f) = stack.pop() {
-                x.give(f.0);
-            }
-            continue;
-        }
-        if nodes >= cap || x.out() {
-            capped = nodes >= cap;
-            break;
-        }
-        let a = acts[*next];
-        *next += 1;
-        let mut k = x.take(c);
-        let mut l = line.clone();
-        l.push(a);
-        nodes += 1;
-        if !x.step(&mut k, a) {
-            x.give(k);
-            continue;
-        }
-        if end_of(&k, x.p).is_some() || k.player.turn_number != t0 {
-            keep(x, ends, k, l);
-        } else {
-            let acts = x.acts(&k);
-            stack.push((k, acts, 0, l));
-        }
-    }
-    for f in stack {
-        x.give(f.0);
-    }
-    if capped {
-        for _ in 0..cap / 8 {
-            let (mut c, mut l) = (x.take(cx), prefix.to_vec());
-            while end_of(&c, x.p).is_none() && c.player.turn_number == t0 && !x.out() && l.len() < MAX_LINE {
-                let acts = x.acts(&c);
-                if acts.is_empty() {
-                    break;
-                }
-                let a = acts[x.pick(acts.len())];
-                l.push(a);
-                if !x.step(&mut c, a) {
-                    break;
-                }
-            }
-            if end_of(&c, x.p).is_some() || c.player.turn_number != t0 {
-                keep(x, ends, c, l);
-            } else {
-                x.give(c);
-            }
-        }
-    }
-}
-
-fn beam(x: &mut Ctx, cx: &Combat, width: usize, cap: u64, rollouts: u32) {
-    let mut beam: Vec<(Box<Combat>, Vec<Action>)> = vec![(x.take(cx), Vec::new())];
-    while !beam.is_empty() && !x.out() {
-        let mut ends: HashMap<u128, (Box<Combat>, Vec<Action>)> = HashMap::new();
-        for (c, line) in &beam {
-            expand_turn(x, c, line, cap, &mut ends);
-        }
-        for (c, _) in beam {
-            x.give(c);
-        }
-        let mut scored: Vec<(f32, Box<Combat>, Vec<Action>)> = Vec::new();
-        for (_, (c, line)) in ends {
-            let mut v = 0.0;
-            for _ in 0..rollouts {
-                let k = x.take(&c);
-                v += x.playout(k, &mut line.clone());
-            }
-            scored.push((v / rollouts as f32, c, line));
-        }
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for (_, c, _) in scored.drain(width.min(scored.len())..) {
-            x.give(c);
-        }
-        beam = scored.into_iter().map(|(_, c, l)| (c, l)).collect();
-    }
 }
