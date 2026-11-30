@@ -1403,14 +1403,15 @@ fn state_key(cx: &Combat, clairvoyant: bool, h: &mut Fx) {
     h.slice(hand.as_slice());
     h.slice(draw.as_slice());
     h.slice(play.as_slice());
-    // Canonical form 1: discard / exhaust order reaches play only as the input order of a hidden-RNG shuffle or pick
-    // (reshuffle, random selections) or as hand order (a label). Kept ordered for a clairvoyant search, where the RNG is real.
+    // Exhaust order is play order for Eidolon's autoplay.
+    h.slice(exhaust.as_slice());
+    // Canonical form 1: discard order reaches play only as the input order of a hidden-RNG shuffle or pick (reshuffle
+    // sorts first; random selections) or as the order cards move to the hand (Dredge, Neow's Fury, All for One). Kept
+    // ordered for a clairvoyant search, where the RNG is real.
     if clairvoyant {
         h.slice(discard.as_slice());
-        h.slice(exhaust.as_slice());
     } else {
         h.set(discard.as_slice());
-        h.set(exhaust.as_slice());
     }
     h.add(relics.len() as u64);
     for r in relics.iter() {
@@ -1571,7 +1572,8 @@ fn state_key(cx: &Combat, clairvoyant: bool, h: &mut Fx) {
     h.add(*gold as u32 as u64 | (*total_floor as u32 as u64) << 32);
 }
 
-// Canonical form 2: this turn's log entries as a multiset (every reader counts, sums or tests them). Play serials
+// Canonical form 2: this turn's log entries as a multiset (every reader counts, sums or tests them; `set_affliction`
+// rewrites the newest stale `CardAfflicted` entry, read only as counts by actor and value). Play serials
 // (`BlockGained.id`, `CardPlayStarted.val`) are labels read only by equality, with each other and with the running play's:
 // each is hashed as the multiset of its entries.
 fn hist_turn_key(cx: &Combat) -> u64 {
