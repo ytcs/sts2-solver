@@ -106,9 +106,9 @@ fn main() {
             jobs.push((fi, t, Arm::Label));
         }
     }
-    // ARMS=<substring,..>: keep only jobs whose arm (Debug form) contains one of them (the summary then reads absent arms as 0)
+    // ARMS=<substring;..>: keep only jobs whose arm (Debug form) contains one of them (the summary then reads absent arms as 0)
     if let Ok(a) = std::env::var("ARMS") {
-        jobs.retain(|j| a.split(',').any(|x| format!("{:?}", j.2).contains(x)));
+        jobs.retain(|j| a.split(';').any(|x| format!("{:?}", j.2).contains(x)));
     }
     println!("{nf} fights x {seeds} true seeds (tag {tag}); N {nn} S {s} (N x S {small}); label budget {full} per run; {} jobs", jobs.len());
     let out = std::env::var("OUT").ok().map(|p| Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap())));
