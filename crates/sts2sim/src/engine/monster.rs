@@ -541,7 +541,9 @@ impl Combat {
             let mut base = lprof!(14, look_box(self));
             base.rng = *look_rng();
             base.auto_select = true;
-            base.replay = None;
+            if let Some(r) = base.replay.take() {
+                super::replay::recycle_replay(r);
+            }
             base.player_hooks_active = false;
             let pl = &mut base.creatures[PLAYER as usize];
             pl.set_hp(1 << 24);

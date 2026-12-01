@@ -36,6 +36,7 @@ pub use damage::{calc_extra_with, calc_with, Attack, Mods, Results, Targeting, D
 pub use dispatch::*;
 pub use cmds::Ask;
 pub use replay::ReplayAnswer;
+pub(crate) use replay::{boxed_replay, clone_replay_from};
 pub use action::{Action, ActionBuf, ACTION_SPACE, MAX_PICK};
 pub use monster::{STUN_INTENTS, STUN_NODE};
 pub use monster::{look_dep, with_look_cache, LookCache, LookDigests, LookRow, LOOK_CACHE_ENTRIES, LOOK_H, LOOK_NODES, LOOK_VERIFIED, LOOK_VERIFY};

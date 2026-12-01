@@ -418,7 +418,6 @@ pub mod purpose {
     }
 }
 
-#[derive(Clone)]
 pub struct Replay {
     pub s0: Combat,
     pub action: crate::engine::Action,
@@ -699,7 +698,7 @@ impl Clone for Combat {
         unsafe {
             let mut c = core::mem::MaybeUninit::<Combat>::uninit();
             core::ptr::copy_nonoverlapping(self as *const Combat, c.as_mut_ptr(), 1);
-            core::ptr::write(core::ptr::addr_of_mut!((*c.as_mut_ptr()).replay), self.replay.clone());
+            core::ptr::write(core::ptr::addr_of_mut!((*c.as_mut_ptr()).replay), self.replay.as_deref().map(crate::engine::boxed_replay));
             c.assume_init()
         }
     }
@@ -829,7 +828,7 @@ impl Clone for Combat {
         *draw_nosuspend = src.draw_nosuspend;
         *hook_shuffle = src.hook_shuffle;
         *strat_possible = src.strat_possible;
-        replay.clone_from(&src.replay);
+        crate::engine::clone_replay_from(replay, &src.replay);
         *hook_after = src.hook_after;
         *turn_cont = src.turn_cont;
         *susp = src.susp;
