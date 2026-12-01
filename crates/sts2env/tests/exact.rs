@@ -970,7 +970,7 @@ fn blind_decision_reads_only_the_visible_state() {
     let deck = ["STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "BASH", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "ARMAMENTS", "TRUE_GRIT", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD"];
     let start = tiny(ironclad(&deck, &["FIRE_POTION"], 30, "bl"), 40);
     let p = Price::default();
-    let cfg = Pimc { n: 3, s: 4000, blind: true };
+    let cfg = Pimc { n: 3, s: 4000, blind: true, ..Pimc::default() };
     for cx in [start.clone(), mid_fight()] {
         // same visible state, other hidden state (pile orders, every RNG stream)
         let mut twin = cx.clone();
@@ -1015,7 +1015,7 @@ fn dead_end_start_returns_and_is_never_chosen() {
         assert_eq!(find(&dead, f, &p, 1000, 1).value, p.loss);
     }
     for blind in [true, false] {
-        let r = decide(&at, Root::of(&cx), &p, None, Pimc { n: 2, s: 2000, blind }, 3);
+        let r = decide(&at, Root::of(&cx), &p, None, Pimc { n: 2, s: 2000, blind, ..Pimc::default() }, 3);
         assert!(r.legal > 1 && r.action != Some(Action::Pick { idx: last }));
     }
 }
@@ -1039,9 +1039,9 @@ fn blind_at_a_replayed_prompt_takes_the_first_action() {
             }
             let acts = sts2env::exact::brute::actions(&cx, Enum::Reduced, &mut buf);
             if cx.replay.is_some() && acts.len() > 1 {
-                let d = decide(&cx, root, &p, None, Pimc { n: 2, s: 400, blind: true }, seed);
+                let d = decide(&cx, root, &p, None, Pimc { n: 2, s: 400, blind: true, ..Pimc::default() }, seed);
                 assert!(d.replayed && d.steps == 0 && d.action == Some(acts[0]));
-                assert!(!decide(&cx, root, &p, None, Pimc { n: 2, s: 400, blind: false }, seed).replayed);
+                assert!(!decide(&cx, root, &p, None, Pimc { n: 2, s: 400, blind: false, ..Pimc::default() }, seed).replayed);
                 found += 1;
                 break;
             }

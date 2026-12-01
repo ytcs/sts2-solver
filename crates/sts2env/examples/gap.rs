@@ -4,7 +4,7 @@
 //! and clairvoyant (same procedure on the true state) under three prices: default, potions free, potions forbidden.
 //! `gap <n_fights> <true_seeds> <N> <S> <label_budget>`; FIGHTS= / FROM= (eval indices), TAG= (default "gap"),
 //! OUT=<file> one JSON line per job, LINES=<dir> blind default-price lines as oracle scripts (first true seed), DONE=<jsonl,...>
-//! jobs already in those OUT files are read back (resume).
+//! jobs already in those OUT files are read back (resume); EARLY=1 / COMMIT=1 set `Pimc::early` / `commit`; ARMS= filters arms.
 mod common;
 use common::{combat_of, eval_fights, mean_se, replay, write_line};
 use std::collections::HashMap;
@@ -64,6 +64,10 @@ fn class(enc: &str) -> &'static str {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // STALL=<steps>: label runs stop once won and not improved for that many steps (`Hook::stall`)
+    if let Ok(x) = std::env::var("STALL") {
+        sts2env::exact::finders::LABEL_STALL.store(x.parse().unwrap(), std::sync::atomic::Ordering::Relaxed);
+    }
     let n: usize = args.first().map_or(100, |a| a.parse().unwrap());
     let seeds: u64 = args.get(1).map_or(1, |a| a.parse().unwrap());
     let nn: usize = args.get(2).map_or(8, |a| a.parse().unwrap());
@@ -74,6 +78,8 @@ fn main() {
     let only: Vec<u64> = std::env::var("FIGHTS").map_or(vec![], |x| x.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect());
     let from: usize = std::env::var("FROM").map_or(0, |x| x.parse().unwrap());
     let tag = std::env::var("TAG").unwrap_or_else(|_| "gap".into());
+    // EARLY=1, COMMIT=1: `Pimc` early stop, plan commit
+    let (early, commit) = (std::env::var("EARLY").is_ok(), std::env::var("COMMIT").is_ok());
     // (eval index, scenario json with the true seed, root state) per fight and true seed
     let mut fights: Vec<(usize, Vec<(Value, Combat)>)> = Vec::new();
     for (idx, sj, _) in eval_fights(n, &only, from, "") {
@@ -99,6 +105,10 @@ fn main() {
             }
             jobs.push((fi, t, Arm::Label));
         }
+    }
+    // ARMS=<substring,..>: keep only jobs whose arm (Debug form) contains one of them (the summary then reads absent arms as 0)
+    if let Ok(a) = std::env::var("ARMS") {
+        jobs.retain(|j| a.split(',').any(|x| format!("{:?}", j.2).contains(x)));
     }
     println!("{nf} fights x {seeds} true seeds (tag {tag}); N {nn} S {s} (N x S {small}); label budget {full} per run; {} jobs", jobs.len());
     let out = std::env::var("OUT").ok().map(|p| Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap())));
@@ -144,7 +154,7 @@ fn main() {
                     let p = price(k);
                     let mask = potion_mask(Root::of(cx), 0);
                     let allow: Option<&dyn Fn(&Combat, Action) -> bool> = if k == 2 { Some(&mask) } else { None };
-                    let pl = play(cx, &p, allow, Pimc { n: nn, s, blind }, seed);
+                    let pl = play(cx, &p, allow, Pimc { n: nn, s, blind, early, commit }, seed);
                     let o: Outcome = replay(cx, &pl.line, &p).0;
                     assert_eq!(o, pl.out, "fight {idx}: played line differs from its replay");
                     if let (Some(dir), true, 0, 0) = (&lines_dir, blind, k, t) {
@@ -152,7 +162,7 @@ fn main() {
                     }
                     let r = (o.price(&p) as f64, o.end == End::Win);
                     (vec![vec![r]], json!({"value": r.0, "win": r.1, "end": format!("{:?}", o.end), "hp": o.hp, "pots_gone": o.pots_gone(), "len": pl.line.len(),
-                        "decisions": pl.decisions, "ties": pl.ties, "replayed": pl.replayed, "steps": pl.steps}))
+                        "decisions": pl.decisions, "ties": pl.ties, "replayed": pl.replayed, "steps": pl.steps, "committed": pl.committed}))
                 }
             };
             let mut rec = rec;

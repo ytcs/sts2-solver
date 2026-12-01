@@ -296,7 +296,7 @@ mod win {
                     label_run(cx, LabelRun::Direct, &[budget], (*idx as u64) << 8 | r).0[0].steps
                 } else if mode == "play" {
                     let t0 = std::time::Instant::now();
-                    let o = sts2env::exact::blind::play(cx, &Price::default(), None, Pimc { n: 20, s: budget, blind: true }, r);
+                    let o = sts2env::exact::blind::play(cx, &Price::default(), None, Pimc { n: 20, s: budget, blind: true, ..Pimc::default() }, r);
                     println!("job f{idx} r{r}: {} decisions, {:.0} steps/s, {:.1}s", o.decisions, o.steps as f64 / t0.elapsed().as_secs_f64(), t0.elapsed().as_secs_f64());
                     o.steps
                 } else {
@@ -306,7 +306,7 @@ mod win {
                         if end_of(&c, &p).is_some() {
                             break;
                         }
-                        let d = decide(&c, root, &p, None, Pimc { n: 20, s: budget, blind: true }, i ^ r << 32);
+                        let d = decide(&c, root, &p, None, Pimc { n: 20, s: budget, blind: true, ..Pimc::default() }, i ^ r << 32);
                         n += d.steps;
                         let Some(a) = d.action else { break };
                         assert!(c.step(a));

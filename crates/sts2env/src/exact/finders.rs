@@ -99,13 +99,18 @@ pub struct Hook<'a> {
     /// The fight's root the end vector is measured against (`None`: the start state). A search from mid-fight passes the
     /// fight's, or potions spent before it are free.
     pub root: Option<Root>,
+    /// Stop once a line satisfying `win` exists and the best value has not risen for this many steps (0: run the budget).
+    pub stall: u64,
 }
 
 impl Default for Hook<'_> {
     fn default() -> Self {
-        Hook { allow: None, win: &plain_win, root: None }
+        Hook { allow: None, win: &plain_win, root: None, stall: 0 }
     }
 }
+
+/// `Hook::stall` for `label_run` (0: off).
+pub static LABEL_STALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Potion-slot bit of `potion_mask` for potions gained in the fight (not in their root slot).
 pub const GAINED: u16 = 1 << 15;
@@ -128,6 +133,8 @@ struct Ctx<'a> {
     steps: u64,
     budget: u64,
     best: f32,
+    // Step count when `best` last rose.
+    rose: u64,
     line: Vec<Action>,
     buf: ActionBuf,
     // Best line satisfying `hook.win`.
@@ -157,7 +164,7 @@ impl Ctx<'_> {
         (self.snaps, self.ends)
     }
     fn out(&self) -> bool {
-        self.steps >= self.budget
+        self.steps >= self.budget || (self.hook.stall > 0 && self.won.is_some() && self.steps - self.rose >= self.hook.stall)
     }
     fn snap(&self) -> Found {
         let value = if self.best == f32::NEG_INFINITY { self.p.loss } else { self.best };
@@ -220,6 +227,7 @@ impl Ctx<'_> {
         }
         if v > self.best {
             self.best = v;
+            self.rose = self.steps;
             self.line = line.to_vec();
         }
         Some(v)
@@ -272,6 +280,7 @@ pub fn find_hooked(cx: &Combat, f: Finder, p: &Price, marks: &[u64], seed: u64, 
         steps: 0,
         budget,
         best: f32::NEG_INFINITY,
+        rose: 0,
         line: Vec::new(),
         buf: ActionBuf::new(),
         won: None,
@@ -537,7 +546,8 @@ pub fn label_run(cx: &Combat, run: LabelRun, marks: &[u64], seed: u64) -> (Vec<F
         LabelRun::Subset(m) => (free_price(), Some(m)),
     };
     let allow = potion_mask(root, mask.unwrap_or(u16::MAX));
-    let hook = Hook { allow: mask.map(|_| &allow as &dyn Fn(&Combat, Action) -> bool), ..Hook::default() };
+    let stall = LABEL_STALL.load(std::sync::atomic::Ordering::Relaxed);
+    let hook = Hook { allow: mask.map(|_| &allow as &dyn Fn(&Combat, Action) -> bool), stall, ..Hook::default() };
     find_hooked(cx, LABEL, &p, marks, seed, hook)
 }
 

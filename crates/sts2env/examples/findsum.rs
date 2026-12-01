@@ -64,7 +64,7 @@ fn main() {
                 digest(&f, &e)
             } else {
                 // a short PIMC decision sequence (blind, then clairvoyant), N 3
-                let cfg = Pimc { n: 3, s: pimc_s, blind: k == FINDERS.len() + RUNS.len() };
+                let cfg = Pimc { n: 3, s: pimc_s, blind: k == FINDERS.len() + RUNS.len(), ..Pimc::default() };
                 let root = Root::of(cx);
                 let mut c = cx.clone();
                 let mut d = String::new();

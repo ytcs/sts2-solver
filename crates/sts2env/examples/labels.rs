@@ -102,6 +102,10 @@ fn frac(per_fight: &[Vec<bool>], keep: &dyn Fn(usize) -> bool) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // STALL=<steps>: label runs stop once won and not improved for that many steps (`Hook::stall`)
+    if let Ok(x) = std::env::var("STALL") {
+        sts2env::exact::finders::LABEL_STALL.store(x.parse().unwrap(), std::sync::atomic::Ordering::Relaxed);
+    }
     let n: usize = args.first().map_or(100, |a| a.parse().unwrap());
     let seeds: u64 = args.get(1).map_or(5, |a| a.parse().unwrap());
     let budget: u64 = args.get(2).map_or(1_280_000, |a| a.parse().unwrap());
