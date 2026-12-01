@@ -41,8 +41,8 @@ fn main() {
     let budget: u64 = args.first().map_or(100_000, |a| a.parse().unwrap());
     let pimc_s: u64 = args.get(1).map_or(10_000, |a| a.parse().unwrap());
     let t = std::time::Instant::now();
-    // fight 6: Regent with generators (slow per step)
-    let fights = eval_fights(5, &[0, 6, 14, 28, 50], 0, "");
+    // fight 6: Regent with generators (slow per step); 21: Stratagem in the deck (replayed steps and prompts)
+    let fights = eval_fights(6, &[0, 6, 14, 21, 28, 50], 0, "");
     let p = Price::default();
     let mut jobs: Vec<(usize, u64, usize)> = Vec::new();
     for fi in 0..fights.len() {

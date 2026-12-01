@@ -117,7 +117,18 @@ pub fn actions(cx: &Combat, e: Enum, buf: &mut ActionBuf) -> Vec<Action> {
             Action::Pick { idx } => !adds(idx),
             _ => false,
         };
-        if !skip && !acts.iter().any(|&b| cx.interchangeable(b, a)) {
+        // `Combat::interchangeable` with the view computed once (it rebuilds it per pair of picks)
+        let same = |b: Action| match (b, a, view.as_ref()) {
+            (Action::Pick { idx: x }, Action::Pick { idx: y }, Some((v, d))) => {
+                x == y
+                    || match (v.get(x as usize), v.get(y as usize)) {
+                        (Some(i), Some(j)) => d.selected.contains(i) == d.selected.contains(j) && cx.same_card(d.cands[i as usize], d.cands[j as usize]),
+                        _ => false,
+                    }
+            }
+            _ => cx.interchangeable(b, a),
+        };
+        if !skip && !acts.iter().any(|&b| same(b)) {
             acts.push(a);
         }
     }

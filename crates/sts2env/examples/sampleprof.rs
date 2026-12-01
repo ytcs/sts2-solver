@@ -4,6 +4,9 @@ fn main() {
 }
 
 #[cfg(windows)]
+mod common;
+
+#[cfg(windows)]
 fn main() {
     win::main();
 }
@@ -78,6 +81,7 @@ mod win {
         fn GetThreadContext(h: Handle, c: *mut Context) -> i32;
         fn CloseHandle(h: Handle) -> i32;
         fn Sleep(ms: u32);
+        fn GetModuleHandleW(name: *const u16) -> Handle;
     }
     #[link(name = "winmm")]
     extern "system" {
@@ -94,7 +98,6 @@ mod win {
     const TH32CS_SNAPTHREAD: u32 = 0x4;
     const THREAD_SUSPEND_RESUME: u32 = 0x2;
     const THREAD_GET_CONTEXT: u32 = 0x8;
-    const CONTEXT_CONTROL: u32 = 0x0010_0001;
 
     fn threads(me: u32) -> Vec<u32> {
         let mut v = vec![];
@@ -114,11 +117,50 @@ mod win {
         v
     }
 
-    fn sampler(stop: Arc<AtomicBool>) -> Vec<u64> {
+    const CONTEXT_FULL: u32 = 0x0010_000B;
+    const DEPTH: usize = 40;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn RtlLookupFunctionEntry(pc: u64, base: *mut u64, hist: *mut c_void) -> *mut c_void;
+        fn RtlVirtualUnwind(kind: u32, base: u64, pc: u64, fe: *mut c_void, ctx: *mut Context, data: *mut *mut c_void, est: *mut u64, nv: *mut c_void) -> *mut c_void;
+    }
+
+    // The stack of a suspended thread (top first); no allocation while it is suspended (it may hold the heap lock).
+    unsafe fn walk(c: &mut Context, out: &mut [u64; DEPTH]) -> usize {
+        let rd = |c: &Context, o: usize| u64::from_le_bytes(c.bytes[o..o + 8].try_into().unwrap());
+        let mut n = 0;
+        while n < DEPTH {
+            let rip = rd(c, 0xF8);
+            if rip == 0 {
+                break;
+            }
+            out[n] = rip;
+            n += 1;
+            let mut base = 0u64;
+            let fe = RtlLookupFunctionEntry(rip, &mut base, std::ptr::null_mut());
+            if fe.is_null() {
+                let rsp = rd(c, 0x98);
+                if rsp == 0 || rsp % 8 != 0 {
+                    break;
+                }
+                let ret = *(rsp as *const u64);
+                c.bytes[0xF8..0x100].copy_from_slice(&ret.to_le_bytes());
+                c.bytes[0x98..0xA0].copy_from_slice(&(rsp + 8).to_le_bytes());
+            } else {
+                let (mut data, mut est) = (std::ptr::null_mut(), 0u64);
+                RtlVirtualUnwind(0, base, rip, fe, c, &mut data, &mut est, std::ptr::null_mut());
+            }
+        }
+        n
+    }
+
+    fn sampler(stop: Arc<AtomicBool>) -> Vec<Vec<u64>> {
         let me = unsafe { GetCurrentThreadId() };
         let mut out = vec![];
         let mut handles: HashMap<u32, Handle> = HashMap::new();
         let mut tick = 0u32;
+        let mut st = [0u64; DEPTH];
         unsafe { timeBeginPeriod(1) };
         while !stop.load(Ordering::Relaxed) {
             if tick % 100 == 0 {
@@ -131,17 +173,18 @@ mod win {
                 if h.is_null() {
                     continue;
                 }
-                unsafe {
+                let n = unsafe {
                     if SuspendThread(h) == u32::MAX {
                         continue;
                     }
                     let mut c = Context { bytes: [0; 1232] };
-                    c.bytes[0x30..0x34].copy_from_slice(&CONTEXT_CONTROL.to_le_bytes());
-                    if GetThreadContext(h, &mut c) != 0 {
-                        let rip = u64::from_le_bytes(c.bytes[0xF8..0x100].try_into().unwrap());
-                        out.push(rip);
-                    }
+                    c.bytes[0x30..0x34].copy_from_slice(&CONTEXT_FULL.to_le_bytes());
+                    let n = if GetThreadContext(h, &mut c) != 0 { walk(&mut c, &mut st) } else { 0 };
                     ResumeThread(h);
+                    n
+                };
+                if n > 0 {
+                    out.push(st[..n].to_vec());
                 }
             }
             unsafe { Sleep(1) };
@@ -234,19 +277,65 @@ mod win {
         }
     }
 
+    // Finder workloads on eval fights (`FIGHTS=i,j`), `reps` jobs per fight on rayon: label = one `LabelRun::Direct` run of
+    // `budget` steps; pimc = 6 blind PIMC decisions, N 20, S `budget`.
+    fn finder_work(mode: &str, budget: u64, reps: u64) {
+        use rayon::prelude::*;
+        use sts2env::exact::blind::{decide, Pimc};
+        use sts2env::exact::finders::{label_run, LabelRun};
+        use sts2env::exact::objective::end_of;
+        use sts2env::exact::{Price, Root};
+        let only: Vec<u64> = std::env::var("FIGHTS").map_or(vec![0], |s| s.split(',').map(|x| x.parse().unwrap()).collect());
+        let fights = super::common::eval_fights(only.len(), &only, 0, "");
+        let jobs: Vec<(usize, u64)> = (0..fights.len()).flat_map(|f| (0..reps).map(move |r| (f, r))).collect();
+        let steps: u64 = jobs
+            .par_iter()
+            .map(|&(fi, r)| {
+                let (idx, _, cx) = &fights[fi];
+                if mode == "label" {
+                    label_run(cx, LabelRun::Direct, &[budget], (*idx as u64) << 8 | r).0[0].steps
+                } else if mode == "play" {
+                    let t0 = std::time::Instant::now();
+                    let o = sts2env::exact::blind::play(cx, &Price::default(), None, Pimc { n: 20, s: budget, blind: true }, r);
+                    println!("job f{idx} r{r}: {} decisions, {:.0} steps/s, {:.1}s", o.decisions, o.steps as f64 / t0.elapsed().as_secs_f64(), t0.elapsed().as_secs_f64());
+                    o.steps
+                } else {
+                    let p = Price::default();
+                    let (root, mut c, mut n) = (Root::of(cx), cx.clone(), 0);
+                    for i in 0..6u64 {
+                        if end_of(&c, &p).is_some() {
+                            break;
+                        }
+                        let d = decide(&c, root, &p, None, Pimc { n: 20, s: budget, blind: true }, i ^ r << 32);
+                        n += d.steps;
+                        let Some(a) = d.action else { break };
+                        assert!(c.step(a));
+                    }
+                    n
+                }
+            })
+            .sum();
+        println!("{} jobs, {steps} finder steps", jobs.len());
+    }
+
+    fn idle(f: &str) -> bool {
+        f.contains("Wait") || f.contains("DelayExecution") || f.contains("RemoveIoCompletion")
+    }
+
     pub fn main() {
         let args: Vec<String> = std::env::args().collect();
-        let mode = args.get(1).expect("env | search").clone();
-        let path = args.get(2).expect("scenario json").clone();
+        let mode = args.get(1).expect("env | search | label | pimc").clone();
+        let path = args.get(2).cloned().unwrap_or_default();
         let arg = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = stop.clone();
         let t = std::thread::spawn(move || sampler(s2));
         let t0 = std::time::Instant::now();
-        if mode == "env" {
-            env_work(&path, arg(3, 256), arg(4, 200));
-        } else {
-            search_work(&path, arg(3, 32), arg(4, 16));
+        match mode.as_str() {
+            "env" => env_work(&path, arg(3, 256), arg(4, 200)),
+            "search" => search_work(&path, arg(3, 32), arg(4, 16)),
+            // `label|pimc <budget> <reps>`
+            _ => finder_work(&mode, arg(2, 320_000) as u64, arg(3, 16) as u64),
         }
         stop.store(true, Ordering::Relaxed);
         let samples = t.join().unwrap();
@@ -257,21 +346,21 @@ mod win {
             let dir = std::env::current_exe().unwrap().parent().unwrap().to_string_lossy().into_owned() + "\0";
             SymInitialize(proc_, dir.as_ptr(), 1);
         }
-        let mut by_fn: HashMap<String, u64> = HashMap::new();
-        let mut by_line: HashMap<String, u64> = HashMap::new();
-        let mut cache: HashMap<u64, (String, String)> = HashMap::new();
-        for &ip in samples.iter() {
-            let (f, l) = cache
+        let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
+        // address -> (function, file:line, in the exe)
+        let mut cache: HashMap<u64, (String, String, bool)> = HashMap::new();
+        let mut sym = |ip: u64| -> (String, String, bool) {
+            cache
                 .entry(ip)
                 .or_insert_with(|| unsafe {
                     let mut s: SymbolInfo = std::mem::zeroed();
                     s.size_of_struct = 88;
                     s.max_name_len = 511;
                     let mut disp = 0u64;
-                    let name = if SymFromAddr(proc_, ip, &mut disp, &mut s) != 0 {
-                        String::from_utf8_lossy(&s.name[..s.name_len.min(511) as usize]).into_owned()
+                    let (name, base) = if SymFromAddr(proc_, ip, &mut disp, &mut s) != 0 {
+                        (String::from_utf8_lossy(&s.name[..s.name_len.min(511) as usize]).into_owned(), s.mod_base)
                     } else {
-                        format!("?{ip:x}")
+                        (format!("exe+{:x}", ip.wrapping_sub(exe)), 0)
                     };
                     let mut ln: Line64 = std::mem::zeroed();
                     ln.size_of_struct = std::mem::size_of::<Line64>() as u32;
@@ -283,29 +372,59 @@ mod win {
                     } else {
                         String::from("?")
                     };
-                    (name, line)
+                    let own = base == exe || name.starts_with("exe+");
+                    (name, line, own)
                 })
-                .clone();
-            if !(f.contains("Wait") || f.contains("NtDelayExecution") || f.contains("ZwDelayExecution")) {
-                *by_line.entry(l).or_default() += 1;
+                .clone()
+        };
+        type Tally = HashMap<String, u64>;
+        let (mut self_fn, mut incl, mut by_line, mut blocked, mut ext) = (Tally::new(), Tally::new(), Tally::new(), Tally::new(), Tally::new());
+        let mut n_idle = 0u64;
+        let mut dump = std::env::var("STACKS").ok().map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap()));
+        for st in &samples {
+            if let Some(w) = dump.as_mut() {
+                use std::io::Write;
+                writeln!(w, "{}", st.iter().map(|&ip| sym(ip).0).collect::<Vec<_>>().join(";")).unwrap();
             }
-            *by_fn.entry(f).or_default() += 1;
+            let frames: Vec<(String, String, bool)> = st.iter().map(|&ip| sym(ip)).collect();
+            let top = &frames[0];
+            let is_idle = idle(&top.0);
+            n_idle += is_idle as u64;
+            *self_fn.entry(format!("{}{}", if is_idle { "[idle] " } else { "" }, top.0)).or_default() += 1;
+            let own: Vec<&str> = frames.iter().filter(|f| f.2).take(3).map(|f| f.0.as_str()).collect();
+            if is_idle {
+                // what an idle thread waits under: its first frames in the exe
+                *blocked.entry(format!("{} <- {}", top.0, own.join(" <- "))).or_default() += 1;
+                continue;
+            }
+            *by_line.entry(top.1.clone()).or_default() += 1;
+            if !top.2 {
+                // busy outside the exe (allocator, kernel): the exe frames that called in
+                *ext.entry(format!("{} <- {}", top.0, own.join(" <- "))).or_default() += 1;
+            }
+            let mut seen = std::collections::HashSet::new();
+            for f in &frames {
+                if seen.insert(&f.0) {
+                    *incl.entry(f.0.clone()).or_default() += 1;
+                }
+            }
         }
-        let idle: u64 = by_fn.iter().filter(|(f, _)| f.contains("Wait") || f.contains("NtDelayExecution") || f.contains("ZwDelayExecution")).map(|(_, n)| *n).sum();
-        by_fn.retain(|f, _| !(f.contains("Wait") || f.contains("NtDelayExecution") || f.contains("ZwDelayExecution")));
-        let tot = (samples.len() as u64 - idle).max(1) as f64;
-        println!("{} busy samples ({idle} idle)", tot);
-        let mut v: Vec<_> = by_fn.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
-        println!("--- functions (self) ---");
-        for (f, n) in v.iter().take(arg(6, 45)) {
-            println!("{:6.2}%  {}", 100.0 * *n as f64 / tot, f.chars().take(150).collect::<String>());
-        }
-        let mut v: Vec<_> = by_line.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
-        println!("--- lines ---");
-        for (f, n) in v.iter().take(40) {
-            println!("{:6.2}%  {f}", 100.0 * *n as f64 / tot);
-        }
+        let busy = (samples.len() as u64 - n_idle).max(1) as f64;
+        println!("{busy} busy samples ({n_idle} idle)");
+        let show = |title: &str, m: Tally, k: usize, of: f64| {
+            let mut v: Vec<_> = m.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            println!("--- {title} ---");
+            for (f, n) in v.iter().take(k) {
+                println!("{:6.2}%  {}", 100.0 * *n as f64 / of, f.chars().take(200).collect::<String>());
+            }
+        };
+        let all = samples.len().max(1) as f64;
+        let top_k = arg(6, 45);
+        show("functions (self, % of busy; [idle] % of busy too)", self_fn, top_k, busy);
+        show("inclusive (% of busy)", incl, top_k, busy);
+        show("busy outside the exe <- exe callers (% of busy)", ext, 25, busy);
+        show("idle: wait function <- first exe frames (% of all samples)", blocked, 25, all);
+        show("lines (% of busy)", by_line, 30, busy);
     }
 }

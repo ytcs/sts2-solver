@@ -319,8 +319,13 @@ fn mix(h: u64, x: u64) -> u64 {
     (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
 }
 
-// Transferable move feature: what is played, not where it sits.
-fn feature(c: &Combat, a: Action) -> u64 {
+// Transferable move features of `acts`: what is played, not where it sits.
+fn features(c: &Combat, acts: &[Action]) -> Vec<u64> {
+    let view = c.decision.as_ref().filter(|_| acts.iter().any(|a| matches!(a, Action::Pick { .. }))).map(|d| c.decision_view(d));
+    acts.iter().map(|&a| feature(c, a, view.as_ref())).collect()
+}
+
+fn feature(c: &Combat, a: Action, view: Option<&sts2sim::util::ArrayVec<u8, { sts2sim::state::MAX_CARDS }>>) -> u64 {
     let turn = c.player.turn_number.min(6) as u64;
     let slot = |t: u8| c.enemies.iter().position(|&e| e == t).map_or(0xFF, |i| i as u64);
     match a {
@@ -332,7 +337,7 @@ fn feature(c: &Combat, a: Action) -> u64 {
         Action::DiscardPotion { slot: s } => mix(3, c.player.potions[s as usize].map_or(0, |p| p.id as u64)),
         Action::Pick { idx } => {
             let d = c.decision.as_ref().expect("a pick has a decision");
-            let cand = c.decision_view(d).get(idx as usize).map_or(0, |i| d.cands[i as usize]);
+            let cand = view.expect("a pick has a view").get(idx as usize).map_or(0, |i| d.cands[i as usize]);
             let what = if d.source == DecisionSource::Options { cand as u64 } else { c.cards[cand as usize].id as u64 | (c.cards[cand as usize].upgrade as u64) << 16 };
             mix(mix(4, d.purpose as u64), what)
         }
@@ -352,7 +357,7 @@ fn policy_playout(x: &mut Ctx, cx: &Combat, pol: &HashMap<u64, f32>) -> (f32, Ve
         if acts.is_empty() || x.out() || line.len() > MAX_LINE {
             break x.p.loss;
         }
-        let fs: Vec<u64> = acts.iter().map(|&a| feature(&c, a)).collect();
+        let fs = features(&c, &acts);
         let ws: Vec<f32> = fs.iter().map(|f| pol.get(f).copied().unwrap_or(0.0).exp()).collect();
         let mut u = x.rng.next_float() * ws.iter().sum::<f32>();
         let mut i = 0;
@@ -393,7 +398,7 @@ fn trace_of(x: &mut Ctx, cx: &Combat, line: &[Action]) -> Trace {
     for &a in line {
         let acts = x.acts(&c);
         let Some(i) = acts.iter().position(|&b| b == a) else { break };
-        trace.push((i, acts.iter().map(|&b| feature(&c, b)).collect()));
+        trace.push((i, features(&c, &acts)));
         if !x.step(&mut c, a) {
             break;
         }
