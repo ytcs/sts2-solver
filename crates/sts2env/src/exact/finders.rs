@@ -372,14 +372,17 @@ fn policy_playout(x: &mut Ctx, cx: &Combat, pol: &HashMap<u64, f32>) -> (f32, Ve
 
 fn adapt(pol: &mut HashMap<u64, f32>, trace: &Trace) {
     const ALPHA: f32 = 1.0;
-    let old = pol.clone();
+    // Weights read the policy before this update; the updates apply in trace order (no clone: a large map is a heap-lock
+    // allocation per play-out on Windows).
+    let mut ops: Vec<(u64, f32)> = Vec::new();
     for (i, fs) in trace {
-        let ws: Vec<f32> = fs.iter().map(|f| old.get(f).copied().unwrap_or(0.0).exp()).collect();
+        let ws: Vec<f32> = fs.iter().map(|f| pol.get(f).copied().unwrap_or(0.0).exp()).collect();
         let z: f32 = ws.iter().sum();
-        *pol.entry(fs[*i]).or_insert(0.0) += ALPHA;
-        for (f, w) in fs.iter().zip(ws) {
-            *pol.entry(*f).or_insert(0.0) -= ALPHA * w / z;
-        }
+        ops.push((fs[*i], ALPHA));
+        ops.extend(fs.iter().zip(ws).map(|(f, w)| (*f, -(ALPHA * w / z))));
+    }
+    for (f, d) in ops {
+        *pol.entry(f).or_insert(0.0) += d;
     }
 }
 
@@ -420,7 +423,7 @@ fn nrpa(x: &mut Ctx, cx: &Combat, level: u32, iters: u32, mut pol: HashMap<u64, 
         if x.out() {
             break;
         }
-        let r = nrpa(x, cx, level - 1, iters, pol.clone(), none());
+        let r = if level == 1 { policy_playout(x, cx, &pol) } else { nrpa(x, cx, level - 1, iters, pol.clone(), none()) };
         if r.0 >= best.0 {
             best = r;
         }
@@ -451,7 +454,7 @@ struct Cell {
 /// Stops early once a win is on offer when `until_win`.
 fn go_explore(x: &mut Ctx, cx: &Combat, explore: u32, until_win: bool) {
     let mut index: HashMap<u64, usize> = HashMap::from([(cell(cx), 0)]);
-    let mut cells = vec![Cell { cx: Box::new(cx.clone()), line: Vec::new(), visits: 0, score: progress(cx) }];
+    let mut cells = vec![Cell { cx: x.take(cx), line: Vec::new(), visits: 0, score: progress(cx) }];
     let mut ws = vec![1.0f64];
     let mut line = Vec::new();
     while !x.out() && !(until_win && x.won.is_some()) {

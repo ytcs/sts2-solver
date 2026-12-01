@@ -3,10 +3,12 @@
 //! label set (`label_run` Forbid / Free / Direct, read at N x S and at the full budget per run), and `blind::play` blind
 //! and clairvoyant (same procedure on the true state) under three prices: default, potions free, potions forbidden.
 //! `gap <n_fights> <true_seeds> <N> <S> <label_budget>`; FIGHTS= / FROM= (eval indices), TAG= (default "gap"),
-//! OUT=<file> one JSON line per job, LINES=<dir> blind default-price lines as oracle scripts (first true seed).
+//! OUT=<file> one JSON line per job, LINES=<dir> blind default-price lines as oracle scripts (first true seed), DONE=<jsonl,...>
+//! jobs already in those OUT files are read back (resume).
 mod common;
 use common::{combat_of, eval_fights, mean_se, replay, write_line};
-use rayon::prelude::*;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::sync::Mutex;
@@ -102,12 +104,25 @@ fn main() {
     let out = std::env::var("OUT").ok().map(|p| Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap())));
     let lines_dir = std::env::var("LINES").ok();
     let t0 = std::time::Instant::now();
-    let done: Vec<Job> = jobs
-        .par_iter()
-        .map(|&(fi, t, arm)| {
+    // DONE=<jsonl,...>: jobs already recorded (runs are deterministic) are read back, not rerun
+    let prior: HashMap<(u64, u64, String), Value> = std::env::var("DONE")
+        .map_or(vec![], |x| x.split(',').filter(|f| !f.is_empty()).map(String::from).collect())
+        .iter()
+        .flat_map(|f| std::fs::read_to_string(f).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>())
+        .map(|v| ((v["fight"].as_u64().unwrap(), v["t"].as_u64().unwrap(), v["arm"].as_str().unwrap().to_string()), v))
+        .collect();
+    let run = |&(fi, t, arm): &(usize, u64, Arm)| -> Job {
             let (idx, per) = &fights[fi];
             let (sj, cx) = &per[t as usize];
             let seed = (*idx as u64) << 16 | t << 8 | 0x5A;
+            if let Some(v) = prior.get(&(*idx as u64, t, format!("{arm:?}"))) {
+                let rd = |x: &Value| (x[0].as_f64().unwrap(), x[1].as_bool().unwrap());
+                let res = match arm {
+                    Arm::Label => (0..3).map(|k| (0..2).map(|m| rd(&v["label"][k][m])).collect()).collect(),
+                    Arm::Pimc { .. } => vec![vec![(v["value"].as_f64().unwrap(), v["win"].as_bool().unwrap())]],
+                };
+                return Job { fi, t, arm, res };
+            }
             let t1 = std::time::Instant::now();
             let (res, rec) = match arm {
                 Arm::Label => {
@@ -152,8 +167,20 @@ fn main() {
                 w.flush().unwrap();
             }
             Job { fi, t, arm, res }
-        })
-        .collect();
+    };
+    // a shared queue, not rayon: its lazily split job ranges left most threads idle behind a few long jobs
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Job>>> = jobs.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|sc| {
+        for _ in 0..std::thread::available_parallelism().map_or(16, |n| n.get()) {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(j) = jobs.get(i) else { break };
+                *slots[i].lock().unwrap() = Some(run(j));
+            });
+        }
+    });
+    let done: Vec<Job> = slots.into_iter().map(|m| m.into_inner().unwrap().expect("job ran")).collect();
     let wall = t0.elapsed().as_secs_f64();
 
     // r[fi][t][arm][price]: arms 0 blind, 1 clairvoyant replanning, 2 label at N x S per run, 3 label at full budget

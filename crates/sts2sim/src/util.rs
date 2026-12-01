@@ -13,7 +13,9 @@ pub fn raise_overflow(bit: u32) {
     if QUIET.with(|q| q.get()) {
         return;
     }
-    if std::env::var("STS2_OVERFLOW_PANIC").is_ok() {
+    // read once: an env lookup takes a process-wide lock, and some fights overflow on most steps
+    static PANIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *PANIC.get_or_init(|| std::env::var("STS2_OVERFLOW_PANIC").is_ok()) {
         panic!("capacity overflow raised (bit {bit})");
     }
     OVERFLOW.with(|c| c.set(c.get() | bit));
