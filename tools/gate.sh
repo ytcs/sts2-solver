@@ -17,6 +17,8 @@ if cargo test --profile fast -q -p sts2sim --features obs_v3 --test observe >/de
 # observation v4 (feature obs_v4: the v3 row + the enemy death block; MAX_POTIONS 9, action space 322)
 check "search v4" "$(cargo run --profile fast -q -p sts2env --features obs_v4 --example searchprof -- data/bench/mix.json 128 8 64 5 32 2>/dev/null | sum)" a2a820418a457660
 check "env v4" "$(cargo run --profile fast -q -p sts2env --features obs_v4 --example envprof -- data/train/eval.json 256 100 600 2>/dev/null | sum)" ffb83ce5a57add99
+# line finders, label runs (potion-subset hook) and a blind / clairvoyant PIMC decision sequence (runs deterministic)
+check "finders" "$(cargo run --profile fast -q -p sts2env --example findsum 2>/dev/null | sum)" 49ce241fa066a300
 if cargo test --profile fast -q -p sts2sim --features obs_v4 --test observe >/dev/null 2>&1; then echo "ok   cargo sts2sim/observe v4"; else echo "FAIL cargo sts2sim/observe v4"; fail=1; fi
 
 for t in "sts2diff regression" "sts2sim observe" "sts2sim rng_golden" "sts2sim sync" "sts2env lookahead_cache"; do

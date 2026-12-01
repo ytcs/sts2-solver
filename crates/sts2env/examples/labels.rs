@@ -176,7 +176,7 @@ fn main() {
                 let o = &q.out;
                 let rec = json!({"fight": fights[r.fi].0, "seed": r.s, "kind": format!("{:?}", r.kind), "steps": q.steps, "end": format!("{:?}", o.end),
                     "hp": o.hp, "max_hp_delta": o.max_hp_delta, "gold_delta": o.gold_delta, "pots_root": o.pots_root, "pots_kept": o.pots_kept,
-                    "cards_held": o.cards_held, "upgrades": o.upgrades, "growth": o.growth, "dummy": o.dummy, "relics": o.relics, "len": q.line.len()});
+                    "cards_held": o.cards_held, "upgrades": o.upgrades, "growth": o.growth, "dummy": o.dummy, "relics": o.relics, "len": q.line.len(), "v": o.price(if r.kind == Kind::Direct { &dp } else { &fp })});
                 writeln!(w, "{rec}").unwrap();
             }
         }
