@@ -96,7 +96,7 @@ impl Combat {
 }
 
 // Recycled snapshot boxes: a `Combat` (~26 KB) is past the Windows low-fragmentation heap, so a fresh box per replayed step
-// serialises every thread on the process heap lock (fights that generate a Stratagem ran up to ~90x slower under 16 threads).
+// serialises every thread on the process heap lock (a fight that generates a Stratagem: x16 threads 3.7x slower per job than pooled).
 thread_local! {
     static REPLAYS: core::cell::RefCell<Vec<Box<Replay>>> = const { core::cell::RefCell::new(Vec::new()) };
     static COMBATS: core::cell::RefCell<Vec<Box<Combat>>> = const { core::cell::RefCell::new(Vec::new()) };
