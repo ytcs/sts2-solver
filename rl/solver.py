@@ -7,14 +7,15 @@ from model import load
 from fastsearch import FastSearch
 
 _M = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models")
-_c = json.load(open(os.path.join(_M, "current.json")))
-DEFAULT_CKPT = os.path.join(_M, _c["policy"])
+_CUR = os.path.join(_M, "current.json")
+DEFAULT_CKPT = os.path.join(_M, json.load(open(_CUR))["policy"]) if os.path.exists(_CUR) else None
 
 
 class Solver:
     def __init__(self, ckpt=DEFAULT_CKPT, M=3, K=8, roots=None, groups=2, threads=None, cover=False):
         if threads:
             torch.set_num_threads(threads)
+        assert ckpt, "no network: models/current.json is absent, pass ckpt"
         self.net = load(ckpt)
         cuda = torch.cuda.is_available() and os.environ.get("STS2_DEVICE", "cpu").startswith("cuda")
         self.fs = FastSearch(self.net, M, K, max_steps=300, roots=roots or (2048 if cuda and torch.cuda.get_device_properties(0).total_memory > 8e9 else 256), groups=groups, amp=cuda, cover=cover)

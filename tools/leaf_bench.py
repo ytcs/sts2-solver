@@ -191,7 +191,8 @@ def cmd_build(a):
     doc = ("Value-head bench at states where an enemy's death hides HP (tools/leaf_bench.py, E102). target: live-search play-outs (Engine.play_on "
            "live=True: M=5 K=32 cover, exact turn, HP cap; act-1/2 bosses win-only with reserve 0.03, final-act bosses linear with reserve 0 (no pair table); "
            "hidden info re-sampled per attempt; lower bounds; E113). check: the value head's P(win) within 2 se of target win (se floored at 1/n).")
-    model = json.load(open(os.path.join(ROOT, "models", "current.json")))["policy"]
+    from solver import DEFAULT_CKPT
+    model = os.path.basename(DEFAULT_CKPT or "")
     json.dump(dict(_doc=doc, model=model, items=list(old.values())), open(a.out, "w"))
 
 
@@ -221,7 +222,7 @@ def main():
     b.add_argument("--only", default="")
     b.add_argument("--out", default=BENCH)
     c = sub.add_parser("check")
-    c.add_argument("--ckpt", default=os.path.join(ROOT, "models", json.load(open(os.path.join(ROOT, "models", "current.json")))["policy"]))
+    c.add_argument("--ckpt", required=True)
     a = ap.parse_args()
     torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))
     {"build": cmd_build, "check": cmd_check}[a.cmd](a)
