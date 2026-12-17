@@ -174,6 +174,18 @@ def make_net(a):
         net = load(a.init).train()
         ck = torch.load(a.init, map_location="cpu", weights_only=False)
         args = ck.get("args", {})
+        if getattr(a, "reset_pot_heads", False) and getattr(net, "entity_goals", False):
+            with torch.no_grad():
+                net.potion_enc[0].weight[:, -1].zero_()
+                net.b_pot[0].weight[:, -1].zero_()
+                net.disc_pot[0].weight[:, -1].zero_()
+                net.pot_keep_head[2].weight.zero_()
+                net.pot_keep_head[2].bias.zero_()
+                w2 = net.b_pot[2].weight[0]
+                neg_idx = (w2 < 0).nonzero().squeeze(1)
+                if len(neg_idx):
+                    net.b_pot[0].weight[neg_idx, -1] = 1.5
+            print("Reset pot_keep_head & initialized negative pot_keep sensitivity on b_pot", flush=True)
         return net, args
     if a.arch == "transformer":
         eg = bool(a.entity_goals)
@@ -559,6 +571,7 @@ def main():
     ap.add_argument("--eval", default=None)
     ap.add_argument("--out", required=True)
     ap.add_argument("--init", default=None)
+    ap.add_argument("--reset-pot-heads", action="store_true", help="reset pot_keep_head and init negative pot_keep prior on b_pot when fine-tuning")
     ap.add_argument("--arch", choices=["transformer", "mlp"], default="transformer")
     ap.add_argument("--entity-goals", action=argparse.BooleanOptionalAction, default=True,
                     help="Phase B entity-attached goals (concave HP curve, per-slot pot_keep, stateful relic tokens)")
