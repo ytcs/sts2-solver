@@ -2380,14 +2380,16 @@ class PredictorBackend:
         return lo + (1 if rng.random() < (x - lo) else 0)
 
     def predict_raw(self, scens: list[dict], sub_goals: dict[str, np.ndarray] | None = None,
-                    rng: np.random.Generator | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+                    rng: np.random.Generator | None = None, fixed_seed: int | None = None,
+                    shuffles_override: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Run batched GPU predictor forward pass on combat scenarios and return averaged `(P, PK, SR, R)` arrays."""
         import torch
         rng = rng or np.random.default_rng(0)
+        sh = self.shuffles if shuffles_override is None else int(shuffles_override)
         starts = sts2.FightStarts(scens)
         n = len(scens)
-        seed0 = int(rng.integers(0, 1 << 30))
-        o_list = [starts.observe(seed0 + s)[0].copy() for s in range(self.shuffles)]
+        seed0 = int(fixed_seed) if fixed_seed is not None else int(rng.integers(0, 1 << 30))
+        o_list = [starts.observe(seed0 + s * 997)[0].copy() for s in range(sh)]
         obs = np.concatenate(o_list, axis=0)
         M = len(obs)
 
@@ -2399,7 +2401,7 @@ class PredictorBackend:
         goals_tiled = None
         if self.is_eg:
             if sub_goals is not None:
-                goals_tiled = {k: np.concatenate([v] * self.shuffles, axis=0) for k, v in sub_goals.items()}
+                goals_tiled = {k: np.concatenate([v] * sh, axis=0) for k, v in sub_goals.items()}
             else:
                 goals_tiled = {
                     "hp_knots": np.broadcast_to(H.DEFAULT_HP_KNOTS, (M, H.HP_KNOTS)).copy(),
@@ -2443,10 +2445,10 @@ class PredictorBackend:
                         P_out[b:b + take] = torch.softmax(ol.float(), 1).cpu().numpy()
 
         return (
-            P_out.reshape(self.shuffles, n, H.NC).mean(0),
-            PK_out.reshape(self.shuffles, n, MAX_POTIONS).mean(0),
-            SR_out.reshape(self.shuffles, n, len(SETUP_RELICS)).mean(0),
-            R_out.reshape(self.shuffles, n, H.N_GLOBAL_W).mean(0),
+            P_out.reshape(sh, n, H.NC).mean(0),
+            PK_out.reshape(sh, n, MAX_POTIONS).mean(0),
+            SR_out.reshape(sh, n, len(SETUP_RELICS)).mean(0),
+            R_out.reshape(sh, n, H.N_GLOBAL_W).mean(0),
         )
 
     @classmethod

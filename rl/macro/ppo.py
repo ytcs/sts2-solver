@@ -184,6 +184,8 @@ def train(a):
     n_workers = a.workers if a.workers >= 0 else (4 if (a.backend == "predictor" and N >= 64) else 0)
     if a.backend != "predictor":
         n_workers = 0
+    elif a.pbrs_coef > 0.0 and n_workers == 0:
+        n_workers = 1
     mp_pool = ParallelMacroPool(N, n_workers, seed=a.seed, character=a.character, progress_mode=a.progress_mode, is_eg=backend.is_eg) if n_workers > 0 else None
     vec = VecMacroEnv(N, backend, seed=a.seed, character=a.character) if mp_pool is None else None
     n_params = sum(p.numel() for p in net_params)
@@ -200,6 +202,39 @@ def train(a):
     b_val = np.empty((T, N), np.float32)
     b_rew = np.empty((T, N), np.float32)
     b_done = np.empty((T, N), np.float32)
+    use_pbrs = (a.pbrs_coef > 0.0) and (a.backend == "predictor")
+    b_phi = np.zeros((T, N), np.float32)
+    deck_phi_cache = np.zeros(N, np.float32)
+    PBRS_PROBES = ((1, 33, "KNOWLEDGE_DEMON_BOSS", 0.35), (2, 50, "AEONGLASS_BOSS", 0.35), (2, 50, "TEST_SUBJECT_BOSS", 0.30))
+
+    def _update_phi_from_meta(meta_by_w: list, active_ws: list[int], idx_arr: np.ndarray) -> np.ndarray:
+        """Compute deterministic zero-leak state potential Phi(s) using cached deck Boss win probs."""
+        changed_g = []
+        probe_scens = []
+        hp_list, gold_list = [], []
+        for w in active_ws:
+            hp_f, g_f, ch = meta_by_w[w]
+            hp_list.append(hp_f)
+            gold_list.append(g_f)
+            off = mp_pool.offsets[w] if mp_pool is not None else 0
+            for _, li, base in ch:
+                changed_g.append(off + li)
+                for act_p, fl_p, enc_p, _ in PBRS_PROBES:
+                    sc = dict(base)
+                    sc["act"] = act_p
+                    sc["total_floor"] = fl_p
+                    sc["encounter"] = enc_p
+                    probe_scens.append(sc)
+        if probe_scens:
+            P_pr, _, _, _ = backend.predict_raw(probe_scens, sub_goals=None, fixed_seed=101, shuffles_override=1)
+            pw = (1.0 - P_pr[:, 0]).reshape(len(changed_g), len(PBRS_PROBES))
+            wts = np.array([w_p for _, _, _, w_p in PBRS_PROBES], np.float32)
+            vals = (pw * wts[None, :]).sum(1)
+            for gi, v in zip(changed_g, vals):
+                deck_phi_cache[gi] = float(v)
+        hp_all = np.concatenate(hp_list, axis=0)
+        g_all = np.concatenate(gold_list, axis=0)
+        return deck_phi_cache[idx_arr] + 0.15 * hp_all + 0.00015 * g_all
 
     def _char_probs():
         if a.character is None and a.balance_chars and all(len(ep_char_wins[c]) >= 20 for c in CHARACTERS):
@@ -245,7 +280,7 @@ def train(a):
 
         # Combat-barrier rollout (parallel across `mp_pool` workers when enabled, else single-process `vec`)
         if mp_pool is not None:
-            w_state = mp_pool.begin_rollout(T)  # list of (dec_idx_w, t_arr_w, b_np_w)
+            w_state = mp_pool.begin_rollout(T, need_phi=use_pbrs)  # list of (dec_idx_w, t_arr_w, b_np_w, phi_meta_w)
             while True:
                 if any(st_w[0] for st_w in w_state):
                     # Concatenate active non-combat batches across all workers for one batched GPU policy pass
@@ -257,6 +292,8 @@ def train(a):
                     idx_arr = np.concatenate([np.asarray(dec_lists[w], np.int64) + mp_pool.offsets[w] for w in active_ws], axis=0)
                     for k, v in b_np.items():
                         buf[k][t_arr, idx_arr] = v
+                    if use_pbrs:
+                        b_phi[t_arr, idx_arr] = _update_phi_from_meta([st_w[3] for st_w in w_state], active_ws, idx_arr)
                     with torch.no_grad():
                         lg, vl = run_net.eval_policy(b_np, dev=DEV, amp=amp)
                         lp = F.log_softmax(lg.float(), dim=-1)
@@ -274,8 +311,8 @@ def train(a):
                         k_w = len(dec_lists[w])
                         acts_by_w[w] = act_np[pos:pos + k_w]
                         pos += k_w
-                    res_map = mp_pool.dec_step(dec_lists, acts_by_w, prog_w, _char_probs())
-                    for w, (recs, next_dec, next_t, next_b) in res_map.items():
+                    res_map = mp_pool.dec_step(dec_lists, acts_by_w, prog_w, _char_probs(), need_phi=use_pbrs)
+                    for w, (recs, next_dec, next_t, next_b, next_phi) in res_map.items():
                         off = mp_pool.offsets[w]
                         for ti, li, r_val, d_f, ep_w, fl, ch in recs:
                             gi = off + li
@@ -286,7 +323,7 @@ def train(a):
                                 ep_floors.append(fl)
                                 if ch in ep_char_wins:
                                     ep_char_wins[ch].append(ep_w)
-                        w_state[w] = (next_dec, next_t, next_b)
+                        w_state[w] = (next_dec, next_t, next_b, next_phi)
                     continue
 
                 # All unfinished envs across all workers are waiting at combat -> resolve in ONE batched GPU wave
@@ -348,9 +385,9 @@ def train(a):
                         c_off += k_c
                     else:
                         payloads.append((active_c, fur_done, None, None, None, None, None))
-                ap_res = mp_pool.combat_apply(payloads, prog_w, _char_probs())
+                ap_res = mp_pool.combat_apply(payloads, prog_w, _char_probs(), need_phi=use_pbrs)
                 any_still_c = False
-                for w, (recs, still_c, next_dec, next_t, next_b) in enumerate(ap_res):
+                for w, (recs, still_c, next_dec, next_t, next_b, next_phi) in enumerate(ap_res):
                     off = mp_pool.offsets[w]
                     for ti, li, r_val, d_f, ep_w, fl, ch in recs:
                         gi = off + li
@@ -363,15 +400,20 @@ def train(a):
                                 ep_char_wins[ch].append(ep_w)
                     if still_c:
                         any_still_c = True
-                        w_state[w] = ([], None, None)
+                        w_state[w] = ([], None, None, None)
                     else:
-                        w_state[w] = (next_dec, next_t, next_b)
+                        w_state[w] = (next_dec, next_t, next_b, next_phi)
                 if any_still_c:
                     # Drain chained Act 3 Boss #1 -> #2 combats before stepping non-combat envs
                     continue
 
             with torch.no_grad():
-                last_np = mp_pool.encode_all()
+                if use_pbrs:
+                    last_np, last_phi_metas = mp_pool.encode_all(need_phi=True)
+                    last_phi = _update_phi_from_meta(last_phi_metas, list(range(n_workers)), np.arange(N, dtype=np.int64))
+                else:
+                    last_np = mp_pool.encode_all(need_phi=False)
+                    last_phi = np.zeros(N, np.float32)
                 _, last_vl = run_net.eval_policy(last_np, dev=DEV, amp=amp)
                 last_val = torch.sigmoid(last_vl.float()).cpu().numpy()
         else:
@@ -454,17 +496,31 @@ def train(a):
                 last_np = encode_run_batch(vec.envs)
                 _, last_vl = run_net.eval_policy(last_np, dev=DEV, amp=amp)
                 last_val = torch.sigmoid(last_vl.float()).cpu().numpy()
+                last_phi = np.zeros(N, np.float32)
 
-        # Undiscounted GAE (gamma=1.0 for pure P(win the run)) + realized run win target for BCE
-        adv = np.empty((T, N), np.float32)
-        gae = np.zeros(N, np.float32)
+        # Undiscounted GAE (gamma=1.0 for pure P(win the run)):
+        # - `ret` trains V_net(s) on pure uncorrupted return (preserving exact V_macro calibration)
+        # - `adv` adds zero-bias Ng et al. (1999) PBRS (w_pbrs * (gamma*Phi(s')*(1-d) - Phi(s))) for instant 1-step SNR!
+        adv_true = np.empty((T, N), np.float32)
+        adv_pol = np.empty((T, N), np.float32)
+        gae_t = np.zeros(N, np.float32)
+        gae_p = np.zeros(N, np.float32)
+        pbrs_w = a.pbrs_coef if use_pbrs else 0.0
         for t in range(T - 1, -1, -1):
             nonterm = 1.0 - b_done[t]
             next_v = last_val if t == T - 1 else b_val[t + 1]
-            delta = b_rew[t] + a.gamma * next_v * nonterm - b_val[t]
-            gae = delta + a.gamma * a.gae_lam * nonterm * gae
-            adv[t] = gae
-        ret = np.clip(adv + b_val, 0.0, 1.0)
+            delta_t = b_rew[t] + a.gamma * next_v * nonterm - b_val[t]
+            gae_t = delta_t + a.gamma * a.gae_lam * nonterm * gae_t
+            adv_true[t] = gae_t
+            if pbrs_w > 0.0:
+                next_phi = last_phi if t == T - 1 else b_phi[t + 1]
+                delta_p = delta_t + pbrs_w * (a.gamma * next_phi * nonterm - b_phi[t])
+                gae_p = delta_p + a.gamma * a.gae_lam * nonterm * gae_p
+                adv_pol[t] = gae_p
+            else:
+                adv_pol[t] = gae_t
+        ret = np.clip(adv_true + b_val, 0.0, 1.0)
+        adv = adv_pol
 
         B_tot = T * N
         flat_b = {k: v.reshape((B_tot,) + v.shape[2:]) for k, v in buf.items()}
@@ -612,6 +668,7 @@ def main():
     ap.add_argument("--progress-coef", type=float, default=0.40, help="cold-start floor/act progress weight (anneals to 0 as win_rate rises)")
     ap.add_argument("--progress-mode", choices=["linear", "convex"], default="convex", help="convex rewards Act 2/3 Boss kills heavily instead of cowardly Act 1/2 floor-farming")
     ap.add_argument("--progress-zero-win", type=float, default=0.25, help="win rate at which progress_coef reaches 0.0 (pure P(win) thereafter)")
+    ap.add_argument("--pbrs-coef", type=float, default=0.0, help="zero-bias Ng et al. (1999) PBRS weight on deterministic Act 2/3 Boss deck potential Phi(s)")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--no-compile", action="store_true", help="disable static-bucket torch.compile on CUDA")
     ap.add_argument("--workers", type=int, default=-1, help="parallel CPU env/encoder workers (-1 = auto 4 for predictor N>=64, 0 = single-process)")

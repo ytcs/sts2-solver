@@ -64,13 +64,51 @@ def _worker_loop(conn, wid: int, n_local: int, seed: int, character: str | None,
     env_t = np.zeros(n_local, np.int32)
     pending_combat = np.zeros(n_local, np.bool_)
     T = 0
+    last_phi_sig: list[Any] = [None] * n_local
 
-    def _encode_dec():
+    def _phi_sig(e: MacroRunEnv):
+        return (
+            e.character,
+            tuple((c.cid, c.upgrade, c.enchant, c.growth) for c in e.deck),
+            tuple(e.relics),
+            tuple(e.potions),
+            e.max_energy,
+            e.max_hp,
+        )
+
+    def _phi_meta_for(idxs: list[int], need_phi: bool):
+        if not need_phi or not idxs:
+            return None
+        hp_fracs = np.empty(len(idxs), np.float32)
+        golds = np.empty(len(idxs), np.float32)
+        changed = []  # (pos_in_idxs, local_i, base_scen_dict)
+        for pos, i in enumerate(idxs):
+            e = envs[i]
+            hp_fracs[pos] = e.hp / max(1.0, float(e.max_hp))
+            golds[pos] = float(min(e.gold, 500))
+            sig = _phi_sig(e)
+            if sig != last_phi_sig[i]:
+                last_phi_sig[i] = sig
+                hp_ref = max(1, int(round(0.90 * e.max_hp)))
+                base = {
+                    "name": "phi", "ascension": 10, "character": e.character,
+                    "hp": hp_ref, "max_hp": int(e.max_hp),
+                    "max_energy": int(e.max_energy), "base_orb_slots": int(e.base_orb_slots),
+                    "max_potion_slots": int(e.max_potion_slots), "gold": int(e.gold),
+                    "seed": "phi-0", "total_floor": 33, "act": 1,
+                    "deck": [c.to_scenario() for c in e.deck[:56]],
+                    "relics": list(e.relics[:40]),
+                    "potions": [{"id": p, "slot": k} for k, p in enumerate(e.potions)],
+                }
+                changed.append((pos, i, base))
+        return (hp_fracs, golds, changed)
+
+    def _encode_dec(need_phi: bool = False):
         dec_idx = [i for i in range(n_local) if env_t[i] < T and not pending_combat[i]]
         if not dec_idx:
-            return dec_idx, None, None
+            return dec_idx, None, None, None
         b_np = encode_run_batch([envs[i] for i in dec_idx])
-        return dec_idx, env_t[dec_idx].copy(), b_np
+        return dec_idx, env_t[dec_idx].copy(), b_np, _phi_meta_for(dec_idx, need_phi)
 
     while True:
         cmd = conn.recv()
@@ -79,11 +117,12 @@ def _worker_loop(conn, wid: int, n_local: int, seed: int, character: str | None,
             break
         elif op == "BEGIN_ROLLOUT":
             T = int(cmd[1])
+            need_phi = bool(cmd[2]) if len(cmd) > 2 else False
             env_t.fill(0)
             pending_combat.fill(False)
-            conn.send(_encode_dec())
+            conn.send(_encode_dec(need_phi))
         elif op == "DEC_STEP":
-            _, dec_idx, acts_np, prog_w, char_probs = cmd
+            _, dec_idx, acts_np, prog_w, char_probs, need_phi = cmd
             recs = []  # (ti, local_i, rew, done_f, ep_win_or_None, floor, char)
             for pos, i in enumerate(dec_idx):
                 e = envs[i]
@@ -100,8 +139,8 @@ def _worker_loop(conn, wid: int, n_local: int, seed: int, character: str | None,
                 else:
                     recs.append((ti, i, 0.0, 0.0, None, 0, ""))
                     env_t[i] = ti + 1
-            next_dec, next_t, next_b = _encode_dec()
-            conn.send((recs, next_dec, next_t, next_b))
+            next_dec, next_t, next_b, next_phi = _encode_dec(need_phi)
+            conn.send((recs, next_dec, next_t, next_b, next_phi))
         elif op == "COMBAT_PREP":
             _, need_shadow = cmd
             c_idx = [i for i in range(n_local) if pending_combat[i]]
@@ -123,7 +162,7 @@ def _worker_loop(conn, wid: int, n_local: int, seed: int, character: str | None,
             sh_pack = build_shadow_queries(c_envs) if (need_shadow and c_envs) else None
             conn.send((active_c, fur_done, scens, sh_pack))
         elif op == "COMBAT_APPLY":
-            _, active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w, prog_w, char_probs = cmd
+            _, active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w, prog_w, char_probs, need_phi = cmd
             recs = []
             still_c = False
             for i in fur_done:
@@ -156,12 +195,13 @@ def _worker_loop(conn, wid: int, n_local: int, seed: int, character: str | None,
                     pending_combat[i] = False
                     env_t[i] = ti + 1
             if still_c:
-                conn.send((recs, True, [], None, None))
+                conn.send((recs, True, [], None, None, None))
             else:
-                next_dec, next_t, next_b = _encode_dec()
-                conn.send((recs, False, next_dec, next_t, next_b))
+                next_dec, next_t, next_b, next_phi = _encode_dec(need_phi)
+                conn.send((recs, False, next_dec, next_t, next_b, next_phi))
         elif op == "ENCODE_ALL":
-            conn.send(encode_run_batch(envs))
+            need_phi = bool(cmd[1]) if len(cmd) > 1 else False
+            conn.send((encode_run_batch(envs), _phi_meta_for(list(range(n_local)), need_phi)))
 
 
 class ParallelMacroPool:
@@ -191,23 +231,27 @@ class ParallelMacroPool:
             self.conns.append(parent_c)
             self.procs.append(p)
 
-    def encode_all(self) -> dict[str, np.ndarray]:
+    def encode_all(self, need_phi: bool = False):
         for c in self.conns:
-            c.send(("ENCODE_ALL",))
-        parts = [c.recv() for c in self.conns]
+            c.send(("ENCODE_ALL", need_phi))
+        res = [c.recv() for c in self.conns]
+        parts = [r[0] for r in res]
         keys = parts[0].keys()
-        return {k: np.concatenate([p[k] for p in parts], axis=0) for k in keys}
+        b_all = {k: np.concatenate([p[k] for p in parts], axis=0) for k in keys}
+        if not need_phi:
+            return b_all
+        return b_all, [r[1] for r in res]
 
-    def begin_rollout(self, T: int):
+    def begin_rollout(self, T: int, need_phi: bool = False):
         for c in self.conns:
-            c.send(("BEGIN_ROLLOUT", T))
+            c.send(("BEGIN_ROLLOUT", T, need_phi))
         return [c.recv() for c in self.conns]
 
-    def dec_step(self, dec_lists: list[list[int]], acts_by_w: list[np.ndarray], prog_w: float, char_probs):
+    def dec_step(self, dec_lists: list[list[int]], acts_by_w: list[np.ndarray], prog_w: float, char_probs, need_phi: bool = False):
         active_w = []
         for w, (c, dl, acts_w) in enumerate(zip(self.conns, dec_lists, acts_by_w)):
             if dl:
-                c.send(("DEC_STEP", dl, acts_w, prog_w, char_probs))
+                c.send(("DEC_STEP", dl, acts_w, prog_w, char_probs, need_phi))
                 active_w.append(w)
         out: dict[int, Any] = {}
         for w in active_w:
@@ -219,9 +263,9 @@ class ParallelMacroPool:
             c.send(("COMBAT_PREP", need_shadow))
         return [c.recv() for c in self.conns]
 
-    def combat_apply(self, payloads: list[tuple], prog_w: float, char_probs):
+    def combat_apply(self, payloads: list[tuple], prog_w: float, char_probs, need_phi: bool = False):
         for c, (active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w) in zip(self.conns, payloads):
-            c.send(("COMBAT_APPLY", active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w, prog_w, char_probs))
+            c.send(("COMBAT_APPLY", active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w, prog_w, char_probs, need_phi))
         return [c.recv() for c in self.conns]
 
     def close(self):
