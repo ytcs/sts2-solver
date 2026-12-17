@@ -120,14 +120,18 @@ def train(a):
         backend = PredictorBackend(cnet, device=DEV, shuffles=a.shuffles) if a.backend == "predictor" else RealCombatBackend(cnet, device=DEV)
 
     if a.init:
-        net = load_macro(a.init, dev=DEV).train()
+        net = load_macro(a.init, dev=DEV, force_map_ctx=a.map_ctx).train()
         ck = torch.load(a.init, map_location="cpu", weights_only=False)
-        net_args = ck.get("args", {})
+        net_args = dict(ck.get("args", {}))
+        if a.map_ctx:
+            net_args["map_ctx"] = True
     else:
         net = MacroNet(
-            d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult, static_feats=a.static_feats,
+            d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
+            static_feats=a.static_feats, map_ctx=a.map_ctx,
         ).to(DEV)
-        net_args = dict(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult, static_feats=a.static_feats)
+        net_args = dict(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
+                        static_feats=a.static_feats, map_ctx=a.map_ctx)
         if a.init_emb_from_combat and a.combat_ckpt:
             net.init_from_combat(a.combat_ckpt)
             print(f"Initialized MacroNet embeddings from combat checkpoint: {a.combat_ckpt}", flush=True)
@@ -319,6 +323,7 @@ def main():
     ap.add_argument("--nhead", type=int, default=4)
     ap.add_argument("--ffn-mult", type=int, default=2)
     ap.add_argument("--static-feats", action="store_true", help="include static catalog card/relic features in MacroNet")
+    ap.add_argument("--map-ctx", action="store_true", help="condition MapDAGEncoder on run state (HP/gold/relics/deck/boss)")
     ap.add_argument("--init-emb-from-combat", action="store_true", help="initialize MacroNet card/relic/potion embeddings from --combat-ckpt")
     ap.add_argument("--envs", type=int, default=128)
     ap.add_argument("--horizon", type=int, default=64)

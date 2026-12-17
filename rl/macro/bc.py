@@ -62,6 +62,7 @@ def main():
     ap.add_argument("--nhead", type=int, default=6)
     ap.add_argument("--ffn-mult", type=int, default=2)
     ap.add_argument("--static-feats", action="store_true")
+    ap.add_argument("--map-ctx", action="store_true", help="condition MapDAGEncoder on run state (HP/gold/relics/deck/boss)")
     ap.add_argument("--epochs", type=int, default=15)
     ap.add_argument("--mb", type=int, default=512)
     ap.add_argument("--lr", type=float, default=4e-4)
@@ -101,13 +102,17 @@ def main():
     val_idx, tr_idx = perm_all[:n_val], perm_all[n_val:]
 
     if a.init:
-        net = load_macro(a.init, dev=DEV).train()
-        net_args = torch.load(a.init, map_location="cpu", weights_only=False).get("args", {})
+        net = load_macro(a.init, dev=DEV, force_map_ctx=a.map_ctx).train()
+        net_args = dict(torch.load(a.init, map_location="cpu", weights_only=False).get("args", {}))
+        if a.map_ctx:
+            net_args["map_ctx"] = True
     else:
         net = MacroNet(
-            d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult, static_feats=a.static_feats,
+            d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
+            static_feats=a.static_feats, map_ctx=a.map_ctx,
         ).to(DEV)
-        net_args = dict(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult, static_feats=a.static_feats)
+        net_args = dict(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
+                        static_feats=a.static_feats, map_ctx=a.map_ctx)
         if a.combat_ckpt:
             net.init_from_combat(a.combat_ckpt)
             print(f"Initialized MacroNet v2 embeddings from {a.combat_ckpt}", flush=True)

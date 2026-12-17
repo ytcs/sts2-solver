@@ -266,27 +266,41 @@ class MapDAGEncoder(nn.Module):
     (Ancient), capturing joint room counts, ordering (e.g. Shop -> Elite -> Rest), and bailout fork structure.
     """
 
-    def __init__(self, d: int):
+    def __init__(self, d: int, map_ctx: bool = False):
         super().__init__()
         d_m = max(32, d // 2)
         self.d_m = d_m
+        self.map_ctx = bool(map_ctx)
         self.room_emb = nn.Embedding(len(ROOM_TYPES) + 1, d_m, padding_idx=0)
         self.row_emb = nn.Embedding(MAX_MAP_ROWS, d_m)
         self.col_emb = nn.Embedding(MAP_COLS, d_m)
+        if self.map_ctx:
+            self.ctx_gate = nn.Linear(d, d_m)
+            self.ctx_proj = nn.Linear(d, d_m)
+            nn.init.zeros_(self.ctx_gate.weight)
+            nn.init.zeros_(self.ctx_gate.bias)
+            nn.init.zeros_(self.ctx_proj.weight)
+            nn.init.zeros_(self.ctx_proj.bias)
         self.dag_upd = mlp(3 * d_m + 3, 2 * d_m, d_m)
         self.row0_upd = mlp(3 * d_m, 2 * d_m, d_m)
         self.out_proj = nn.Linear(d_m, d)
 
-    def forward(self, map_room: torch.Tensor, map_edges: torch.Tensor, map_cur: torch.Tensor) -> torch.Tensor:
-        # map_room: (B, 16, 7), map_edges: (B, 16, 7, 3), map_cur: (B, 2) -> returns (B, 16, 7, d)
+    def forward(self, map_room: torch.Tensor, map_edges: torch.Tensor, map_cur: torch.Tensor,
+                ctx: torch.Tensor | None = None) -> torch.Tensor:
+        # map_room: (B, 16, 7), map_edges: (B, 16, 7, 3), map_cur: (B, 2), ctx: (B, d) -> returns (B, 16, 7, d)
         dev = map_room.device
         rows_idx = torch.arange(MAX_MAP_ROWS, device=dev)
         # Relative distance from current row so embeddings generalize across floors
         rel_r = (rows_idx[None, :] - map_cur[:, 0:1]).clamp(0, MAX_MAP_ROWS - 1)  # (B, 16)
         cols_idx = torch.arange(MAP_COLS, device=dev)
         act = (map_room > 0)
+        room_h = self.room_emb(map_room)
+        if self.map_ctx and ctx is not None:
+            scale = 1.0 + 0.5 * torch.tanh(self.ctx_gate(ctx))[:, None, None, :]
+            shift = self.ctx_proj(ctx)[:, None, None, :]
+            room_h = room_h * scale + shift
         h0 = (
-            self.room_emb(map_room)
+            room_h
             + self.row_emb(rel_r).unsqueeze(2)
             + self.col_emb(cols_idx)[None, None, :, :]
         ) * act.float().unsqueeze(-1)
@@ -325,10 +339,12 @@ class MapDAGEncoder(nn.Module):
 class MacroNet(nn.Module):
     """Entity-token Transformer + lossless Act Map-DAG encoder for A10 macro (`pi_macro`, `V_macro`)."""
 
-    def __init__(self, d: int = 128, e: int = 32, layers: int = 4, nhead: int = 4, ffn_mult: int = 2, static_feats: bool = False):
+    def __init__(self, d: int = 128, e: int = 32, layers: int = 4, nhead: int = 4, ffn_mult: int = 2,
+                 static_feats: bool = False, map_ctx: bool = False):
         super().__init__()
         self.d, self.e, self.layers, self.nhead, self.ffn_mult = d, e, layers, nhead, ffn_mult
         self.static_feats = bool(static_feats)
+        self.map_ctx = bool(map_ctx)
         nm = sts2.names()
         self.card_emb = nn.Embedding(len(nm["card"]) + 1, e, padding_idx=0)
         self.upg_emb = nn.Embedding(4, 8)
@@ -353,7 +369,7 @@ class MacroNet(nn.Module):
         self.deck_enc = mlp(e + 8 + 8 + 2 + cf_d, d, d)
         self.rel_enc = mlp(e + 1 + rf_d, d, d)
         self.pot_enc = mlp(e, d, d)
-        self.map_enc = MapDAGEncoder(d)
+        self.map_enc = MapDAGEncoder(d, map_ctx=self.map_ctx)
         self.elig_ev_enc = mlp(N_EVENTS, d, d)
         self.opt_enc = mlp(16 + e + 8 + e + e + 16 + 6 + cf_d + rf_d, 2 * d, d)
 
@@ -408,15 +424,12 @@ class MacroNet(nn.Module):
         tw = self.tok_type.weight
         b_idx = torch.arange(B, device=dev)
 
-        # Bottom-up Act map DAG embeddings: (B, 16, 7, d)
-        h_map = self.map_enc(batch["map_room"], batch["map_edges"], batch["map_cur"])
-        h_cur = h_map[b_idx, batch["map_cur"][:, 0], batch["map_cur"][:, 1]]  # (B, d)
-
         g_in = batch["glob"]
         if state_only:
             g_in = g_in.clone()
             g_in[:, 13] = 0.0  # screen-invariant state value V_macro(state)
-        g_t = (self.glob_enc(torch.cat([g_in, self.char_emb(batch["char_id"]), self.act_emb(batch["act_id"])], -1)) + h_cur + tw[0]).unsqueeze(1)
+        g_base = self.glob_enc(torch.cat([g_in, self.char_emb(batch["char_id"]), self.act_emb(batch["act_id"])], -1))
+
         b_p = batch["boss_id"] > 0
         b_t = self.boss_enc(self.boss_emb(batch["boss_id"])) + tw[1]
 
@@ -443,6 +456,17 @@ class MacroNet(nn.Module):
 
         p_p = batch["pot_id"] > 0
         p_t = self.pot_enc(self.pot_emb(batch["pot_id"])) + tw[5]
+
+        # Bottom-up Act map DAG embeddings: (B, 16, 7, d), optionally conditioned on run state (HP/gold/relics/deck/boss)
+        ctx = None
+        if self.map_ctx:
+            d_m = (d_t * d_p.float().unsqueeze(-1)).sum(1) / d_p.float().sum(1, keepdim=True).clamp(min=1.0)
+            r_m = (r_t * r_p.float().unsqueeze(-1)).sum(1) / r_p.float().sum(1, keepdim=True).clamp(min=1.0)
+            b_m = (b_t * b_p.float().unsqueeze(-1)).sum(1) / b_p.float().sum(1, keepdim=True).clamp(min=1.0)
+            ctx = g_base + 0.5 * d_m + 0.5 * r_m + 0.5 * b_m
+        h_map = self.map_enc(batch["map_room"], batch["map_edges"], batch["map_cur"], ctx=ctx)
+        h_cur = h_map[b_idx, batch["map_cur"][:, 0], batch["map_cur"][:, 1]]  # (B, d)
+        g_t = (g_base + h_cur + tw[0]).unsqueeze(1)
 
         m_p = batch["map_tok_mask"]
         mrc = batch["map_tok_rc"]
@@ -493,13 +517,20 @@ def to_device(batch_np: dict[str, np.ndarray], dev=DEV) -> dict[str, torch.Tenso
     return {k: torch.from_numpy(v).to(dev, non_blocking=True) for k, v in batch_np.items()}
 
 
-def load_macro(path: str, dev=DEV) -> MacroNet:
+def load_macro(path: str, dev=DEV, force_map_ctx: bool = False) -> MacroNet:
     ck = torch.load(path, map_location="cpu", weights_only=False)
     a = ck.get("args", {})
+    use_ctx = bool(a.get("map_ctx", False)) or bool(force_map_ctx)
     net = MacroNet(
         d=int(a.get("d", 128)), e=int(a.get("e", 32)), layers=int(a.get("layers", 4)),
         nhead=int(a.get("nhead", 4)), ffn_mult=int(a.get("ffn_mult", 2)),
         static_feats=bool(a.get("static_feats", False)),
+        map_ctx=use_ctx,
     )
-    net.load_state_dict(ck["net"], strict=True)
+    if force_map_ctx and not bool(a.get("map_ctx", False)):
+        miss, unexp = net.load_state_dict(ck["net"], strict=False)
+        bad = [k for k in miss if not k.startswith(("map_enc.ctx_gate.", "map_enc.ctx_proj."))]
+        assert not bad and not unexp, f"unexpected keys: miss={bad}, unexp={unexp}"
+    else:
+        net.load_state_dict(ck["net"], strict=True)
     return net.to(dev).eval()
