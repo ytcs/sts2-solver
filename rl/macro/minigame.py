@@ -251,25 +251,29 @@ def solve_crystal_sphere(
             if it.kind == "RELIC":
                 relic_item = it
 
+        # Cells occupied by any already-visible item (items are strictly non-overlapping!)
+        vis_occupied = np.zeros((GRID, GRID), dtype=np.bool_)
+        for it in vis:
+            vis_occupied[it.x:it.x + it.w, it.y:it.y + it.h] = True
+        free_hidden = hidden & (~vis_occupied)
+
         # Compute exact posterior heatmaps for unrevealed Relic (if feasible!) and unrevealed Doubt Curse
         relic_possible = ("RELIC" not in vis_kinds) and (K >= 5) and (vals.get("RELIC", 0.0) > 0.25)
         relic_pos_masks: list[np.ndarray] = []
         if relic_possible:
             for rx, ry in RELIC_PLACEMENTS:
-                if hidden[rx:rx + 4, ry:ry + 4].all():
+                if free_hidden[rx:rx + 4, ry:ry + 4].all():
                     m = np.zeros((GRID, GRID), dtype=np.bool_)
                     m[rx:rx + 4, ry:ry + 4] = True
                     relic_pos_masks.append(m)
 
         curse_unseen = ("CURSE_DOUBT" not in vis_kinds)
-        curse_box_masks: list[np.ndarray] = []
+        n_curse_boxes = 0
         if curse_unseen:
             for cx, cy in BOX2_PLACEMENTS:
-                if hidden[cx:cx + 2, cy:cy + 2].all():
-                    m = np.zeros((GRID, GRID), dtype=np.bool_)
-                    m[cx:cx + 2, cy:cy + 2] = True
-                    curse_box_masks.append(m)
-        n_curse_boxes = max(1, len(curse_box_masks))
+                if free_hidden[cx:cx + 2, cy:cy + 2].all():
+                    n_curse_boxes += 1
+        n_curse_boxes = max(1, n_curse_boxes)
 
         # Expected value per unseen hidden cell from unrevealed positive items (rough Bayesian density)
         n_hidden = max(1, int(hidden.sum()))
@@ -292,39 +296,54 @@ def solve_crystal_sphere(
 
         # Exact 2-probe hitting-set theorem for the 4x4 Relic in 6-click mode (PaymentPlan):
         # {(4, 4), (6, 6)} is the unique (up to diagonal symmetry) 2-probe pair hitting 40/40 valid 4x4 placements
-        # while guaranteeing <= 4 remaining clicks to finish the Relic (mean 4.30 total clicks, 100% Relic rate!).
-        if relic_possible and K == 6 and not vis_kinds and not avoid_curse_strict:
+        # while guaranteeing <= 3 remaining inside-footprint clicks to finish (mean 4.30 clicks, ~3.84% blind Doubt).
+        worth_probe = (vals.get("RELIC", 0.0) + 0.04 * curse_v) > 0.0
+        if relic_possible and K == 6 and not vis_kinds and worth_probe and hidden[4, 4]:
             game.click("big", 4, 4)
             continue
-        if relic_possible and K == 5 and len(relic_pos_masks) > 0:
+        if relic_possible and K == 5 and len(relic_pos_masks) > 0 and hidden[6, 6]:
             # Check if (6, 6) covers 100% of remaining Relic placements (holds whenever click 1 was (4, 4))
             if all((rm & BIG_MASKS[6, 6]).any() for rm in relic_pos_masks):
-                # Only skip (6, 6) if avoid_curse_strict and (6, 6) would complete a KNOWN curse
                 would_curse = (known_curse is not None) and (
                     not (hidden & ~BIG_MASKS[6, 6])[known_curse.x:known_curse.x + 2, known_curse.y:known_curse.y + 2].any()
                 )
                 if not (avoid_curse_strict and would_curse):
                     game.click("big", 6, 6)
                     continue
+        # 3-click UncoverFuture: center (5, 5) has lowest excluded-volume Doubt risk (3.00%) and max EV.
+        if K == 3 and not vis_kinds and hidden[5, 5] and (0.35 + 0.03 * curse_v) > 0.0:
+            game.click("big", 5, 5)
+            continue
 
-        # Score every candidate (tool, x, y) action
+        # Score every live-UI-legal candidate (tool, x, y) action (NCrystalSphereCell.cs disables cleared cells)
         best_score = -1e9
-        best_act = ("big", 5, 5)
+        best_act: tuple[str, int, int] | None = None
 
-        # Evaluate all Big (3x3) centers on the board and all Small (1x1) on hidden cells of partial items (plus safe waste cell)
         cands: list[tuple[str, int, int]] = []
-        for x in range(1, GRID - 1):
-            for y in range(1, GRID - 1):
-                if (BIG_MASKS[x, y] & hidden).any():
-                    cands.append(("big", x, y))
-        # Always allow Small on any hidden cell of a partially revealed positive item, plus one empty/cleared cell to safely burn a click if avoiding curse!
+        hxs, hys = np.nonzero(hidden)
+        for hx, hy in zip(hxs.tolist(), hys.tolist()):
+            cands.append(("big", hx, hy))
+        # Allow Small (1x1) on any hidden cell of a partially revealed positive item, plus one safe hidden cell
+        # outside any known Doubt (0% Doubt completion risk, 5/97 chance of 10g Small Gold).
+        small_seen: set[tuple[int, int]] = set()
         for it, rem_mask, mc, v in partial:
             if v > 0:
                 rxs, rys = np.nonzero(rem_mask)
                 for px, py in zip(rxs.tolist(), rys.tolist()):
-                    cands.append(("small", px, py))
-        # Safe pass/burn cell (already cleared corner (0,0) does nothing! Game allows clicking cleared cells? Wait: let's check ClearCell line 297: YES! Clicking cleared cell decrements DivinationCount and reveals nothing!)
-        cands.append(("small", 0, 0))
+                    if (px, py) not in small_seen:
+                        small_seen.add((px, py))
+                        cands.append(("small", px, py))
+        for hx, hy in zip(hxs.tolist(), hys.tolist()):
+            if (hx, hy) in small_seen:
+                continue
+            if known_curse is not None and (
+                known_curse.x <= hx < known_curse.x + 2 and known_curse.y <= hy < known_curse.y + 2
+            ):
+                continue
+            cands.append(("small", hx, hy))
+            break
+        if not cands and len(hxs) > 0:
+            cands.append(("small", int(hxs[0]), int(hys[0])))
 
         for tool, x, y in cands:
             stamp = BIG_MASKS[x, y] if tool == "big" else None
@@ -383,13 +402,14 @@ def solve_crystal_sphere(
                 score += vals["RELIC"] * 0.85 * hit_frac
 
             # 3. Risk of accidentally completing an UNSEEN 2x2 Doubt Curse inside a single 3x3 Big click!
+            # Only boxes inside `free_hidden` (excluding already-visible disjoint items like the 4x4 Relic)
+            # can hold an unseen Doubt! Thus Big clicks centered inside the 4x4 Relic have enclosed == 0.
             if curse_unseen and tool == "big" and n_new >= 4:
-                # Count how many valid unseen 2x2 Curse placements lie ENTIRELY inside `cleared`!
-                # A 3x3 fully covers up to 4 distinct 2x2 boxes!
+                cleared_free = cleared & free_hidden
                 enclosed = 0
                 for cx in range(max(0, x - 1), min(GRID - 1, x + 1)):
                     for cy in range(max(0, y - 1), min(GRID - 1, y + 1)):
-                        if cleared[cx:cx + 2, cy:cy + 2].all():
+                        if cleared_free[cx:cx + 2, cy:cy + 2].all():
                             enclosed += 1
                 if enclosed > 0:
                     p_curse_complete = enclosed / n_curse_boxes
