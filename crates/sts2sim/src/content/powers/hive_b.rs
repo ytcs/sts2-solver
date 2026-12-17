@@ -119,8 +119,8 @@ listener!(TaintedPower {
         }
         Dec::int(cx.my_amount(me) as i64)
     }
-    fn after_side_turn_end(&self, cx: &mut Combat, me: Me, side: Side) {
-        if side == Side::Enemy {
+    fn before_side_turn_start(&self, cx: &mut Combat, me: Me, side: Side) {
+        if cx.is_turn_participant(side, me.owner) {
             cx.remove_power(me.owner, me.idx);
         }
     }

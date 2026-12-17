@@ -222,24 +222,65 @@ impl Combat {
         }
     }
 
-    /// `MelodyCmd.PlayedThisTurn(player, tag)` (`tag::WAH`, `CHO` or `KI`): a started play this turn carried it.
+    /// `MelodyCmd.LoseAll(player)`: records `MelodiesLost` and clears the current-melody cache.
+    pub fn lose_all_melodies(&mut self) {
+        self.hist_push(HKind::MelodiesLost, PLAYER, NO, 0, NO, 0, 0, 0, 0);
+        self.hist.melody_started_this_turn = 0;
+    }
+
+    /// `MelodyCmd.Walk(player, stopAt)` over this turn's `CardPlayStarted` and `MelodiesLost` entries in order.
+    /// Returns `(held_tags, resets, reached_play)`.
+    pub fn melody_walk(&self, stop_at: Option<u16>) -> (u16, u16, bool) {
+        let count = self.hist_this_turn_iter().count();
+        let in_ring = (self.hist_log.n as usize).min(crate::engine::HIST_CAP);
+        let skip = in_ring - count;
+        let mut held = 0u16;
+        let mut resets = 0u16;
+        for e in self.hist_log.iter().skip(skip) {
+            if e.kind == HKind::MelodiesLost && e.actor == PLAYER {
+                held = 0;
+                resets += 1;
+            } else if e.kind == HKind::CardPlayStarted && e.actor == PLAYER {
+                if let Some(ser) = stop_at {
+                    if e.val as u16 == ser {
+                        return (held, resets, true);
+                    }
+                }
+                held |= self.card_def(e.card).tags & tag::MELODY;
+            }
+        }
+        (held, resets, false)
+    }
+
+    /// `MelodyCmd.HasMelody(player, tag)` (`tag::WAH`, `CHO` or `KI`): held since turn start or the last `LoseAll`.
     pub fn melody_played_this_turn(&self, t: u16) -> bool {
         debug_assert!(t == tag::WAH || t == tag::CHO || t == tag::KI, "not a song tag");
         self.hist.melody_started_this_turn & t != 0
     }
 
-    /// `MelodyCmd.MelodiesThisTurn`: distinct song tags among this turn's started plays.
+    /// `MelodyCmd.MelodyCount(player)`: distinct song tags currently held this turn.
     pub fn melodies_this_turn(&self) -> i32 {
         (self.hist.melody_started_this_turn & tag::MELODY).count_ones() as i32
     }
 
-    /// `MelodyCmd.IsFirstPlayThisTurn(cardPlay, tag)`: `play` is this turn's first started play with the tag.
-    pub fn melody_is_first_play_this_turn(&self, play: &CardPlay, t: u16) -> bool {
+    /// `MelodyCmd.IsFirstPlayOfMelody(cardPlay, tag)`.
+    pub fn melody_is_first_play(&self, play: &CardPlay, t: u16) -> bool {
         debug_assert!(t == tag::WAH || t == tag::CHO || t == tag::KI, "not a song tag");
-        self.hist_this_turn_iter()
-            .filter(|e| e.kind == HKind::CardPlayStarted && self.card_def(e.card).tags & t != 0)
-            .last()
-            .is_some_and(|e| e.val as u16 == play.serial)
+        let (held, _, reached) = self.melody_walk(Some(play.serial));
+        reached && self.card_def(play.card).tags & t != 0 && held & t == 0
+    }
+
+    /// `MelodyCmd.AllMelodiesCompletion(cardPlay)`: completion index (reset count) once `play` started, or `None`.
+    pub fn all_melodies_completion_for_play(&self, play: &CardPlay) -> Option<u16> {
+        let (held, resets, reached) = self.melody_walk(Some(play.serial));
+        let tags = if reached { held | (self.card_def(play.card).tags & tag::MELODY) } else { held };
+        (tags == tag::MELODY).then_some(resets)
+    }
+
+    /// `MelodyCmd.AllMelodiesCompletion(player)`: completion index for the currently held melodies, or `None`.
+    pub fn all_melodies_completion(&self) -> Option<u16> {
+        let (held, resets, _) = self.melody_walk(None);
+        (held == tag::MELODY).then_some(resets)
     }
 
     /// `CombatCardSelection.NextItem(TarotCards.All.Where(IsAllowedInRun))` (all 22 are allowed single-player).

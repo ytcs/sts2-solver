@@ -397,7 +397,7 @@ listener!(Thrash {
             None => {
                 let d = crate::content::card_def(cx.cards[other as usize].id);
                 if d.vars.iter().any(|v| v.kind == VarKind::Damage) || !d.vars.iter().any(|v| v.kind == VarKind::OstyDamage) {
-                    cx.card_damage_dec(other)
+                    cx.card_damage_dec(other) + Dec::int((cx.card_var_extra(other, VarKind::Damage) + cx.card_damage_counter(other)) as i64)
                 } else {
                     Dec::int(cx.card_var(other, VarKind::OstyDamage) as i64)
                 }

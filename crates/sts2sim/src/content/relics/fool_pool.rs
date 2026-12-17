@@ -8,8 +8,6 @@ use crate::state::*;
 use crate::types::*;
 use crate::util::ArrayVec;
 
-const TRIGGERED_THIS_TURN: u8 = 1;
-
 fn self_power(cx: &mut Combat, id: u16, n: i32) {
     cx.apply_power(id, PLAYER, Dec::int(n as i64), PLAYER, NO);
 }
@@ -41,18 +39,29 @@ listener!(BizarreLamp {
     }
 });
 
-// `_triggeredThisTurn` (not saved) = flags bit.
+// `_triggeredCompletions` (not saved) = aux bitmask (one bit per reset index).
 listener!(ConductorsBaton {
     fn before_side_turn_start(&self, cx: &mut Combat, me: Me, side: Side) {
         if side == Side::Player {
-            cx.rel_mut(me).flags &= !TRIGGERED_THIS_TURN;
+            cx.rel_mut(me).aux = 0;
         }
     }
-    fn after_card_played(&self, cx: &mut Combat, me: Me, _play: &CardPlay) {
-        if cx.in_progress && cx.rel(me).flags & TRIGGERED_THIS_TURN == 0 && cx.melodies_this_turn() >= 3 {
-            cx.rel_mut(me).flags |= TRIGGERED_THIS_TURN;
-            cx.apply_power(ids::power::CONDUCTORS_BATON_POWER, PLAYER, Dec::ONE, PLAYER, NO);
+    fn after_card_played(&self, cx: &mut Combat, me: Me, play: &CardPlay) {
+        if !cx.in_progress {
+            return;
         }
+        let Some(r) = cx.all_melodies_completion_for_play(play) else { return };
+        if r >= 32 {
+            crate::util::raise_overflow(ov::COUNTER as u32);
+            return;
+        }
+        let bit = 1u32 << r;
+        let m = cx.rel(me).aux as u32;
+        if m & bit != 0 {
+            return;
+        }
+        cx.rel_mut(me).aux = (m | bit) as i32;
+        cx.apply_power(ids::power::CONDUCTORS_BATON_POWER, PLAYER, Dec::ONE, PLAYER, NO);
     }
 });
 

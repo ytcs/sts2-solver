@@ -439,6 +439,9 @@ mod gremlin_merc {
         buff(cx, ids::power::THIEVERY_POWER, 20, me);
     }
     pub fn steal(cx: &mut Combat, me: Cid) {
+        if cx.cr(me).is_dead() {
+            return;
+        }
         let uids: crate::util::ArrayVec<u16, MAX_POWERS> = {
             let mut v = crate::util::ArrayVec::new();
             for p in cx.cr(me).powers.iter() {

@@ -26,8 +26,9 @@ pub enum HKind {
     StarsModified,
     Summoned,
     ArrowShot,
+    MelodiesLost,
 }
-pub const HKIND_COUNT: usize = 18;
+pub const HKIND_COUNT: usize = 19;
 
 impl HKind {
     #[inline(always)]

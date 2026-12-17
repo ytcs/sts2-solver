@@ -129,7 +129,6 @@ listener!(Defy {
 
 listener!(Fear {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
-        attack(cx, p, Targeting::Single(p.target));
         let v = cx.card_power_var(p.card, ids::power::VULNERABLE_POWER);
         cx.apply_power(ids::power::VULNERABLE_POWER, p.target, Dec::int(v as i64), PLAYER, p.card);
         Flow::Done
@@ -221,9 +220,10 @@ listener!(SculptingStrike {
         match phase {
             0 => {
                 attack(cx, p, Targeting::Single(p.target));
-                match cx.ask_hand(ids::card::SCULPTING_STRIKE, 1, 1, |cx, c| cx.card_keywords_local(c) & kw::ETHEREAL == 0) {
+                let n = cx.card_var(p.card, VarKind::Cards).max(0) as u8;
+                match cx.ask_hand(ids::card::SCULPTING_STRIKE, n, n, |cx, c| cx.card_keywords_local(c) & kw::ETHEREAL == 0) {
                     Ask::Resolved(cards) => {
-                        if let Some(c) = cards.first() {
+                        for &c in cards.iter() {
                             cx.apply_keyword(c, kw::ETHEREAL);
                         }
                         Flow::Done
@@ -232,7 +232,8 @@ listener!(SculptingStrike {
                 }
             }
             _ => {
-                if let Some(c) = cx.choice.cards.first() {
+                let chosen = cx.choice.cards;
+                for &c in chosen.iter() {
                     cx.apply_keyword(c, kw::ETHEREAL);
                 }
                 Flow::Done

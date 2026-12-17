@@ -185,6 +185,9 @@ fn can_fabricate(cx: &Combat, _me: Cid) -> bool {
 }
 
 fn spawn_bot(cx: &mut Combat, me: Cid, options: [u16; 2]) {
+    if cx.cr(me).is_dead() {
+        return;
+    }
     let last = cx.cr(me).monster.vars[0];
     let mut items = [0u16; 2];
     let mut n = 0usize;

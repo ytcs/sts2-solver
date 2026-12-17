@@ -1,6 +1,6 @@
 // Powers applied by The Fool's arrow cards.
 use crate::dec::Dec;
-use crate::engine::Attack;
+use crate::engine::{Attack, Targeting};
 use crate::hooks::*;
 use crate::ids;
 use crate::listener;
@@ -94,32 +94,33 @@ listener!(ArcheryPower {
     }
 });
 
-// aux = `triggeredThisTurn`.
 listener!(YahPower {
     fn after_arrow_dislodged(&self, cx: &mut Combat, me: Me, _target: Cid, _power_uid: u16, _arrow: u8, _source: CardIdx) {
-        if me.owner != PLAYER || cx.my_aux(me) != 0 {
+        if me.owner != PLAYER {
             return;
         }
-        cx.set_power_aux(me.owner, me.idx, 1);
         let n = amount(cx, &me);
         cx.gain_energy(n);
     }
-    fn before_side_turn_start(&self, cx: &mut Combat, me: Me, side: Side) {
-        if cx.cr(me.owner).side == side {
-            cx.set_power_aux(me.owner, me.idx, 0);
-        }
-    }
 });
 
+// aux = claimed attack (card + 1, 0x8000 sourceless), as `commandToModify`.
 listener!(DislikeYouPower {
+    fn before_attack(&self, cx: &mut Combat, me: Me, attack: &Attack) {
+        if !powered_arrow(attack.props) || !matches!(attack.targeting, Targeting::Single(t) if t == me.owner) || cx.my_aux(me) != 0 {
+            return;
+        }
+        cx.set_power_aux(me.owner, me.idx, claim_of(attack.card));
+    }
     fn modify_damage_multiplicative(&self, cx: &Combat, me: Me, q: &DmgQ) -> Dec {
         if q.target != me.owner || !powered_arrow(q.props) {
             return Dec::ONE;
         }
         percent_bonus(cx, &me)
     }
-    fn after_side_turn_end(&self, cx: &mut Combat, me: Me, side: Side) {
-        if side == Side::Player {
+    fn after_attack(&self, cx: &mut Combat, me: Me, attack: &Attack) {
+        let x = cx.my_aux(me);
+        if x != 0 && matches!(attack.targeting, Targeting::Single(t) if t == me.owner) && claim_of(attack.card) == x {
             cx.remove_power(me.owner, me.idx);
         }
     }

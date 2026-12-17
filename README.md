@@ -1,5 +1,5 @@
 # STS2 combat solver
-Slay the Spire 2 (v0.114.0, A10) combat: a Rust simulator checked against the game's own code, batched search, and a blind combat network trained by expert iteration. Spec `SPEC.md`, plan and live state `docs/plan.md`.
+Slay the Spire 2 (v0.115.0, A10) combat: a Rust simulator checked against the game's own code, batched search, and a blind combat network trained by expert iteration. Spec `SPEC.md`, plan and live state `docs/plan.md`.
 
 ## Setup
 ```bash
@@ -10,7 +10,7 @@ uv pip install triton-windows --python .venv/Scripts/python.exe   # torch.compil
 VIRTUAL_ENV=$PWD/.venv .venv/Scripts/maturin develop --release -m crates/sts2py/Cargo.toml --features obs_v4
 export STS2_DEVICE=cuda
 ```
-Oracle (the real game's code headless; .NET 9, Steam app 2868840 installed): `dotnet build -c Release oracle/combat` (`oracle/combat/README.md`). No valid network until the v0.114 retrain (`docs/plan.md`).
+Oracle (the real game's code headless; .NET 9, Steam app 2868840 installed): `dotnet build -c Release oracle/combat` (`oracle/combat/README.md`). No valid network until the v0.115 retrain (`docs/plan.md`).
 
 ## Accuracy
 - Gate: `bash tools/gate.sh` passes for any simulator/search/env change (search + env checksums, oracle regression traces, RNG goldens, information contract, sync, look-ahead cache exactness). A deliberate behaviour change updates its checksum in the same commit.

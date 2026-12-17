@@ -29,8 +29,7 @@ listener!(SuckPower {
             let end = (at + sz as usize).min(cx.attack_results.len());
             let group = &cx.attack_results.as_slice()[at..end];
             at += sz as usize;
-            let pet_hit = group.iter().any(|r| cx.cr(r.receiver).is_pet);
-            if group.iter().any(|r| r.unblocked > 0 && !(pet_hit && r.receiver == PLAYER)) {
+            if group.iter().any(|r| r.unblocked > 0 && !cx.cr(r.receiver).is_pet) {
                 n += 1;
             }
         }

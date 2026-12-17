@@ -200,8 +200,11 @@ listener!(Growth {
 
 listener!(HarmonicShield {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
-        let b = crate::engine::calc_extra_with(cx, p.card, cx.melodies_this_turn());
-        cx.gain_block(PLAYER, b, ValueProp::MOVE, p.card);
+        let gains = crate::engine::calc_extra_with(cx, p.card, cx.melodies_this_turn()).trunc();
+        let b = cx.card_var(p.card, VarKind::Block);
+        for _ in 0..gains {
+            cx.gain_block(PLAYER, Dec::int(b as i64), ValueProp::MOVE, p.card);
+        }
         Flow::Done
     }
     fn calculated_value(&self, cx: &Combat, card: CardIdx, _target: Cid) -> Option<Dec> {
@@ -272,13 +275,14 @@ listener!(MythicForm {
 });
 
 listener!(Optimism {
-    fn on_play(&self, cx: &mut Combat, _p: &CardPlay, _phase: u8) -> Flow {
+    fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
         let list = sadness_in_hand(cx);
         for &c in list.iter() {
             cx.exhaust_card(c, false);
         }
         if !list.is_empty() {
-            cx.draw_cards(list.len() as i32, false);
+            let per = cx.card_var(p.card, VarKind::Cards);
+            cx.draw_cards(list.len() as i32 * per, false);
         }
         Flow::Done
     }

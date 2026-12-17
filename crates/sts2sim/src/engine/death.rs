@@ -83,7 +83,7 @@ impl Combat {
                 self.remove_creature_from_combat_defer(c, defer);
             }
             let is_primary = self.is_primary_enemy(c);
-            if !defer {
+            if !defer || self.cr(c).is_alive() {
                 let removed = self.remove_all_powers_after_death(c);
                 for p in removed.iter() {
                     let me = Me { kind: Kind::Power, owner: c, idx: p.uid, id: p.id, amount: p.amount };

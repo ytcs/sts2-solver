@@ -193,6 +193,7 @@ listener!(RainShot {
             hit_sizes.push(first.len() as u8);
             cx.remove_power_by_id(PLAYER, ids::power::AIM_POWER);
             cx.remove_power_by_id(PLAYER, ids::power::QUIETUS_POWER);
+            cx.remove_power_by_id(target, ids::power::DISLIKE_YOU_POWER);
             if let Some(r) = first.first() {
                 let mut others: ArrayVec<Cid, MAX_CREATURES> = ArrayVec::new();
                 for &e in cx.enemies.iter() {

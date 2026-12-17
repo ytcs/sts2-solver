@@ -302,8 +302,7 @@ listener!(SongPath {
 
 listener!(Tune {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
-        let n = cx.card_var(p.card, VarKind::Cards);
-        apply_self(cx, p, ids::power::TUNE_POWER, n);
+        apply_power_var(cx, p, ids::power::TUNE_POWER);
         Flow::Done
     }
 });
@@ -364,9 +363,9 @@ listener!(RhythmStrike {
 
 listener!(SteadyCadence {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
-        attack_single(cx, p, 1);
         let n = crate::engine::calc_extra_with(cx, p.card, cx.melodies_this_turn()).trunc();
         cx.draw_cards(n, false);
+        cx.lose_all_melodies();
         Flow::Done
     }
     fn calculated_value(&self, cx: &Combat, card: CardIdx, _target: Cid) -> Option<Dec> {

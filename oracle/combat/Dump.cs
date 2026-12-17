@@ -241,9 +241,9 @@ public static class Dump
             {
                 o["melody"] = new JsonObject
                 {
-                    ["wah"] = MegaCrit.Sts2.Core.Commands.MelodyCmd.PlayedWahThisTurn(player),
-                    ["cho"] = MegaCrit.Sts2.Core.Commands.MelodyCmd.PlayedChoThisTurn(player),
-                    ["ki"] = MegaCrit.Sts2.Core.Commands.MelodyCmd.PlayedKiThisTurn(player),
+                    ["wah"] = MegaCrit.Sts2.Core.Commands.MelodyCmd.HasWahMelody(player),
+                    ["cho"] = MegaCrit.Sts2.Core.Commands.MelodyCmd.HasChoMelody(player),
+                    ["ki"] = MegaCrit.Sts2.Core.Commands.MelodyCmd.HasKiMelody(player),
                 };
             }
             catch { }

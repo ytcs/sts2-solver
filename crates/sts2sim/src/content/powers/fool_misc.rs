@@ -1,5 +1,5 @@
 use crate::dec::Dec;
-use crate::engine::RunResult;
+use crate::engine::{Attack, RunResult};
 use crate::hooks::*;
 use crate::ids;
 use crate::listener;
@@ -107,13 +107,57 @@ listener!(MythicFormPower {
     }
 });
 
-// aux = the Show Off card + 1 (`ShowOffInstance`, 0 = none).
+const SHOW_OFF_CMD: i32 = 1 << 16;
+
+// aux = (show_off_card + 1) | ((shot_source + 1) << 8) | SHOW_OFF_CMD.
 listener!(ShowOffPower {
-    fn after_death(&self, cx: &mut Combat, me: Me, creature: Cid, _was_removal_prevented: bool) {
-        if cx.my_power(me).is_none() || cx.cr(creature).side == cx.cr(me.owner).side || !cx.all_powers_trigger_fatal(creature) {
+    fn after_arrow_shot(&self, cx: &mut Combat, me: Me, arrow: u8, source: CardIdx) {
+        if me.owner != PLAYER || arrow == NO || source == NO {
             return;
         }
-        let card = aux(cx, &me);
+        let x = aux(cx, &me);
+        if (x >> 8) & 0xFF != 0 {
+            return;
+        }
+        cx.set_power_aux(me.owner, me.idx, x | (((source as i32) + 1) << 8));
+    }
+    fn before_attack(&self, cx: &mut Combat, me: Me, attack: &Attack) {
+        if attack.dealer != me.owner {
+            return;
+        }
+        let x = aux(cx, &me);
+        let shot_src = (x >> 8) & 0xFF;
+        if shot_src == 0 || x & SHOW_OFF_CMD != 0 {
+            return;
+        }
+        if attack.card == NO || attack.card as i32 + 1 != shot_src {
+            return;
+        }
+        cx.set_power_aux(me.owner, me.idx, x | SHOW_OFF_CMD);
+    }
+    fn after_death(&self, cx: &mut Combat, me: Me, creature: Cid, was_removal_prevented: bool) {
+        let x = aux(cx, &me);
+        let shot_src = (x >> 8) & 0xFF;
+        if x & SHOW_OFF_CMD == 0 || shot_src == 0 || cx.dmg_card == NO || cx.dmg_card as i32 + 1 != shot_src {
+            return;
+        }
+        if cx.cr(creature).side == cx.cr(me.owner).side || was_removal_prevented {
+            return;
+        }
+        if cx.has_power(creature, ids::power::ILLUSION_POWER) {
+            return;
+        }
+        let counts = cx.cr(creature).powers.iter().all(|p| {
+            p.id == ids::power::MINION_POWER || {
+                let pme = Me { kind: Kind::Power, owner: creature, idx: p.uid, id: p.id, amount: p.amount };
+                crate::content::listener(&pme).should_owner_death_trigger_fatal(cx, pme)
+            }
+        });
+        if !counts {
+            return;
+        }
+        let card = x & 0xFF;
+        cx.set_power_aux(me.owner, me.idx, card);
         if card > 0 {
             let a = amount(cx, &me);
             let k = &mut cx.cards[(card - 1) as usize];
@@ -121,8 +165,17 @@ listener!(ShowOffPower {
         }
         cx.remove_power(me.owner, me.idx);
     }
-    fn after_side_turn_end(&self, cx: &mut Combat, me: Me, side: Side) {
-        if cx.cr(me.owner).side == side {
+    fn after_attack(&self, cx: &mut Combat, me: Me, attack: &Attack) {
+        let x = aux(cx, &me);
+        let shot_src = (x >> 8) & 0xFF;
+        if x & SHOW_OFF_CMD != 0 && attack.dealer == me.owner && attack.card != NO && attack.card as i32 + 1 == shot_src {
+            cx.remove_power(me.owner, me.idx);
+        }
+    }
+    fn after_card_played(&self, cx: &mut Combat, me: Me, play: &CardPlay) {
+        let x = aux(cx, &me);
+        let shot_src = (x >> 8) & 0xFF;
+        if shot_src != 0 && play.card as i32 + 1 == shot_src {
             cx.remove_power(me.owner, me.idx);
         }
     }

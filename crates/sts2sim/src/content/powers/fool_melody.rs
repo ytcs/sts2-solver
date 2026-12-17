@@ -9,21 +9,30 @@ fn amount(cx: &Combat, me: &Me) -> i32 {
     cx.my_amount(me)
 }
 
-/// `MotifPower` / `LostLutePower`: song tags of `play` for which it is this turn's only started play with the tag
-/// (`CardPlaysStarted.Count(...) == 1`).
+/// `MotifPower` / `LostLutePower`: song tags of `play` gained by this play (`MelodyCmd.IsFirstPlayOfMelody`).
 fn newly_started_melodies(cx: &Combat, play: &CardPlay) -> i32 {
     let tags = cx.card_def(play.card).tags;
     let mut n = 0;
     for t in [tag::WAH, tag::CHO, tag::KI] {
-        if tags & t != 0 && cx.plays_this_turn(|e| e.actor == PLAYER && cx.card_def(e.card).tags & t != 0) == 1 {
+        if tags & t != 0 && cx.melody_is_first_play(play, t) {
             n += 1;
         }
     }
     n
 }
 
-fn all_melodies_this_turn(cx: &Combat) -> bool {
-    cx.melody_played_this_turn(tag::CHO) && cx.melody_played_this_turn(tag::WAH) && cx.melody_played_this_turn(tag::KI)
+fn claim_completion(mask: &mut i32, r: u16) -> bool {
+    if r >= 32 {
+        crate::util::raise_overflow(ov::COUNTER as u32);
+        return false;
+    }
+    let bit = 1u32 << r;
+    let m = *mask as u32;
+    if m & bit != 0 {
+        return false;
+    }
+    *mask = (m | bit) as i32;
+    true
 }
 
 listener!(MotifPower {
@@ -54,7 +63,7 @@ listener!(LostLutePower {
 
 listener!(SongPathPower {
     fn after_card_played(&self, cx: &mut Combat, me: Me, play: &CardPlay) {
-        if me.owner == PLAYER && cx.card_def(play.card).tags & tag::CHO != 0 && cx.melody_is_first_play_this_turn(play, tag::CHO) {
+        if me.owner == PLAYER && cx.card_def(play.card).tags & tag::CHO != 0 && cx.melody_is_first_play(play, tag::CHO) {
             let a = amount(cx, &me);
             cx.gain_block(me.owner, Dec::int(a as i64), ValueProp::UNPOWERED, NO);
         }
@@ -63,38 +72,31 @@ listener!(SongPathPower {
 
 listener!(ViolentChordPower {
     fn after_card_played(&self, cx: &mut Combat, me: Me, play: &CardPlay) {
-        if me.owner == PLAYER && cx.card_def(play.card).tags & tag::WAH != 0 && cx.melody_is_first_play_this_turn(play, tag::WAH) {
+        if me.owner == PLAYER && cx.card_def(play.card).tags & tag::WAH != 0 && cx.melody_is_first_play(play, tag::WAH) {
             let a = amount(cx, &me);
-            let targets = cx.hittable_enemies();
-            cx.damage(targets.as_slice(), Dec::int(a as i64), ValueProp::UNPOWERED, me.owner, NO);
+            if let Some(t) = cx.random_hittable_enemy() {
+                cx.damage(&[t], Dec::int(a as i64), ValueProp::UNPOWERED, me.owner, NO);
+            }
         }
     }
 });
 
 listener!(TunePower {
     fn after_card_played(&self, cx: &mut Combat, me: Me, play: &CardPlay) {
-        if me.owner != PLAYER || cx.card_def(play.card).tags & tag::KI == 0 || !cx.melody_is_first_play_this_turn(play, tag::KI) {
-            return;
-        }
-        let mut list: crate::util::ArrayVec<CardIdx, MAX_HAND> = crate::util::ArrayVec::new();
-        for &c in cx.player.hand.iter() {
-            if cx.is_upgradable(c) {
-                list.push(c);
-            }
-        }
-        cx.unstable_shuffle_cards(list.as_mut_slice(), RngStream::CombatCardSelection);
-        let n = (amount(cx, &me).max(0) as usize).min(list.len());
-        for &c in list.as_slice().iter().take(n) {
-            cx.upgrade_in_combat(c);
+        if me.owner == PLAYER && cx.card_def(play.card).tags & tag::KI != 0 && cx.melody_is_first_play(play, tag::KI) {
+            let a = amount(cx, &me);
+            cx.apply_power(ids::power::AIM_POWER, me.owner, Dec::int(a as i64), me.owner, NO);
         }
     }
 });
 
-// aux = `_proccdThisTurn`.
+// aux = `paidCompletions` bitmask (one bit per reset index).
 listener!(LullabyPower {
     fn after_applied(&self, cx: &mut Combat, me: Me) {
-        if all_melodies_this_turn(cx) {
-            cx.set_power_aux(me.owner, me.idx, 1);
+        if let Some(r) = cx.all_melodies_completion() {
+            let mut m = cx.my_aux(me);
+            claim_completion(&mut m, r);
+            cx.set_power_aux(me.owner, me.idx, m);
         }
     }
     fn before_side_turn_start(&self, cx: &mut Combat, me: Me, side: Side) {
@@ -102,11 +104,16 @@ listener!(LullabyPower {
             cx.set_power_aux(me.owner, me.idx, 0);
         }
     }
-    fn after_card_played(&self, cx: &mut Combat, me: Me, _play: &CardPlay) {
-        if me.owner != PLAYER || !cx.in_progress || cx.my_aux(me) != 0 || !all_melodies_this_turn(cx) {
+    fn after_card_played(&self, cx: &mut Combat, me: Me, play: &CardPlay) {
+        if me.owner != PLAYER || !cx.in_progress {
             return;
         }
-        cx.set_power_aux(me.owner, me.idx, 1);
+        let Some(r) = cx.all_melodies_completion_for_play(play) else { return };
+        let mut m = cx.my_aux(me);
+        if !claim_completion(&mut m, r) {
+            return;
+        }
+        cx.set_power_aux(me.owner, me.idx, m);
         let a = amount(cx, &me);
         cx.gain_block(me.owner, Dec::int(a as i64), ValueProp::UNPOWERED, NO);
     }
@@ -162,11 +169,6 @@ listener!(KiVersePower {
     }
     fn after_modifying_card_play_count(&self, cx: &mut Combat, me: Me, _card: CardIdx) {
         cx.decrement_power(me.owner, me.idx);
-    }
-    fn after_side_turn_end(&self, cx: &mut Combat, me: Me, side: Side) {
-        if cx.is_turn_participant(side, me.owner) {
-            cx.remove_power(me.owner, me.idx);
-        }
     }
 });
 

@@ -18,14 +18,14 @@ Found while porting the game bit-exactly (v0.111.0; not re-checked on v0.113.1).
 **Simulator:** returns the last positive-weight branch (`crates/sts2sim/src/engine/monster.rs`).
 
 ## 3. Turn loop dies: Entropy transforms while the combat is ending
-**Effect:** `Log.Error` "turn loop died while its combat is in progress"; the fight is stuck until the room is restarted. Seen on v0.114.0.
+**Effect:** `Log.Error` "turn loop died while its combat is in progress"; the fight is stuck until the room is restarted. Seen on v0.114.0 (still present on v0.115.0).
 **Reproduce (verified in the oracle):** Defect, Entropy 2+ and Smokestack active, the last enemy at <= Smokestack's damage with no block, a Status in hand at turn start. At Entropy's prompt pick the Status first, then any card: the Status transforms into a Status, `AfterCardGeneratedForCombat` fires Smokestack, the enemy dies, and the second `TransformToRandom` throws. Status second: no crash. Fuzz scenario: Defect vs TEST_SUBJECT_BOSS, round 20 (`tools/fuzz_gen_mix.py --seed w2act2 --act 2 --fool-w 40`, scenario 2987).
 **Cause:** `CardCmd.Transform(IEnumerable<CardTransformation>, ...)` returns an empty array when `CombatManager.IsEnding`; `TransformToRandom` calls `.First()` on it and throws `InvalidOperationException`.
 **Fix:** `FirstOrDefault()` in `TransformToRandom` (callers already handle a missing result), or stop Entropy's loop once the combat is ending.
 **Simulator:** an Entropy transform while ending trips the loop guard: scored as a loss, like 1.
 
 ## 4. Gold share counts monster types, not creatures (latent)
-**Effect:** a monster room's gold reward after an escape is scaled by `1 - escaped creatures / distinct monster types spawned`; the doc comment says "fraction of spawned enemies that were defeated". Two of one type with one escaping pays 0; one escapee among three creatures of two types pays 1/2 instead of 2/3. No v0.114.0 encounter hits it (escapers: Thieving Hopper alone; Fat Gremlin under the Gremlin Merc override; Battleworn Dummy is an event).
+**Effect:** a monster room's gold reward after an escape is scaled by `1 - escaped creatures / distinct monster types spawned`; the doc comment says "fraction of spawned enemies that were defeated". Two of one type with one escaping pays 0; one escapee among three creatures of two types pays 1/2 instead of 2/3. No v0.115.0 encounter hits it (escapers: Thieving Hopper alone; Fat Gremlin under the Gremlin Merc override; Battleworn Dummy is an event).
 **Cause:** `EncounterModel.OnCreatureSpawned` adds `creature.Monster.CanonicalInstance` once per model (`SpawnedEnemies`), `CalculateGoldProportion` divides `CombatState.EscapedCreatures.Count` by it.
 **Fix:** count spawned creatures.
 **Simulator:** ported as the game does (`Combat::gold_share`).
