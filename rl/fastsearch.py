@@ -305,7 +305,9 @@ class FastSearch:
         self.threads = threads or max(2, available_cpus() - 1)
         self.stats = {}
         self.cuda = DEV.type == "cuda"
-        self.compile = self.cuda
+        # Pure CUDA graphs already eliminate Python launch overhead with ~2.8s warmup (vs ~5-12min Inductor
+        # dynamic=True SymPy stall on Blackwell); allow explicit opt-in via STS2_FS_COMPILE=1.
+        self.compile = self.cuda and os.environ.get("STS2_FS_COMPILE", "0") == "1"
         self.record = record
         self.dist = bool(getattr(net, "heads", False))
         self.val_w = NC if self.dist else 1
