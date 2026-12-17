@@ -102,7 +102,7 @@
 \thispagestyle{plain}
 \begin{center}
   {\LARGE\bfseries\sffamily\color{NavyBlue} Optimal Play in the Crystal Sphere Minigame}\\[5pt]
-  {\normalsize\sffamily\color{SlateGray} Exact Combinatorics, Curse Geometry, and Monte Carlo Benchmarks for Slay the Spire 2 (v0.115.0)}
+  {\normalsize\sffamily\color{SlateGray} Slay the Spire 2 (v0.115.0)}
 \end{center}
 \vspace{2pt}
 \noindent\rule{\textwidth}{0.8pt}
@@ -110,15 +110,17 @@
 
 \noindent\textbf{Summary.}
 The Crystal Sphere event offers either three divinations for 51--99 gold (\emph{Uncover Future}) or six divinations for the \emph{Debt} curse (\emph{Payment Plan}).
-Four results govern optimal play on the 97-cell octagon.
-First, uncovering the $4\times 4$ Relic in three clicks is impossible by the Pigeonhole Principle.
-Second, the diagonal pair \{\coord{E5}, \coord{G7}\} and its reflection \{\coord{E7}, \coord{G5}\} are the unique two-probe pairs hitting all 40 valid Relic placements.
-That pair finishes the Relic in a mean of 4.30 clicks (worst case 5) and leaves at least one spare click on every board.
-Third, any Big ($3\times 3$) click touching a $4\times 4$ Relic clears one of its four corners.
-The remaining hidden cells always clear in three Big clicks centered inside the Relic's footprint, where no click encloses an unseen $2\times 2$ Doubt curse.
-Fourth, sequential item placement pushes the $2\times 2$ Doubt curse away from the center toward the outer rim.
-That repulsion cuts first-click Doubt risk at \coord{F6} and \coord{E5} from the uniform estimate of 5.26\% down to 3.00\%--3.08\%.
-Across 5,000 paired boards under live UI rules, 2-Probe Safe achieves 99.90\% Relic recovery with 4.00\% Doubt risk (net EV 1.653), while 2-Probe Greedy reaches 100.00\% Relic recovery with 13.26\% Doubt risk (net EV 1.691).
+Whenever a shop removal is reachable or the deck tolerates a curse, take \emph{Payment Plan}, which is worth $1.22$ utility units more than \emph{Uncover Future} (Section~\ref{sec:mc}).
+With six clicks, open with a Big click on \coord{E5} and, if it misses the Relic, a second on \coord{G7}.
+This diagonal pair and its reflection \{\coord{E7}, \coord{G5}\} are the unique two-probe pairs hitting all 40 valid Relic placements.
+Any Big ($3\times 3$) click touching a $4\times 4$ Relic clears one of its four corners.
+The Relic's remaining hidden cells always clear in three Big clicks centered inside its footprint, where no click encloses an unseen $2\times 2$ Doubt curse.
+The \{\coord{E5}, \coord{G7}\} pair therefore finishes the Relic in a mean of 4.30 clicks (worst case 5) and leaves at least one spare click on every board.
+With three clicks, uncovering the Relic is impossible by the Pigeonhole Principle, so open at \coord{F6} and collect the smaller items.
+Sequential item placement pushes the $2\times 2$ Doubt curse away from the center toward the outer rim.
+This outward push cuts first-click Doubt risk at \coord{F6} and \coord{E5} from the uniform estimate of 5.26\% down to 3.00\%--3.08\%.
+Across 5,000 paired boards, 2-Probe Safe achieves 99.90\% Relic recovery with 4.00\% Doubt risk (net EV 1.653); it never fires a blind Big click while Doubt is unseen.
+2-Probe Greedy reaches 100.00\% Relic recovery with 13.26\% Doubt risk (net EV 1.691).
 
 % ============================================================================
 \section{Board Geometry and Game Rules}
@@ -140,15 +142,16 @@ For players who count from 1, $\oxy{x+1}{y+1}$ adds 1 to each index; thus the bo
 Before items are placed, the game clears every cell within Manhattan distance 2 of the four outer corners $\zxy{0}{0}$, $\zxy{10}{0}$, $\zxy{10}{10}$, and $\zxy{0}{10}$.
 Each corner removes a 6-cell triangle, clearing $4 \times 6 = 24$ cells and leaving $121 - 24 = 97$ hidden cells arranged in a symmetric octagon (Figure~\ref{fig:board}).
 The game then places 15 non-overlapping rectangular items sequentially, sampling each item's top-left corner uniformly over all valid remaining positions inside the 97 hidden cells.
-Table~\ref{tab:items} lists all 15 items in exact placement order.
+Table~\ref{tab:items} lists all 15 items in placement order.
 Together they occupy 51 of the 97 hidden cells (52.58\%), leaving 46 empty hidden cells.
 If a placement fails, the generator retries up to 10 times.
 Across 50,000 simulated boards, single-attempt placement failed 0 times (0.000\%).
 Because the Relic is placed first on the empty octagon, its distribution is uniform over all 40 valid positions.
+A strategy's net expected value (net EV) sums the utility weights $v$ of Table~\ref{tab:items} over the items it completes.
 
 \begin{table}[htbp]
 \centering
-\caption{All 15 Crystal Sphere items in exact sequential placement order, with dimensions (width $w \times$ height $h$), empty-octagon valid placements, default solver utility weight $v$, and total occupied cells.}
+\caption{All 15 Crystal Sphere items in placement order, with dimensions (width $w \times$ height $h$), empty-octagon valid placements, default utility weight $v$, and total occupied cells.}
 \label{tab:items}
 \small
 \begin{tabular}{@{}clccccc@{}}
@@ -175,16 +178,12 @@ On each click, the player may switch freely between two tools:
   \item \textbf{Big} (default): clears the $3\times 3$ square centered on the clicked cell (clipped to grid bounds).
   \item \textbf{Small}: clears only the single clicked $1\times 1$ cell.
 \end{itemize}
-The moment any single cell of an item is cleared, its sprite becomes visible beneath the fog, revealing the item's identity and full rectangular footprint immediately.
+The moment any single cell of an item is cleared, its sprite becomes visible beneath the fog and shows the item's identity and full rectangular footprint.
 An item's reward is granted, or the \emph{Doubt} curse is added to the deck, if and only if every cell of its footprint is cleared by the end of the minigame.
 
-\begin{warnbox}{Core Engine vs.\ Live UI Rule on Cleared Cells}
-In the core minigame logic, clicking an already-cleared cell consumes one divination and reveals nothing.
-In the live game UI, every cleared cell disables mouse and focus input (\texttt{MouseFilter = Ignore}), so human players can only center a Big or Small click on a \textbf{currently hidden} cell.
-All proofs and Monte Carlo benchmarks in Sections~\ref{sec:sixclick}--\ref{sec:mc} verify this hidden-cell constraint directly.
-To burn a click safely in the UI with zero Doubt risk, switch to \textbf{Small} ($1\times 1$) and click any hidden cell outside a known Doubt.
-A single Small click cannot complete an unseen $2\times 2$ Doubt, and it retains a $5/97$ base rate per empty cell to uncover 10g Small Gold.
-\end{warnbox}
+Cleared cells cannot be clicked, so every Big or Small click is centered on a cell that is still hidden.
+To spend a click with zero Doubt risk, switch to \textbf{Small} ($1\times 1$) and click any hidden cell outside a known Doubt.
+A single Small click cannot complete an unseen $2\times 2$ Doubt, and each empty cell still has a $5/97$ chance of uncovering 10g Small Gold.
 
 \begin{figure}[t]
 \centering
@@ -310,54 +309,12 @@ A single Small click cannot complete an unseen $2\times 2$ Doubt, and it retains
 \label{fig:board}
 \end{figure}
 
-% ============================================================================
-\section{Impossibility in Three Clicks}
-\label{sec:threeclick}
-% ============================================================================
-
-Players entering via \emph{Uncover Future} receive $K = 3$ clicks.
-Before allocating those clicks, one structural fact removes the $4\times 4$ Relic from consideration.
-
-\begin{theorem}[Three-Click Relic Impossibility]
-\label{thm:impossible}
-Under \emph{Uncover Future} ($K = 3$ divinations), the probability of completing the $4\times 4$ Relic is identically $0$.
-\end{theorem}
-
-\begin{proof}
-Let the $4\times 4$ Relic occupy $[x_0, x_0+3] \times [y_0, y_0+3]$.
-Its four corner cells are
-\begin{equation}
-\label{eq:corners}
-C = \bigl\{(x_0, y_0),\; (x_0+3, y_0),\; (x_0, y_0+3),\; (x_0+3, y_0+3)\bigr\}.
-\end{equation}
-Any two distinct corners $u, v \in C$ satisfy $\|u - v\|_\infty = \max(|u_x - v_x|, |u_y - v_y|) = 3$.
-By contrast, a Big ($3\times 3$) stamp centered at $(c_x, c_y)$ clears $S(c_x, c_y) = [c_x-1, c_x+1] \times [c_y-1, c_y+1]$, which has $L_\infty$ diameter
-\begin{equation}
-\label{eq:diam}
-\max_{p, q \in S(c_x, c_y)} \|p - q\|_\infty = 2 < 3.
-\end{equation}
-A Small ($1\times 1$) stamp has diameter $0 < 3$.
-Hence each click covers at most one corner in $C$ (Figure~\ref{fig:board}b).
-By the Pigeonhole Principle, clearing all four corners requires at least four clicks, so three clicks leave at least one corner hidden on every board.
-\end{proof}
-
-Whenever a click in 3-click mode exposes part of the $4\times 4$ Relic, spend zero additional clicks on the Relic.
-Target $2\times 2$ rewards (Rare Card, Rare Potion, Uncommon Card, Common Card), $1\times 3$ Common Potions, and Gold instead.
-Because the $4\times 4$ Relic cannot overlap Doubt, locating the Relic early still provides safety information by eliminating 16 cells from Doubt's possible positions.
-
-% ============================================================================
-\section{Guaranteed Relic Recovery in Six Clicks}
-\label{sec:sixclick}
-% ============================================================================
-
-Under \emph{Payment Plan} ($K = 6$), the player has two extra clicks beyond the four-click lower bound of Theorem~\ref{thm:impossible}.
-Securing the Relic on 100\% of boards depends on two facts: how many valid $4\times 4$ placements exist, and how many remaining clicks are needed once a Big probe touches the Relic.
-
 \subsection{The 40 Relic Placements}
+\label{sec:placements}
 
 On an unconstrained $11\times 11$ grid, a $4\times 4$ square has $8 \times 8 = 64$ top-left corners $(x_0, y_0) \in \{0,\dots,7\}^2$.
 A placement $[x_0, x_0+3] \times [y_0, y_0+3]$ fits inside the 97-cell octagon iff none of its four corners falls in the 24 pre-cleared corner triangles.
-Because the top-left corner $(x_0, y_0)$ is closest to $(0,0)$, it clears the top-left triangle iff $x_0 + y_0 \ge 3$.
+Because the top-left corner $(x_0, y_0)$ is closest to $(0,0)$, the placement avoids the top-left triangle iff $x_0 + y_0 \ge 3$.
 Applying the symmetric inequality to all four corners removes four 6-cell corner triangles from $\{0,\dots,7\}^2$:
 \begin{equation}
 \label{eq:relic_count}
@@ -365,115 +322,7 @@ Applying the symmetric inequality to all four corners removes four 6-cell corner
 \end{equation}
 The 40 valid top-left corners in $\mathcal{R}$ form a smaller octagon inside $\{0,\dots,7\}^2$ (2 cells in rows $y_0=0,7$; 4 in $y_0=1,6$; 6 in $y_0=2,5$; and 8 in $y_0=3,4$).
 Summing indicator masks across $\mathcal{R}$ gives the cell-coverage heatmap in Figure~\ref{fig:center_vs_opt}b.
-The central cross of five cells (\coord{F6} and its four orthogonal neighbors) each belongs to $16/40$ (40\%) of all Relic placements, while outer bevel cells belong to as few as $1/40$ (2.5\%).
-
-\subsection{Automatic Corner Hit Lemma}
-
-One might expect that barely grazing a $4\times 4$ Relic with a single Big click leaves four hidden corners and still requires four more clicks.
-The grid geometry rules that out.
-
-\begin{lemma}[Automatic Corner Hit]
-\label{lem:corner}
-Every Big ($3\times 3$) click that intersects a $4\times 4$ Relic covers \emph{exactly one} of the Relic's four corners, reducing the remaining finishing work to exactly $3$ Big clicks.
-\end{lemma}
-
-\begin{proof}
-Let the Relic occupy $[x_0, x_0+3] \times [y_0, y_0+3]$.
-A Big stamp centered at $(c_x, c_y)$ intersects the Relic iff $c_x \in \{x_0-1, \dots, x_0+4\}$ and $c_y \in \{y_0-1, \dots, y_0+4\}$.
-Partition the six valid horizontal centers into two disjoint halves:
-\begin{itemize}
-  \item if $c_x \in \{x_0-1, x_0, x_0+1\}$, then $x_0 \in [c_x-1, c_x+1]$;
-  \item if $c_x \in \{x_0+2, x_0+3, x_0+4\}$, then $x_0+3 \in [c_x-1, c_x+1]$.
-\end{itemize}
-The identical split on $c_y$ guarantees that either $y_0$ or $y_0+3$ lies in $[c_y-1, c_y+1]$.
-Combining both axes, $S(c_x, c_y)$ contains at least one corner in $C$; by Theorem~\ref{thm:impossible}, it contains at most one, hence exactly one.
-
-Without loss of generality, suppose the probe clears the top-left corner $(x_0, y_0)$.
-Even if only that single cell is cleared, the remaining 15 hidden cells of the $4\times 4$ are covered by three Big stamps centered on hidden cells inside the Relic:
-\begin{equation}
-\label{eq:three_cover}
-(x_0+2, y_0+1),\qquad (x_0+1, y_0+2),\qquad (x_0+2, y_0+2),
-\end{equation}
-whose $3\times 3$ footprints cover $[x_0+1, x_0+3]\times[y_0, y_0+2]$, $[x_0, x_0+2]\times[y_0+1, y_0+3]$, and $[x_0+1, x_0+3]\times[y_0+1, y_0+3]$.
-Their union covers $[x_0, x_0+3]\times[y_0, y_0+3] \setminus \{(x_0, y_0)\}$.
-Because three corners remain hidden after the probe, Theorem~\ref{thm:impossible} also establishes 3 as the lower bound.
-\end{proof}
-
-Exhaustive verification across all $40 \times 36$ placement-and-overlap pairs confirms this bound under the live UI constraint.
-Even when subsequent Big clicks may only center on cells that remain hidden, every single Big hit reduces the remaining Relic work to exactly 3 clicks.
-
-\subsection{The Unique Two-Probe Hitting Pairs}
-
-\begin{theorem}[Unique Two-Probe 100\% Relic Guarantee]
-\label{thm:twoprobe}
-Among all $\binom{121}{2} = 7{,}260$ unordered pairs of Big ($3\times 3$) probes on the $11\times 11$ grid, exactly two pairs hit all $40/40$ valid $4\times 4$ Relic placements:
-\begin{equation}
-\label{eq:unique_pairs}
-\bigl\{\coord{E5},\, \coord{G7}\bigr\} = \bigl\{\zxy{4}{4},\, \zxy{6}{6}\bigr\}
-\qquad\text{and}\qquad
-\bigl\{\coord{E7},\, \coord{G5}\bigr\} = \bigl\{\zxy{4}{6},\, \zxy{6}{4}\bigr\}.
-\end{equation}
-Both probes remain hidden after the first probe fires (distance $\| \zxy{6}{6} - \zxy{4}{4} \|_\infty = 2 > 1$).
-Probing \coord{E5} then \coord{G7} on a miss locates the Relic in $\le 2$ clicks, finishes it in $\le 5$ clicks on every board, and uses a mean of exactly $4.30$ clicks (variance $0.21$), leaving a mean of $1.70$ bonus clicks.
-\end{theorem}
-
-\begin{proof}
-We verify uniqueness both algebraically and by exhaustive enumeration over all 7,260 pairs.
-Probe 1 at \coord{E5} $= \zxy{4}{4}$ clears $[3,5]\times[3,5]$, intersecting a placement $(x_0,y_0) \in \mathcal{R}$ iff $x_0 \in \{0,\dots,5\}$ and $y_0 \in \{0,\dots,5\}$.
-Out of the 40 placements in $\mathcal{R}$, this hits exactly 28 placements.
-The 12 missed placements all satisfy $x_0 \ge 6$ or $y_0 \ge 6$:
-\begin{align}
-\mathcal{R}_{\text{miss}}(\coord{E5}) = \bigl\{&(6,2),(6,3),(6,4),(6,5),(7,3),(7,4), \nonumber\\
-&(2,6),(3,6),(4,6),(5,6),(3,7),(4,7)\bigr\}.
-\label{eq:miss_e5}
-\end{align}
-Every placement in~\eqref{eq:miss_e5} with $x_0 \ge 6$ has $y_0 \in \{2,3,4,5\}$, so its vertical span $[y_0, y_0+3]$ contains $y=5$.
-Its horizontal span covers either $(6,5)$ or $(7,5)$, and both cells lie inside $[5,7]\times[5,7] = S(6,6)$.
-Symmetrically, every placement with $y_0 \ge 6$ covers $(5,6)$ or $(5,7) \in S(6,6)$.
-Hence Probe 2 at \coord{G7} $= \zxy{6}{6}$ hits all 12/12 remaining placements.
-Exhaustive checking over all 7,260 unordered pairs confirms that only $\{\zxy{4}{4},\zxy{6}{6}\}$ and its reflection $\{\zxy{4}{6},\zxy{6}{4}\}$ cover all 40 placements.
-
-By Lemma~\ref{lem:corner}, every hit finishes in 3 additional clicks.
-Therefore 28/40 boards (70\%) finish in $1+3 = 4$ clicks (leaving 2 bonus clicks), and 12/40 boards (30\%) finish in $2+3 = 5$ clicks (leaving 1 bonus click).
-The exact mean and variance of Relic clicks are
-\begin{equation}
-\label{eq:mean_var}
-\mu_{\text{2-probe}} = \frac{28\cdot 4 + 12\cdot 5}{40} = \frac{172}{40} = 4.30,
-\qquad
-\sigma^2_{\text{2-probe}} = 0.7(4 - 4.3)^2 + 0.3(5 - 4.3)^2 = 0.21,
-\end{equation}
-leaving $6 - 4.30 = 1.70$ bonus clicks on average and $\ge 1$ bonus click on 100\% of boards.
-\end{proof}
-
-\subsection{Center-First Opening at \coord{F6}}
-
-Most players instinctively click the exact center \coord{F6} $= \zxy{5}{5}$ first, because \coord{F6} maximizes single-click Relic hits at $32/40$ (80\%), beating \coord{E5}'s $28/40$ (70\%).
-That greedy first move creates a split-corner trap on the remaining 8 missed placements:
-\begin{equation}
-\label{eq:miss_f6}
-\mathcal{R}_{\text{miss}}(\coord{F6}) =
-\underbrace{\{(3,0),(4,0)\}}_{\text{top}} \;\cup\;
-\underbrace{\{(3,7),(4,7)\}}_{\text{bottom}} \;\cup\;
-\underbrace{\{(0,3),(0,4)\}}_{\text{left}} \;\cup\;
-\underbrace{\{(7,3),(7,4)\}}_{\text{right}}.
-\end{equation}
-The four pairs sit on opposite edges of the octagon (Figure~\ref{fig:center_vs_opt}a).
-No single Big click can reach two opposite edges simultaneously:
-\begin{itemize}
-  \item \textbf{Naive orthogonal second probe} (e.g., \coord{F3} $= \zxy{5}{2}$): hits only one edge pair ($2/8$), giving $(32+2)/40 = \mathbf{85.0\%}$ Relic recovery in two probes (and at most $38/40 = 95.0\%$ even with a third probe).
-  \item \textbf{Best diagonal second probe} (e.g., \coord{D4} $= \zxy{3}{3}$): bridges the top and left edge pairs, hitting $4/8$ and reaching $(32+4)/40 = \mathbf{90.0\%}$ Relic recovery in two probes.
-  \item \textbf{Optimal adaptive three-probe recovery} (\coord{F6} $\to$ \coord{D4} $\to$ \coord{H8}): if \coord{D4} also misses, the remaining 4 placements lie on the bottom and right edges, all hit by \coord{H8} $= \zxy{7}{7}$ on click 3. By Lemma~\ref{lem:corner}, those 4 boards still finish on clicks 4, 5, and 6, achieving $40/40 = \mathbf{100\%}$ Relic recovery with the same mean clicks:
-  \begin{equation}
-  \label{eq:center_3probe_mean}
-  \mu_{\text{3-probe}} = \frac{32\cdot 4 + 4\cdot 5 + 4\cdot 6}{40} = \frac{172}{40} = 4.30,
-  \qquad
-  \sigma^2_{\text{3-probe}} = 0.8(0.3)^2 + 0.1(0.7)^2 + 0.1(1.7)^2 = 0.41.
-  \end{equation}
-\end{itemize}
-Although \coord{F6} $\to$ \coord{D4} $\to$ \coord{H8} matches the 4.30-click mean, \coord{E5} $\to$ \coord{G7} strictly dominates it.
-The two-probe opening cuts click variance almost in half ($0.21$ vs.\ $0.41$), caps worst-case Relic clicks at 5 instead of 6, and preserves at least one spare click on 100\% of boards.
-By contrast, the three-probe recovery leaves zero slack on 10\% of boards, where any Doubt adjacent to the Relic forces a hard trade-off.
-A fourth probe can never recover the Relic in 6 clicks, because at most two clicks remain after click 4 while Lemma~\ref{lem:corner} requires three.
+Each of the five cells in the central cross (\coord{F6} and its four orthogonal neighbors) belongs to $16/40$ (40\%) of all Relic placements, while outer bevel cells belong to as few as $1/40$ (2.5\%).
 
 \begin{figure}[t]
 \centering
@@ -619,169 +468,15 @@ A fourth probe can never recover the Relic in 6 clicks, because at most two clic
 \end{figure}
 
 % ============================================================================
-\section{Finishing Geometry and Dodging Doubt}
-\label{sec:finishing}
-% ============================================================================
-
-Once the opening probe exposes any part of the $4\times 4$ Relic, the player sees its entire $4\times 4$ boundary immediately.
-Finishing the Relic with zero accidental Doubt completions rests on a second geometric property of $3\times 3$ stamps.
-
-\begin{theorem}[Inside-Footprint Curse-Safe Finishing]
-\label{thm:inside}
-Suppose a single Big ($3\times 3$) probe intersects a $4\times 4$ Relic.
-\begin{enumerate}
-  \item For all $36$ possible relative overlap positions, the remaining hidden cells of the Relic can be cleared in $3$ sequential Big clicks centered \emph{exclusively on currently hidden cells inside the $4\times 4$ Relic footprint}.
-  \item Any Big click centered inside the $4\times 4$ Relic covers at most $2$ cells of any disjoint $2\times 2$ square, so it encloses $0$ unseen $2\times 2$ Doubt placements and can never complete an unseen Doubt curse in one click.
-\end{enumerate}
-\end{theorem}
-
-\begin{proof}
-Part 1 follows by direct enumeration of all 36 overlap offsets $(c_x - x_0, c_y - y_0) \in \{-1,\dots,4\}^2$ under sequential hidden-center legality.
-In the worst-case 9-cell interior overlap, a probe at $(x_0+1, y_0+1)$ clears $[x_0, x_0+2]\times[y_0, y_0+2]$, leaving a 7-cell L-shaped border along $x=x_0+3$ and $y=y_0+3$.
-Three inside clicks clear it: $(x_0+3, y_0+1)$ for the right edge, $(x_0+1, y_0+3)$ for the bottom edge, and $(x_0+3, y_0+3)$ (or Small there) for the final corner (Figure~\ref{fig:finish}a).
-All three centers remain hidden inside the $4\times 4$ when clicked.
-For smaller overlaps (1, 2, 3, 4, or 6 cells cleared), the three centers from~\eqref{eq:three_cover}, shifted outward by 1 cell along any already-cleared axis, remain hidden inside the $4\times 4$ and cover the remainder.
-
-For Part 2, let $(c_x, c_y) \in [x_0, x_0+3]\times[y_0, y_0+3]$ be any center inside the Relic, and let $D = [d_x, d_x+1]\times[d_y, d_y+1]$ be any $2\times 2$ box disjoint from the Relic.
-Disjointness implies that $D$ lies strictly outside $[x_0, x_0+3]$ horizontally or strictly outside $[y_0, y_0+3]$ vertically.
-Without loss of generality, assume $d_x \ge x_0 + 4$.
-Since $c_x \le x_0 + 3$, the Big stamp $S(c_x, c_y)$ reaches at most $c_x + 1 \le x_0 + 4 = d_x$, so it cannot touch column $d_x + 1$.
-Thus $|S(c_x, c_y) \cap D| \le 2 < 4$.
-\end{proof}
-
-Theorem~\ref{thm:inside} also clarifies the difference between Big and Small touches (Figure~\ref{fig:finish}b).
-Touching an interior cell of the $4\times 4$ Relic with a \textbf{Small ($1\times 1$)} click clears zero corners of $C$, so finishing afterward requires \textbf{4} more clicks instead of 3.
-
-If an earlier click has partially revealed a $2\times 2$ Doubt adjacent to the Relic, leaving only 1 or 2 hidden Doubt cells along the Relic border, two adjustments dodge Doubt without losing the Relic (Figure~\ref{fig:finish}c):
-\begin{enumerate}
-  \item \textbf{Inward or lateral Big shift:} center the finishing Big click on a hidden Relic cell 2 cells away from the critical Doubt cell instead of 1 cell away.
-  \item \textbf{Small ($1\times 1$) substitution:} when the Relic border next to Doubt shrinks to a single corner cell, clear that cell with \textbf{Small} so zero adjacent cells are disturbed. When 2 adjacent Relic cells border an exposed Doubt, the spare click guaranteed by \coord{E5} $\to$ \coord{G7} lets the player replace one risky Big stamp with two safe Small clicks.
-\end{enumerate}
-
-\begin{figure}[t]
-\centering
-\begin{tikzpicture}[scale=0.55]
-  % --- PANEL (a): Big hit L-shape -> 3 inside-footprint clicks ---
-  \begin{scope}[xshift=0cm]
-    \node[font=\bfseries\sffamily\footnotesize,anchor=south] at (3.0, 6.25) {(a) Big Hit: 3 Inside Clicks};
-    \foreach \x in {0,...,5} {
-      \foreach \y in {0,...,5} {
-        \fill[HiddenCell] (\x,\y) rectangle ++(1,1);
-        \draw[BorderGray,line width=0.35pt] (\x,\y) rectangle ++(1,1);
-      }
-    }
-    % Relic at [1..5]x[1..5]
-    \fill[RelicFill] (1,1) rectangle (5,5);
-    \draw[RelicGold,line width=1.4pt] (1,1) rectangle (5,5);
-
-    % Probe 1 cleared [1..4]x[2..5]
-    \fill[ProbeOne!28] (1,2) rectangle (4,5);
-    \draw[ProbeOne,line width=1.1pt] (1,2) rectangle (4,5);
-    \node[font=\sffamily\bfseries\tiny,color=ProbeOne] at (2.0,3.5) {P1};
-
-    % Remaining L-shape: col x=4 (y=1..4) and row y=1 (x=1..4)
-    % 3 inside centers: (4.5,3.5), (2.5,1.5), (4.5,1.5)
-    \draw[ProbeTwo,line width=1.2pt,dashed] (3,2) rectangle (6,5);
-    \draw[PotionTeal,line width=1.2pt,dashed] (1,0) rectangle (4,3);
-    \draw[GoldAmber,line width=1.2pt,dotted] (3,0) rectangle (6,3);
-
-    \fill[ProbeTwo] (4.5,3.5) circle (0.26); \node[font=\sffamily\bfseries\tiny,white] at (4.5,3.5) {2};
-    \fill[PotionTeal] (2.5,1.5) circle (0.26); \node[font=\sffamily\bfseries\tiny,white] at (2.5,1.5) {3};
-    \fill[GoldAmber] (4.5,1.5) circle (0.26); \node[font=\sffamily\bfseries\tiny,white] at (4.5,1.5) {4};
-
-    \node[font=\sffamily\scriptsize,color=SlateGray,align=center,anchor=north] at (3.0, -0.25)
-      {All 3 centers lie inside $4\times 4$;\\0 unseen $2\times 2$ Doubt enclosed};
-  \end{scope}
-
-  % --- PANEL (b): Small interior hit -> 4 clicks needed ---
-  \begin{scope}[xshift=8.2cm]
-    \node[font=\bfseries\sffamily\footnotesize,anchor=south] at (3.0, 6.25) {(b) Small Interior Hit: 4 Clicks};
-    \foreach \x in {0,...,5} {
-      \foreach \y in {0,...,5} {
-        \fill[HiddenCell] (\x,\y) rectangle ++(1,1);
-        \draw[BorderGray,line width=0.35pt] (\x,\y) rectangle ++(1,1);
-      }
-    }
-    \fill[RelicFill] (1,1) rectangle (5,5);
-    \draw[RelicGold,line width=1.4pt] (1,1) rectangle (5,5);
-
-    % Small click at interior (2,3)
-    \fill[ProbeOne!40] (2,3) rectangle (3,4);
-    \draw[ProbeOne,line width=1.2pt] (2,3) rectangle (3,4);
-    \node[font=\sffamily\bfseries\tiny,color=ProbeOne] at (2.5,3.5) {1$\times$1};
-
-    % All 4 corners still hidden!
-    \foreach \cx/\cy in {1.5/4.5, 4.5/4.5, 1.5/1.5, 4.5/1.5} {
-      \fill[CurseRed] (\cx,\cy) circle (0.25);
-      \node[font=\sffamily\bfseries\tiny,white] at (\cx,\cy) {C};
-    }
-
-    \node[font=\sffamily\scriptsize,color=SlateGray,align=center,anchor=north] at (3.0, -0.25)
-      {0 corners cleared by Small\\$\Rightarrow$ all 4 corners need 4 clicks};
-  \end{scope}
-
-  % --- PANEL (c): Dodging an adjacent exposed Doubt ---
-  \begin{scope}[xshift=16.4cm]
-    \node[font=\bfseries\sffamily\footnotesize,anchor=south] at (3.5, 6.25) {(c) Dodging Adjacent Doubt};
-    \foreach \x in {0,...,6} {
-      \foreach \y in {0,...,5} {
-        \fill[HiddenCell] (\x,\y) rectangle ++(1,1);
-        \draw[BorderGray,line width=0.35pt] (\x,\y) rectangle ++(1,1);
-      }
-    }
-    % Relic at [1..5]x[1..5]
-    \fill[RelicFill] (1,1) rectangle (5,5);
-    \draw[RelicGold,line width=1.4pt] (1,1) rectangle (5,5);
-
-    % Probe 1 cleared [1..4]x[2..5]
-    \fill[ProbeOne!28] (1,2) rectangle (4,5);
-    \draw[ProbeOne,line width=1.0pt] (1,2) rectangle (4,5);
-    \node[font=\sffamily\bfseries\tiny,color=ProbeOne] at (2.5,3.5) {P1};
-
-    % Adjacent partially-exposed Doubt at [5..7]x[1..3] (only (5,1) still hidden!)
-    \fill[CurseFill] (5,1) rectangle (7,3);
-    \draw[CurseRed,line width=1.3pt] (5,1) rectangle (7,3);
-    % Mark 3 cells of Doubt as already cleared (hatched/light), (5,1) still hidden
-    \node[font=\sffamily\tiny,color=CurseRed] at (6.5,2.5) {clr};
-    \node[font=\sffamily\tiny,color=CurseRed] at (6.5,1.5) {clr};
-    \node[font=\sffamily\tiny,color=CurseRed] at (5.5,2.5) {clr};
-    \fill[CurseRed!80] (5,1) rectangle (6,2);
-    \node[font=\sffamily\bfseries\tiny,white] at (5.5,1.5) {LAST};
-
-    % Safe click 2: Big at (4,4) covers (4,3..5), skips (5,1)!
-    \draw[ProbeTwo,line width=1.2pt,dashed] (3,3) rectangle (6,6);
-    \fill[ProbeTwo] (4.5,4.5) circle (0.25); \node[font=\sffamily\bfseries\tiny,white] at (4.5,4.5) {2};
-
-    % Safe click 3: Big at (2,1) covers [1..3]x[0..2] -> bottom edge (1..3,1), skips (5,1)!
-    \draw[PotionTeal,line width=1.2pt,dashed] (1,0) rectangle (4,3);
-    \fill[PotionTeal] (2.5,1.5) circle (0.25); \node[font=\sffamily\bfseries\tiny,white] at (2.5,1.5) {3};
-
-    % Safe click 4+5: Small at (4,2) and Small at (4,1) -- never touches (5,1)!
-    \draw[GoldAmber,line width=1.4pt] (4,1) rectangle (5,2);
-    \draw[GoldAmber,line width=1.4pt] (4,2) rectangle (5,3);
-    \fill[GoldAmber] (4.5,2.5) circle (0.24); \node[font=\sffamily\bfseries\tiny,white] at (4.5,2.5) {S};
-    \fill[GoldAmber] (4.5,1.5) circle (0.24); \node[font=\sffamily\bfseries\tiny,white] at (4.5,1.5) {S};
-
-    \node[font=\sffamily\scriptsize,color=SlateGray,align=center,anchor=north] at (3.5, -0.25)
-      {Shift Big up to avoid \textbf{LAST} cell;\\finish corner with \textbf{Small} (\textbf{S})};
-  \end{scope}
-\end{tikzpicture}
-\caption{Finishing geometry for the $4\times 4$ Relic. (a) Any Big hit leaves a remainder clearable in 3 Big clicks centered inside the $4\times 4$, enclosing 0 unseen $2\times 2$ Doubt boxes. (b) A Small interior hit clears no corner, forcing 4 remaining clicks. (c) When an adjacent $2\times 2$ Doubt already has 3 cells cleared (leaving one \textbf{LAST} hidden cell), shifting Big up by one row and substituting Small (\textbf{S}) clicks finishes the Relic while keeping Doubt uncompleted.}
-\label{fig:finish}
-\end{figure}
-
-% ============================================================================
 \section{Doubt Curse Risk and Excluded-Volume Repulsion}
 \label{sec:curse}
 % ============================================================================
 
 Because the \emph{Doubt} curse occupies a $2\times 2$ square, a single Big ($3\times 3$) click on hidden cells can accidentally uncover and trigger Doubt in one move whenever all four cells of Doubt fall inside the $3\times 3$ stamp.
 
-\subsection{Enclosure Counts and Placement Density}
-
 On the empty 97-cell octagon, exactly 76 valid $2\times 2$ placements exist.
 A full $3\times 3$ Big stamp encloses up to four distinct $2\times 2$ boxes.
-Counting enclosed $2\times 2$ boxes across all 97 clickable hidden cells yields four geometric tiers:
+The 97 clickable hidden cells differ in how many $2\times 2$ boxes their Big stamp encloses:
 \begin{itemize}
   \item \textbf{4 enclosed boxes (57 interior cells):} clears 9 hidden cells; uniform estimate $4/76 = 5.26\%$.
   \item \textbf{3 enclosed boxes (12 inner-bevel cells, e.g.\ \coord{C3}, \coord{D2}):} clears 8 hidden cells; uniform $3/76 = 3.95\%$.
@@ -790,29 +485,17 @@ Counting enclosed $2\times 2$ boxes across all 97 clickable hidden cells yields 
   \item \textbf{0 enclosed boxes (0 clickable cells):} every hidden cell on the initial octagon encloses at least one $2\times 2$ box inside its Big stamp.
 \end{itemize}
 
-A naive uniform model ($k/76$) fails sharply in Slay the Spire 2 because Doubt is placed \textbf{eighth}, after the $4\times 4$ Relic, two $1\times 3$ Common Potions, one $2\times 2$ Rare Potion, and three $2\times 2$ Card Rewards have already claimed 38 cells (Table~\ref{tab:items}).
-Because the $4\times 4$ Relic covers the center densely (up to 40\% per cell; Figure~\ref{fig:center_vs_opt}b), the prior items create a strong \emph{excluded-volume repulsion} that pushes Doubt outward toward the octagon's perimeter.
+A uniform model ($k/76$) is inaccurate because Doubt is placed eighth, after the $4\times 4$ Relic, two $1\times 3$ Common Potions, one $2\times 2$ Rare Potion, and three $2\times 2$ Card Rewards have already claimed 38 cells (Table~\ref{tab:items}).
+Because the $4\times 4$ Relic covers the center densely (up to 40\% per cell; Section~\ref{sec:placements}), the prior items create an \emph{excluded-volume repulsion} that pushes Doubt outward toward the octagon's perimeter.
 
-Measuring exact empirical placement frequencies across $N = 50{,}000$ generated boards reveals a greater than three-to-one spatial gradient across the 76 valid $2\times 2$ boxes:
+Empirical placement frequencies across $N = 50{,}000$ generated boards show a greater than three-to-one spatial gradient across the 76 valid $2\times 2$ boxes:
 \begin{itemize}
-  \item The four central $2\times 2$ boxes have Doubt probabilities of only \textbf{0.71\%--0.74\%} each, nearly half the uniform $1.32\%$ value.
-  \item The four top and bottom edge boxes (top-left at \coord{D1}, \coord{G1}, \coord{D10}, \coord{G10}) have Doubt probabilities of \textbf{2.31\%--2.40\%} each, more than three times the center rate.
+  \item The four central $2\times 2$ boxes have Doubt probabilities of 0.71\%--0.74\% each, a little over half the uniform $1.32\%$ value.
+  \item The four top and bottom edge boxes (top-left at \coord{D1}, \coord{G1}, \coord{D10}, \coord{G10}) have Doubt probabilities of 2.31\%--2.40\% each, more than three times the center rate.
 \end{itemize}
 
 Figure~\ref{fig:curse}a displays the resulting first-click Doubt completion probability across the $11\times 11$ octagon.
-Two operational effects reverse conventional edge-hugging intuition:
-\begin{enumerate}
-  \item \textbf{The center is safer than the outer rim.} A first Big click at \coord{F6} ($3.00\% \pm 0.08\%$) or \coord{E5} ($3.08\% \pm 0.08\%$) encloses 4 boxes and clears 9 cells. It carries less than half the Doubt risk of an outer-rim 4-box click such as \coord{E2} or \coord{G2} ($6.63\%$--$6.72\%$), and stays safer than a 2-box edge click at \coord{F1} ($3.92\%$) or \coord{E1} ($4.29\%$).
-  \item \textbf{Probing \coord{E5} $\to$ \coord{G7} limits blind curse exposure.} Across 20,000 simulated boards, Probe 1 at \coord{E5} triggers Doubt on $3.26\% \pm 0.13\%$ of boards. Probe 2 at \coord{G7} fires only on the 30\% of boards where \coord{E5} misses the Relic, encloses only 3 new $2\times 2$ boxes because \coord{F6} is already cleared, and adds $0.58\%$ risk. Combined opening Doubt risk is \textbf{$3.84\% \pm 0.14\%$}.
-\end{enumerate}
-
-\subsection{Zero-Curse Play and Safe Click-Burning}
-
-No hidden cell on the empty octagon encloses 0 unseen $2\times 2$ boxes.
-Achieving a strict \textbf{0.00\%} Doubt rate therefore requires opening with \textbf{Small ($1\times 1$)} probes until Doubt is spotted or cleared cells create zero-enclosure Big centers.
-As Table~\ref{tab:mc} shows, hard 0.00\% Doubt play forfeits nearly all reward value: net EV drops from 1.653 to 0.187 in 6-click mode and from 0.434 to 0.031 in 3-click mode.
-Accepting the 3.0\%--3.8\% opening probe risk and switching to curse-safe play afterward achieves a much stronger trade-off.
-Finishing the Relic via inside-footprint centers (Theorem~\ref{thm:inside}), completing visible positive items safely, and spending leftover clicks on zero-enclosure Big stamps or safe Small clicks holds total Doubt risk at \textbf{3.08\%} (3-click) or \textbf{4.00\%} (6-click).
+The center is safer than the outer rim. A first Big click at \coord{F6} ($3.00\% \pm 0.08\%$) or \coord{E5} ($3.08\% \pm 0.08\%$) encloses 4 boxes and clears 9 cells. It carries less than half the Doubt risk of an outer-rim 4-box click such as \coord{E2} or \coord{G2} ($6.63\%$--$6.72\%$), and stays safer than a 2-box edge click at \coord{F1} ($3.92\%$) or \coord{E1} ($4.29\%$).
 
 \begin{figure}[t]
 \centering
@@ -947,22 +630,328 @@ Finishing the Relic via inside-footprint centers (Theorem~\ref{thm:inside}), com
     \end{axis}
   \end{scope}
 \end{tikzpicture}
-\caption{Doubt curse geometry and strategy trade-offs. (a) Empirical probability (\%) that a first Big click at each cell completes Doubt ($N = 50{,}000$ boards); excluded-volume repulsion makes the center (\coord{F6} 3.0\%, \coord{E5} 3.1\%) far safer than the outer rim (up to 6.8\%). (b) Risk--return frontier across all simulated 6-click and 3-click policies ($N = 5{,}000$ paired boards); \emph{2-Probe Safe} sits at the sharp knee (99.9\% Relic, 4.0\% Doubt).}
+\caption{Doubt curse geometry and strategy trade-offs. (a) Empirical probability (\%) that a first Big click at each cell completes Doubt ($N = 50{,}000$ boards); excluded-volume repulsion makes the center (\coord{F6} 3.0\%, \coord{E5} 3.1\%) far safer than the outer rim (up to 6.8\%). (b) Risk--return frontier across all simulated 6-click and 3-click policies ($N = 5{,}000$ paired boards); \emph{2-Probe Safe} lies at the knee (99.9\% Relic, 4.0\% Doubt).}
 \label{fig:curse}
 \end{figure}
 
 % ============================================================================
-\section{Monte Carlo Strategy Comparison}
+\section{Three-Click Play}
+\label{sec:threeclick}
+% ============================================================================
+
+Players entering via \emph{Uncover Future} receive $K = 3$ clicks.
+
+\begin{theorem}[Three-Click Relic Impossibility]
+\label{thm:impossible}
+Under \emph{Uncover Future} ($K = 3$ divinations), the probability of completing the $4\times 4$ Relic is $0$.
+\end{theorem}
+
+\begin{proof}
+Let the $4\times 4$ Relic occupy $[x_0, x_0+3] \times [y_0, y_0+3]$.
+Its four corner cells are
+\begin{equation}
+\label{eq:corners}
+C = \bigl\{(x_0, y_0),\; (x_0+3, y_0),\; (x_0, y_0+3),\; (x_0+3, y_0+3)\bigr\}.
+\end{equation}
+Any two distinct corners $u, v \in C$ satisfy $\|u - v\|_\infty = \max(|u_x - v_x|, |u_y - v_y|) = 3$.
+By contrast, a Big ($3\times 3$) stamp centered at $(c_x, c_y)$ clears $S(c_x, c_y) = [c_x-1, c_x+1] \times [c_y-1, c_y+1]$, which has $L_\infty$ diameter
+\begin{equation}
+\label{eq:diam}
+\max_{p, q \in S(c_x, c_y)} \|p - q\|_\infty = 2 < 3.
+\end{equation}
+A Small ($1\times 1$) stamp has diameter $0 < 3$.
+Hence each click covers at most one corner in $C$ (Figure~\ref{fig:board}b).
+By the Pigeonhole Principle, clearing all four corners requires at least four clicks, so three clicks leave at least one corner hidden on every board.
+\end{proof}
+
+Whenever a click in 3-click mode exposes part of the $4\times 4$ Relic, spend zero additional clicks on the Relic.
+Target $2\times 2$ rewards (Rare Card, Rare Potion, Uncommon Card, Common Card), $1\times 3$ Common Potions, and Gold instead.
+Because the $4\times 4$ Relic cannot overlap Doubt, locating the Relic early still provides safety information by eliminating 16 cells from Doubt's possible positions.
+Open with a Big click at \coord{F6}, where first-click Doubt risk is lowest (Section~\ref{sec:curse}); Section~\ref{sec:mc} compares this opening with the alternatives.
+
+% ============================================================================
+\section{Six-Click Play}
+\label{sec:sixclick}
+% ============================================================================
+
+Under \emph{Payment Plan} ($K = 6$), the player has two extra clicks beyond the four-click lower bound of Theorem~\ref{thm:impossible}.
+Securing the Relic on 100\% of boards depends on two facts: how many clicks remain once a Big probe touches the Relic, and which probes reach all 40 placements of Section~\ref{sec:placements}.
+
+\subsection{Automatic Corner Hit Lemma}
+
+One might expect that barely grazing a $4\times 4$ Relic with a single Big click leaves four hidden corners and still requires four more clicks.
+The grid geometry rules that out.
+
+\begin{lemma}[Automatic Corner Hit]
+\label{lem:corner}
+Every Big ($3\times 3$) click that intersects a $4\times 4$ Relic covers \emph{exactly one} of the Relic's four corners, and the Relic then needs exactly $3$ more Big clicks.
+\end{lemma}
+
+\begin{proof}
+Let the Relic occupy $[x_0, x_0+3] \times [y_0, y_0+3]$.
+A Big stamp centered at $(c_x, c_y)$ intersects the Relic iff $c_x \in \{x_0-1, \dots, x_0+4\}$ and $c_y \in \{y_0-1, \dots, y_0+4\}$.
+Partition the six valid horizontal centers into two disjoint halves:
+\begin{itemize}
+  \item if $c_x \in \{x_0-1, x_0, x_0+1\}$, then $x_0 \in [c_x-1, c_x+1]$;
+  \item if $c_x \in \{x_0+2, x_0+3, x_0+4\}$, then $x_0+3 \in [c_x-1, c_x+1]$.
+\end{itemize}
+The identical split on $c_y$ guarantees that either $y_0$ or $y_0+3$ lies in $[c_y-1, c_y+1]$.
+Combining both axes, $S(c_x, c_y)$ contains at least one corner in $C$; by Theorem~\ref{thm:impossible}, it contains at most one, hence exactly one.
+
+Without loss of generality, suppose the probe clears the top-left corner $(x_0, y_0)$.
+Even if only that single cell is cleared, the remaining 15 hidden cells of the $4\times 4$ are covered by three Big stamps centered on hidden cells inside the Relic:
+\begin{equation}
+\label{eq:three_cover}
+(x_0+2, y_0+1),\qquad (x_0+1, y_0+2),\qquad (x_0+2, y_0+2),
+\end{equation}
+whose $3\times 3$ footprints cover $[x_0+1, x_0+3]\times[y_0, y_0+2]$, $[x_0, x_0+2]\times[y_0+1, y_0+3]$, and $[x_0+1, x_0+3]\times[y_0+1, y_0+3]$.
+Their union covers $[x_0, x_0+3]\times[y_0, y_0+3] \setminus \{(x_0, y_0)\}$.
+Because three corners remain hidden after the probe, Theorem~\ref{thm:impossible} also establishes 3 as the lower bound.
+\end{proof}
+
+Exhaustive verification across all $40 \times 36$ placement-and-overlap pairs confirms that the bound of 3 clicks also holds when each later Big click must be centered on a cell that is still hidden.
+
+\subsection{Finishing Inside the Footprint}
+
+Once the opening probe exposes any part of the $4\times 4$ Relic, the player sees its entire $4\times 4$ boundary immediately.
+Finishing the Relic with zero accidental Doubt completions rests on a second geometric property of $3\times 3$ stamps.
+
+\begin{theorem}[Inside-Footprint Curse-Safe Finishing]
+\label{thm:inside}
+Suppose a single Big ($3\times 3$) probe intersects a $4\times 4$ Relic.
+\begin{enumerate}
+  \item For all $36$ possible relative overlap positions, the remaining hidden cells of the Relic can be cleared in $3$ sequential Big clicks centered \emph{exclusively on currently hidden cells inside the $4\times 4$ Relic footprint}.
+  \item Any Big click centered inside the $4\times 4$ Relic covers at most $2$ cells of any disjoint $2\times 2$ square, so it encloses $0$ unseen $2\times 2$ Doubt placements and can never complete an unseen Doubt curse in one click.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+Part 1 follows by direct enumeration of all 36 overlap offsets $(c_x - x_0, c_y - y_0) \in \{-1,\dots,4\}^2$ with each click centered on a cell that is still hidden.
+In the worst-case 9-cell interior overlap, a probe at $(x_0+1, y_0+1)$ clears $[x_0, x_0+2]\times[y_0, y_0+2]$, leaving a 7-cell L-shaped border along $x=x_0+3$ and $y=y_0+3$.
+Three inside clicks clear it: $(x_0+3, y_0+1)$ for the right edge, $(x_0+1, y_0+3)$ for the bottom edge, and $(x_0+3, y_0+3)$ (or Small there) for the final corner (Figure~\ref{fig:finish}a).
+All three centers remain hidden inside the $4\times 4$ when clicked.
+For smaller overlaps (1, 2, 3, 4, or 6 cells cleared), the three centers from~\eqref{eq:three_cover}, shifted outward by 1 cell along any already-cleared axis, remain hidden inside the $4\times 4$ and cover the remainder.
+
+For Part 2, let $(c_x, c_y) \in [x_0, x_0+3]\times[y_0, y_0+3]$ be any center inside the Relic, and let $D = [d_x, d_x+1]\times[d_y, d_y+1]$ be any $2\times 2$ box disjoint from the Relic.
+Disjointness implies that $D$ lies strictly outside $[x_0, x_0+3]$ horizontally or strictly outside $[y_0, y_0+3]$ vertically.
+Without loss of generality, assume $d_x \ge x_0 + 4$.
+Since $c_x \le x_0 + 3$, the Big stamp $S(c_x, c_y)$ reaches at most $c_x + 1 \le x_0 + 4 = d_x$, so it cannot touch column $d_x + 1$.
+Thus $|S(c_x, c_y) \cap D| \le 2 < 4$.
+\end{proof}
+
+Theorem~\ref{thm:inside} also clarifies the difference between Big and Small touches (Figure~\ref{fig:finish}b).
+Touching an interior cell of the $4\times 4$ Relic with a \textbf{Small ($1\times 1$)} click clears zero corners of $C$, so finishing afterward requires 4 more clicks instead of 3.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[scale=0.55]
+  % --- PANEL (a): Big hit L-shape -> 3 inside-footprint clicks ---
+  \begin{scope}[xshift=0cm]
+    \node[font=\bfseries\sffamily\footnotesize,anchor=south] at (3.0, 6.25) {(a) Big Hit: 3 Inside Clicks};
+    \foreach \x in {0,...,5} {
+      \foreach \y in {0,...,5} {
+        \fill[HiddenCell] (\x,\y) rectangle ++(1,1);
+        \draw[BorderGray,line width=0.35pt] (\x,\y) rectangle ++(1,1);
+      }
+    }
+    % Relic at [1..5]x[1..5]
+    \fill[RelicFill] (1,1) rectangle (5,5);
+    \draw[RelicGold,line width=1.4pt] (1,1) rectangle (5,5);
+
+    % Probe 1 cleared [1..4]x[2..5]
+    \fill[ProbeOne!28] (1,2) rectangle (4,5);
+    \draw[ProbeOne,line width=1.1pt] (1,2) rectangle (4,5);
+    \node[font=\sffamily\bfseries\tiny,color=ProbeOne] at (2.0,3.5) {P1};
+
+    % Remaining L-shape: col x=4 (y=1..4) and row y=1 (x=1..4)
+    % 3 inside centers: (4.5,3.5), (2.5,1.5), (4.5,1.5)
+    \draw[ProbeTwo,line width=1.2pt,dashed] (3,2) rectangle (6,5);
+    \draw[PotionTeal,line width=1.2pt,dashed] (1,0) rectangle (4,3);
+    \draw[GoldAmber,line width=1.2pt,dotted] (3,0) rectangle (6,3);
+
+    \fill[ProbeTwo] (4.5,3.5) circle (0.26); \node[font=\sffamily\bfseries\tiny,white] at (4.5,3.5) {2};
+    \fill[PotionTeal] (2.5,1.5) circle (0.26); \node[font=\sffamily\bfseries\tiny,white] at (2.5,1.5) {3};
+    \fill[GoldAmber] (4.5,1.5) circle (0.26); \node[font=\sffamily\bfseries\tiny,white] at (4.5,1.5) {4};
+
+    \node[font=\sffamily\scriptsize,color=SlateGray,align=center,anchor=north] at (3.0, -0.25)
+      {All 3 centers lie inside $4\times 4$;\\0 unseen $2\times 2$ Doubt enclosed};
+  \end{scope}
+
+  % --- PANEL (b): Small interior hit -> 4 clicks needed ---
+  \begin{scope}[xshift=8.2cm]
+    \node[font=\bfseries\sffamily\footnotesize,anchor=south] at (3.0, 6.25) {(b) Small Interior Hit: 4 Clicks};
+    \foreach \x in {0,...,5} {
+      \foreach \y in {0,...,5} {
+        \fill[HiddenCell] (\x,\y) rectangle ++(1,1);
+        \draw[BorderGray,line width=0.35pt] (\x,\y) rectangle ++(1,1);
+      }
+    }
+    \fill[RelicFill] (1,1) rectangle (5,5);
+    \draw[RelicGold,line width=1.4pt] (1,1) rectangle (5,5);
+
+    % Small click at interior (2,3)
+    \fill[ProbeOne!40] (2,3) rectangle (3,4);
+    \draw[ProbeOne,line width=1.2pt] (2,3) rectangle (3,4);
+    \node[font=\sffamily\bfseries\tiny,color=ProbeOne] at (2.5,3.5) {1$\times$1};
+
+    % All 4 corners still hidden!
+    \foreach \cx/\cy in {1.5/4.5, 4.5/4.5, 1.5/1.5, 4.5/1.5} {
+      \fill[CurseRed] (\cx,\cy) circle (0.25);
+      \node[font=\sffamily\bfseries\tiny,white] at (\cx,\cy) {C};
+    }
+
+    \node[font=\sffamily\scriptsize,color=SlateGray,align=center,anchor=north] at (3.0, -0.25)
+      {0 corners cleared by Small\\$\Rightarrow$ all 4 corners need 4 clicks};
+  \end{scope}
+
+  % --- PANEL (c): Dodging an adjacent exposed Doubt ---
+  \begin{scope}[xshift=16.4cm]
+    \node[font=\bfseries\sffamily\footnotesize,anchor=south] at (3.5, 6.25) {(c) Dodging Adjacent Doubt};
+    \foreach \x in {0,...,6} {
+      \foreach \y in {0,...,5} {
+        \fill[HiddenCell] (\x,\y) rectangle ++(1,1);
+        \draw[BorderGray,line width=0.35pt] (\x,\y) rectangle ++(1,1);
+      }
+    }
+    % Relic at [1..5]x[1..5]
+    \fill[RelicFill] (1,1) rectangle (5,5);
+    \draw[RelicGold,line width=1.4pt] (1,1) rectangle (5,5);
+
+    % Probe 1 cleared [1..4]x[2..5]
+    \fill[ProbeOne!28] (1,2) rectangle (4,5);
+    \draw[ProbeOne,line width=1.0pt] (1,2) rectangle (4,5);
+    \node[font=\sffamily\bfseries\tiny,color=ProbeOne] at (2.5,3.5) {P1};
+
+    % Adjacent partially-exposed Doubt at [5..7]x[1..3] (only (5,1) still hidden!)
+    \fill[CurseFill] (5,1) rectangle (7,3);
+    \draw[CurseRed,line width=1.3pt] (5,1) rectangle (7,3);
+    % Mark 3 cells of Doubt as already cleared (hatched/light), (5,1) still hidden
+    \node[font=\sffamily\tiny,color=CurseRed] at (6.5,2.5) {clr};
+    \node[font=\sffamily\tiny,color=CurseRed] at (6.5,1.5) {clr};
+    \node[font=\sffamily\tiny,color=CurseRed] at (5.5,2.5) {clr};
+    \fill[CurseRed!80] (5,1) rectangle (6,2);
+    \node[font=\sffamily\bfseries\tiny,white] at (5.5,1.5) {LAST};
+
+    % Safe click 2: Big at (4,4) covers (4,3..5), skips (5,1)!
+    \draw[ProbeTwo,line width=1.2pt,dashed] (3,3) rectangle (6,6);
+    \fill[ProbeTwo] (4.5,4.5) circle (0.25); \node[font=\sffamily\bfseries\tiny,white] at (4.5,4.5) {2};
+
+    % Safe click 3: Big at (2,1) covers [1..3]x[0..2] -> bottom edge (1..3,1), skips (5,1)!
+    \draw[PotionTeal,line width=1.2pt,dashed] (1,0) rectangle (4,3);
+    \fill[PotionTeal] (2.5,1.5) circle (0.25); \node[font=\sffamily\bfseries\tiny,white] at (2.5,1.5) {3};
+
+    % Safe click 4+5: Small at (4,2) and Small at (4,1) -- never touches (5,1)!
+    \draw[GoldAmber,line width=1.4pt] (4,1) rectangle (5,2);
+    \draw[GoldAmber,line width=1.4pt] (4,2) rectangle (5,3);
+    \fill[GoldAmber] (4.5,2.5) circle (0.24); \node[font=\sffamily\bfseries\tiny,white] at (4.5,2.5) {S};
+    \fill[GoldAmber] (4.5,1.5) circle (0.24); \node[font=\sffamily\bfseries\tiny,white] at (4.5,1.5) {S};
+
+    \node[font=\sffamily\scriptsize,color=SlateGray,align=center,anchor=north] at (3.5, -0.25)
+      {Shift Big up to avoid \textbf{LAST} cell;\\finish corner with \textbf{Small} (\textbf{S})};
+  \end{scope}
+\end{tikzpicture}
+\caption{Finishing geometry for the $4\times 4$ Relic. (a) Any Big hit leaves a remainder clearable in 3 Big clicks centered inside the $4\times 4$, enclosing 0 unseen $2\times 2$ Doubt boxes. (b) A Small interior hit clears no corner, forcing 4 remaining clicks. (c) When an adjacent $2\times 2$ Doubt already has 3 cells cleared (leaving one \textbf{LAST} hidden cell), shifting Big up by one row and substituting Small (\textbf{S}) clicks finishes the Relic while keeping Doubt uncompleted.}
+\label{fig:finish}
+\end{figure}
+
+\subsection{The Unique Two-Probe Hitting Pairs}
+
+\begin{theorem}[Unique Two-Probe 100\% Relic Guarantee]
+\label{thm:twoprobe}
+Among all $\binom{121}{2} = 7{,}260$ unordered pairs of Big ($3\times 3$) probes on the $11\times 11$ grid, exactly two pairs hit all $40/40$ valid $4\times 4$ Relic placements:
+\begin{equation}
+\label{eq:unique_pairs}
+\bigl\{\coord{E5},\, \coord{G7}\bigr\} = \bigl\{\zxy{4}{4},\, \zxy{6}{6}\bigr\}
+\qquad\text{and}\qquad
+\bigl\{\coord{E7},\, \coord{G5}\bigr\} = \bigl\{\zxy{4}{6},\, \zxy{6}{4}\bigr\}.
+\end{equation}
+The second probe's center remains hidden after the first probe fires (distance $\| \zxy{6}{6} - \zxy{4}{4} \|_\infty = 2 > 1$).
+Probing \coord{E5} then \coord{G7} on a miss locates the Relic in $\le 2$ clicks, finishes it in $\le 5$ clicks on every board, and uses a mean of exactly $4.30$ clicks (variance $0.21$), leaving a mean of $1.70$ bonus clicks.
+\end{theorem}
+
+\begin{proof}
+We verify uniqueness both algebraically and by exhaustive enumeration over all 7,260 pairs.
+Probe 1 at \coord{E5} $= \zxy{4}{4}$ clears $[3,5]\times[3,5]$, intersecting a placement $(x_0,y_0) \in \mathcal{R}$ iff $x_0 \in \{0,\dots,5\}$ and $y_0 \in \{0,\dots,5\}$.
+Probe 1 hits exactly 28 of the 40 placements in $\mathcal{R}$.
+The 12 missed placements all satisfy $x_0 \ge 6$ or $y_0 \ge 6$:
+\begin{align}
+\mathcal{R}_{\text{miss}}(\coord{E5}) = \bigl\{&(6,2),(6,3),(6,4),(6,5),(7,3),(7,4), \nonumber\\
+&(2,6),(3,6),(4,6),(5,6),(3,7),(4,7)\bigr\}.
+\label{eq:miss_e5}
+\end{align}
+Every placement in~\eqref{eq:miss_e5} with $x_0 \ge 6$ has $y_0 \in \{2,3,4,5\}$, so its vertical span $[y_0, y_0+3]$ contains $y=5$.
+Its horizontal span covers either $(6,5)$ or $(7,5)$, and both cells lie inside $[5,7]\times[5,7] = S(6,6)$.
+Symmetrically, every placement with $y_0 \ge 6$ covers $(5,6)$ or $(5,7) \in S(6,6)$.
+Hence Probe 2 at \coord{G7} $= \zxy{6}{6}$ hits all 12/12 remaining placements.
+Exhaustive checking over all 7,260 unordered pairs confirms that only $\{\zxy{4}{4},\zxy{6}{6}\}$ and its reflection $\{\zxy{4}{6},\zxy{6}{4}\}$ cover all 40 placements.
+
+By Lemma~\ref{lem:corner}, every hit finishes in 3 additional clicks.
+Therefore 28/40 boards (70\%) finish in $1+3 = 4$ clicks (leaving 2 bonus clicks), and 12/40 boards (30\%) finish in $2+3 = 5$ clicks (leaving 1 bonus click).
+The exact mean and variance of Relic clicks are
+\begin{equation}
+\label{eq:mean_var}
+\mu_{\text{2-probe}} = \frac{28\cdot 4 + 12\cdot 5}{40} = \frac{172}{40} = 4.30,
+\qquad
+\sigma^2_{\text{2-probe}} = 0.7(4 - 4.3)^2 + 0.3(5 - 4.3)^2 = 0.21,
+\end{equation}
+leaving $6 - 4.30 = 1.70$ bonus clicks on average and $\ge 1$ bonus click on 100\% of boards.
+\end{proof}
+
+Probing \coord{E5} $\to$ \coord{G7} also limits blind curse exposure. Across 20,000 simulated boards, Probe 1 at \coord{E5} triggers Doubt on $3.26\% \pm 0.13\%$ of boards. Probe 2 at \coord{G7} fires only on the 30\% of boards where \coord{E5} misses the Relic, encloses only 3 new $2\times 2$ boxes because \coord{F6} is already cleared, and adds $0.58\%$ risk. Combined opening Doubt risk is $3.84\% \pm 0.14\%$.
+
+\subsection{Center-First Opening at \coord{F6}}
+
+Most players instinctively click the exact center \coord{F6} $= \zxy{5}{5}$ first, because \coord{F6} maximizes single-click Relic hits at $32/40$ (80\%), beating \coord{E5}'s $28/40$ (70\%).
+The 8 placements that \coord{F6} misses form four pairs:
+\begin{equation}
+\label{eq:miss_f6}
+\mathcal{R}_{\text{miss}}(\coord{F6}) =
+\underbrace{\{(3,0),(4,0)\}}_{\text{top}} \;\cup\;
+\underbrace{\{(3,7),(4,7)\}}_{\text{bottom}} \;\cup\;
+\underbrace{\{(0,3),(0,4)\}}_{\text{left}} \;\cup\;
+\underbrace{\{(7,3),(7,4)\}}_{\text{right}}.
+\end{equation}
+The four pairs sit on opposite edges of the octagon (Figure~\ref{fig:center_vs_opt}a).
+No single Big click can reach two opposite edges simultaneously:
+\begin{itemize}
+  \item \textbf{Naive orthogonal second probe} (e.g., \coord{F3} $= \zxy{5}{2}$): hits only one edge pair ($2/8$), giving $(32+2)/40 = 85.0\%$ Relic recovery in two probes (and at most $38/40 = 95.0\%$ even with a third probe).
+  \item \textbf{Best diagonal second probe} (e.g., \coord{D4} $= \zxy{3}{3}$): bridges the top and left edge pairs, hitting $4/8$ and reaching $(32+4)/40 = 90.0\%$ Relic recovery in two probes.
+  \item \textbf{Optimal adaptive three-probe recovery} (\coord{F6} $\to$ \coord{D4} $\to$ \coord{H8}): if \coord{D4} also misses, the remaining 4 placements lie on the bottom and right edges, all hit by \coord{H8} $= \zxy{7}{7}$ on click 3. By Lemma~\ref{lem:corner}, those 4 boards still finish on clicks 4, 5, and 6, achieving $40/40 = 100\%$ Relic recovery with the same mean clicks:
+  \begin{equation}
+  \label{eq:center_3probe_mean}
+  \mu_{\text{3-probe}} = \frac{32\cdot 4 + 4\cdot 5 + 4\cdot 6}{40} = \frac{172}{40} = 4.30,
+  \qquad
+  \sigma^2_{\text{3-probe}} = 0.8(0.3)^2 + 0.1(0.7)^2 + 0.1(1.7)^2 = 0.41.
+  \end{equation}
+\end{itemize}
+Although \coord{F6} $\to$ \coord{D4} $\to$ \coord{H8} matches the 4.30-click mean, \coord{E5} $\to$ \coord{G7} dominates it on Relic clicks.
+The two-probe opening cuts click variance almost in half ($0.21$ vs.\ $0.41$), caps worst-case Relic clicks at 5 instead of 6, and preserves at least one spare click on 100\% of boards.
+By contrast, the three-probe recovery leaves zero slack on 10\% of boards, where any Doubt adjacent to the Relic forces a hard trade-off.
+A fourth probe can never recover the Relic in 6 clicks, because at most two clicks remain after click 4 while Lemma~\ref{lem:corner} requires three.
+
+\subsection{Dodging Doubt and Spending Spare Clicks}
+
+If an earlier click has partially revealed a $2\times 2$ Doubt adjacent to the Relic and only 1 or 2 Doubt cells along the Relic border remain hidden, two adjustments dodge Doubt without losing the Relic (Figure~\ref{fig:finish}c):
+\begin{enumerate}
+  \item \textbf{Inward or lateral Big shift:} center the finishing Big click on a hidden Relic cell 2 cells away from the critical Doubt cell instead of 1 cell away.
+  \item \textbf{Small ($1\times 1$) substitution:} when the Relic border next to Doubt shrinks to a single corner cell, clear that cell with \textbf{Small} so zero adjacent cells are disturbed. When 2 adjacent Relic cells border an exposed Doubt, the spare click guaranteed by \coord{E5} $\to$ \coord{G7} lets the player replace one risky Big stamp with two safe Small clicks.
+\end{enumerate}
+
+\emph{2-Probe Greedy} opens \coord{E5} $\to$ \coord{G7}, finishes the Relic, and fires its remaining Big clicks near the center or overlapping exposed items.
+\emph{2-Probe Safe} opens and finishes the same way.
+It never fires a blind 4-box Big click while Doubt is unseen and uses zero-enclosure Big overlaps or \textbf{Small} clicks on visible items and safe hidden cells instead.
+
+% ============================================================================
+\section{Strategy Comparison and Entry Choice}
 \label{sec:mc}
 % ============================================================================
 
-To compare full-board strategies under identical conditions, we generated $N = 5{,}000$ boards using the exact placement algorithm and evaluated every policy on the same paired boards under strict live-UI legality (clicks restricted to currently hidden cells).
-Net expected value sums the default macro utility weights from Table~\ref{tab:items} (Relic $+1.00$, Rare Card $+0.42$, Rare Potion $+0.34$, Uncommon Card $+0.24$, Common Potion $+0.18$, Big Gold $+0.14$, Common Card $+0.12$, Small Gold $+0.05$, Doubt $-0.75$).
+To compare full-board strategies under identical conditions, we generated $N = 5{,}000$ boards using the exact placement algorithm and evaluated every policy on the same paired boards.
 Table~\ref{tab:mc} reports exact means and $\pm 1$ standard error ($\text{SE} = s/\sqrt{5000}$).
 
 \begin{table}[htbp]
 \centering
-\caption{Paired Monte Carlo benchmark across $N = 5{,}000$ boards under live UI rules (hidden centers only). Standard errors are $\pm 1\text{ SE}$; \emph{Good} counts all non-Doubt completed rewards (including the Relic).}
+\caption{Paired Monte Carlo benchmark across $N = 5{,}000$ boards. Standard errors are $\pm 1\text{ SE}$; \emph{Good} counts all non-Doubt completed rewards (including the Relic).}
 \label{tab:mc}
 \footnotesize
 \setlength{\tabcolsep}{3.0pt}
@@ -976,26 +965,32 @@ Naive Ctr + Bayes (\coord{F6}) & $88.54 \pm 0.45$ & $12.26 \pm 0.46$ & 53.70\% &
 Ctr 3-Probe (\coord{F6}$\to$\coord{D4}$\to$\coord{H8}) & $100.00 \pm 0.00$ & $11.72 \pm 0.45$ & 47.28\% & 44.12\% & $35.2 \pm 0.3$ & $5.57 \pm 0.02$ & $1.688 \pm 0.005$ \\
 \textbf{2-Probe Greedy (\coord{E5}$\to$\coord{G7})} & $\mathbf{100.00 \pm 0.00}$ & $13.26 \pm 0.48$ & 46.70\% & 43.90\% & $37.6 \pm 0.3$ & $5.74 \pm 0.02$ & $\mathbf{1.691 \pm 0.005}$ \\
 \textbf{2-Probe Safe (\coord{E5}$\to$\coord{G7})} & $\mathbf{99.90 \pm 0.04}$ & $\mathbf{4.00 \pm 0.28}$ & 41.28\% & 37.02\% & $34.1 \pm 0.3$ & $5.19 \pm 0.02$ & $1.653 \pm 0.004$ \\
-Strict Avoid-Curse Solver & $99.86 \pm 0.05$ & $3.88 \pm 0.27$ & 37.82\% & 34.70\% & $31.4 \pm 0.3$ & $4.84 \pm 0.02$ & $1.606 \pm 0.004$ \\
+Strict Avoid-Curse & $99.86 \pm 0.05$ & $3.88 \pm 0.27$ & 37.82\% & 34.70\% & $31.4 \pm 0.3$ & $4.84 \pm 0.02$ & $1.606 \pm 0.004$ \\
 Hard Zero-Curse (0\% cap) & $3.20 \pm 0.25$ & $0.00 \pm 0.00$ & 8.28\% & 6.92\% & $8.5 \pm 0.2$ & $1.01 \pm 0.02$ & $0.187 \pm 0.004$ \\
 \midrule
 \multicolumn{8}{@{}l}{\textbf{3-Click Uncover Future (costs 51--99g, mean 75g)}} \\
 \textbf{Center-First Greedy (\coord{F6})} & $0.00 \pm 0.00$ & $6.98 \pm 0.36$ & 30.38\% & 27.74\% & $22.3 \pm 0.3$ & $3.06 \pm 0.02$ & $\mathbf{0.472 \pm 0.004}$ \\
 \textbf{Center-First Safe (\coord{F6})} & $0.00 \pm 0.00$ & $\mathbf{3.08 \pm 0.24}$ & 25.80\% & 23.84\% & $21.4 \pm 0.3$ & $2.77 \pm 0.02$ & $0.434 \pm 0.004$ \\
 Edge-Bevel Greedy (\coord{C2}) & $0.00 \pm 0.00$ & $7.52 \pm 0.37$ & 22.68\% & 22.42\% & $22.7 \pm 0.3$ & $2.73 \pm 0.02$ & $0.376 \pm 0.004$ \\
-Strict Avoid-Curse Solver & $0.00 \pm 0.00$ & $3.42 \pm 0.26$ & 19.56\% & 19.16\% & $19.9 \pm 0.3$ & $2.32 \pm 0.02$ & $0.342 \pm 0.004$ \\
+Strict Avoid-Curse & $0.00 \pm 0.00$ & $3.42 \pm 0.26$ & 19.56\% & 19.16\% & $19.9 \pm 0.3$ & $2.32 \pm 0.02$ & $0.342 \pm 0.004$ \\
 Hard Zero-Curse (0\% cap) & $0.00 \pm 0.00$ & $0.00 \pm 0.00$ & 0.58\% & 0.60\% & $2.6 \pm 0.1$ & $0.25 \pm 0.01$ & $0.031 \pm 0.001$ \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-Table~\ref{tab:mc} and Figure~\ref{fig:curse}b establish four operational rules:
+Table~\ref{tab:mc} and Figure~\ref{fig:curse}b support these rules:
 \begin{enumerate}
-  \item \textbf{2-Probe Safe dominates the risk-adjusted frontier.} Starting \coord{E5} $\to$ \coord{G7}, finishing the Relic with inside-footprint centers, and refusing blind 4-box bonus clicks cuts Doubt risk by more than two-thirds ($13.26\% \to 4.00\%$). That safety costs only 0.10\% Relic recovery (5 boards out of 5,000 where an exposed Doubt was pinned against the Relic) and 0.038 net EV. Under any run valuation where a second curse costs more than $-1.16$ utility units, computed as $(1.691-1.653)/(0.1326-0.0400) + 0.75 = 1.16$, \emph{2-Probe Safe} strictly beats \emph{2-Probe Greedy}.
-  \item \textbf{Payment Plan outpaces Uncover Future by $+1.22$ utility units.} Comparing the two safe policies ($1.653$ vs.\ $0.434$), \emph{Payment Plan} adds a guaranteed Relic, $+15.5$ percentage points of Rare Card, $+13.2$ points of Rare Potion, and $+12.7$g, while saving an average of 75 gold in exchange for \emph{Debt}. Whenever a shop removal is reachable or the deck tolerates a curse through exhaust, discard, or draw surplus, \emph{Payment Plan} is the stronger entry choice.
-  \item \textbf{In 3-click mode, open at center \coord{F6}.} Because Relic repulsion suppresses central Doubt density, opening at \coord{F6} beats opening at an edge bevel (\coord{C2}) on both reward yield and safety. \emph{3c Center-First Safe} earns $0.434$ EV with $3.08\%$ Doubt, strictly dominating both \emph{3c Edge-Bevel Greedy} ($0.376$ EV, $7.52\%$ Doubt) and the uniform-prior \emph{3c Strict Avoid-Curse Solver} ($0.342$ EV, $3.42\%$ Doubt).
-  \item \textbf{Avoid naive orthogonal center follow-ups.} Clicking \coord{F6} and following a miss with an orthogonal probe (\coord{F3}) drops Relic recovery to 86.84\% while incurring 13.88\% Doubt, strictly dominated by \coord{E5} $\to$ \coord{G7} on both Relic rate and safety.
+  \item \textbf{2-Probe Safe versus 2-Probe Greedy.} Starting \coord{E5} $\to$ \coord{G7}, finishing the Relic with inside-footprint centers, and refusing blind 4-box bonus clicks cuts Doubt risk by more than two-thirds ($13.26\% \to 4.00\%$). The lower risk costs only 0.10\% Relic recovery (5 boards out of 5,000 where an exposed Doubt was pinned against the Relic) and 0.038 net EV. Under any run valuation where a second curse costs more than $1.16$ utility units, computed as $(1.691-1.653)/(0.1326-0.0400) + 0.75 = 1.16$, \emph{2-Probe Safe} strictly beats \emph{2-Probe Greedy}.
+  \item \textbf{Payment Plan outpaces Uncover Future by $+1.22$ utility units.} Between the two safe policies ($1.653$ vs.\ $0.434$), \emph{Payment Plan} adds a guaranteed Relic, $+15.5$ percentage points of Rare Card, $+13.2$ points of Rare Potion, and $+12.7$g, while saving an average of 75 gold in exchange for \emph{Debt}. Whenever a shop removal is reachable or the deck tolerates a curse through exhaust, discard, or draw surplus, \emph{Payment Plan} is the stronger entry choice.
+  \item \textbf{In 3-click mode, open at center \coord{F6}.} Because excluded-volume repulsion suppresses central Doubt density, opening at \coord{F6} beats opening at an edge bevel (\coord{C2}) on both reward yield and safety. \emph{3c Center-First Safe} earns $0.434$ EV with $3.08\%$ Doubt, strictly dominating both \emph{3c Edge-Bevel Greedy} ($0.376$ EV, $7.52\%$ Doubt) and the uniform-prior \emph{3c Strict Avoid-Curse} ($0.342$ EV, $3.42\%$ Doubt).
+  \item \textbf{Avoid naive orthogonal center follow-ups.} Clicking \coord{F6} and following a miss with an orthogonal probe (\coord{F3}) drops Relic recovery to 86.84\% while incurring 13.88\% Doubt; \coord{E5} $\to$ \coord{G7} strictly dominates this opening on both Relic rate and safety.
 \end{enumerate}
+
+No hidden cell on the empty octagon encloses 0 unseen $2\times 2$ boxes.
+Achieving a strict 0.00\% Doubt rate therefore requires opening with \textbf{Small ($1\times 1$)} probes until Doubt is spotted or cleared cells create zero-enclosure Big centers.
+As Table~\ref{tab:mc} shows, hard 0.00\% Doubt play forfeits nearly all reward value: net EV drops from 1.653 to 0.187 in 6-click mode and from 0.434 to 0.031 in 3-click mode.
+Accepting the 3.0\%--3.8\% opening probe risk and switching to curse-safe play afterward gives a better trade-off.
+Finishing the Relic via inside-footprint centers (Theorem~\ref{thm:inside}), completing visible positive items safely, and spending leftover clicks on zero-enclosure Big stamps or safe Small clicks holds total Doubt risk at 3.08\% (3-click) or 4.00\% (6-click).
 
 % ============================================================================
 % STANDALONE 1-PAGE HUMAN QUICK-REFERENCE CHEAT SHEET
@@ -1145,7 +1140,7 @@ Mirror Pair & \coord{E7}/\coord{G5} & $(5,7)_1$/$(7,5)_1$ & $(4,6)_0$/$(6,4)_0$ 
   \item \textbf{Inside-Footprint Rule:} After any Big hit on the $4\times 4$ Relic, you always need 3 more clicks, and 3 hidden centers \emph{inside} the $4\times 4$ always suffice. Inside centers reach at most 1 cell outside the Relic, so they never enclose an unseen $2\times 2$ Doubt.
   \item \textbf{Adjacent Known-Doubt Dodge:} If a partially revealed Doubt borders the Relic, shift your finishing Big center 1 cell away from Doubt's last hidden cell, or spend your spare click to replace a risky Big stamp with \textbf{Small} ($1\times 1$) on the Relic corner cell.
   \item \textbf{Avoid the Outer Rim for Blind Big Clicks:} Sequential placement pushes Doubt away from the center into rows 2 and 10 and columns B and J (up to 6.8\% single-click Doubt risk vs.\ 3.0\% at \coord{F6}).
-  \item \textbf{Safe Click Burn in Live UI:} Cleared cells cannot be clicked in the live UI. To pass a click with 0\% Doubt risk, switch to \textbf{Small} ($1\times 1$) and click any hidden cell outside a known Doubt.
+  \item \textbf{Safe Click Burn:} Cleared cells cannot be clicked. To pass a click with 0\% Doubt risk, switch to \textbf{Small} ($1\times 1$) and click any hidden cell outside a known Doubt.
 \end{enumerate}
 \end{warnbox}
 
