@@ -2381,23 +2381,11 @@ class PredictorBackend:
         lo = int(math.floor(x))
         return lo + (1 if rng.random() < (x - lo) else 0)
 
-    def resolve_batch(self, envs: list[MacroRunEnv], goals_list: dict[str, np.ndarray] | None = None, rng: np.random.Generator | None = None):
+    def predict_raw(self, scens: list[dict], sub_goals: dict[str, np.ndarray] | None = None,
+                    rng: np.random.Generator | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Run batched GPU predictor forward pass on combat scenarios and return averaged `(P, PK, SR, R)` arrays."""
         import torch
-        if not envs:
-            return
         rng = rng or np.random.default_rng(0)
-        # Fur Coat nodes: all enemies start at 1 HP -> instant clean win!
-        active_idx = []
-        for i, e in enumerate(envs):
-            if e.pending_combat.get("fur_coat"):
-                e.apply_combat_result(won=True, hp_end=e.hp, pots_kept_mask=(1 << len(e.potions)) - 1)
-            else:
-                active_idx.append(i)
-        if not active_idx:
-            return
-        sub_envs = [envs[i] for i in active_idx]
-        sub_goals = ({k: v[active_idx] for k, v in goals_list.items()} if goals_list is not None else None)
-        scens = [e.pending_combat["scenario"] for e in sub_envs]
         starts = sts2.FightStarts(scens)
         n = len(scens)
         seed0 = int(rng.integers(0, 1 << 30))
@@ -2456,62 +2444,83 @@ class PredictorBackend:
                         ol = self.net.heads_out(ob, E=E_b, L=L_b, has_dec=False)
                         P_out[b:b + take] = torch.softmax(ol.float(), 1).cpu().numpy()
 
-        P_avg = P_out.reshape(self.shuffles, n, H.NC).mean(0)
-        PK_avg = PK_out.reshape(self.shuffles, n, MAX_POTIONS).mean(0)
-        SR_avg = SR_out.reshape(self.shuffles, n, len(SETUP_RELICS)).mean(0)
-        R_avg = R_out.reshape(self.shuffles, n, H.N_GLOBAL_W).mean(0)
+        return (
+            P_out.reshape(self.shuffles, n, H.NC).mean(0),
+            PK_out.reshape(self.shuffles, n, MAX_POTIONS).mean(0),
+            SR_out.reshape(self.shuffles, n, len(SETUP_RELICS)).mean(0),
+            R_out.reshape(self.shuffles, n, H.N_GLOBAL_W).mean(0),
+        )
 
-        for i, env in enumerate(sub_envs):
-            probs = P_avg[i]
-            probs = probs / max(float(probs.sum()), 1e-8)
-            cls = int(rng.choice(H.NC, p=probs))
-            if cls == 0:
-                env.apply_combat_result(won=False, hp_end=0, pots_kept_mask=0)
+    @classmethod
+    def apply_predicted_one(cls, env: MacroRunEnv, probs: np.ndarray, pk_row: np.ndarray, sr_row: np.ndarray,
+                            r_row: np.ndarray, is_eg: bool, rel_tgt_row: np.ndarray | None, rng: np.random.Generator):
+        probs = probs / max(float(probs.sum()), 1e-8)
+        c_cls = int(rng.choice(H.NC, p=probs))
+        if c_cls == 0:
+            env.apply_combat_result(won=False, hp_end=0, pots_kept_mask=0)
+            return
+        bin_hp = float(H.CENTERS0[c_cls])
+        if env.max_hp > 150 and c_cls == H.NC - 1:
+            hp_end = env.hp
+        else:
+            hp_end = max(1, min(env.max_hp, int(round(bin_hp))))
+        kept_mask = 0
+        for k in range(len(env.potions)):
+            if rng.random() < pk_row[k]:
+                kept_mask |= (1 << k)
+        rel_vals = np.full(len(SETUP_RELICS), -1.0, np.float32)
+        for r_i, (rid, per) in enumerate(SETUP_RELICS):
+            rname = NAMES["relic"][rid]
+            if rname not in env.relics:
                 continue
-            # Preserve >150 HP cleanly when player starts above bin ceiling (149.5)
-            bin_hp = float(H.CENTERS0[cls])
-            if env.max_hp > 150 and cls == H.NC - 1:
-                hp_end = env.hp
-            else:
-                hp_end = max(1, min(env.max_hp, int(round(bin_hp))))
-            kept_mask = 0
-            for k in range(len(env.potions)):
-                if rng.random() < PK_avg[i, k]:
-                    kept_mask |= (1 << k)
-            # Fix setup-relic sampling: never resurrect used Lizard Tail, never double-count target on miss!
-            rel_vals = np.full(len(SETUP_RELICS), -1.0, np.float32)
-            for r_i, (rid, per) in enumerate(SETUP_RELICS):
-                rname = NAMES["relic"][rid]
-                if rname not in env.relics:
-                    continue
-                if rname == "LIZARD_TAIL":
-                    if env.relic_props.get("LIZARD_TAIL", 0) == 1:
-                        rel_vals[r_i] = 1.0  # Already used -> stays used!
-                    else:
-                        # Only risk consuming Lizard Tail on low-HP survival (not 80/80 clean wins)
-                        p_burn = (1.0 - float(SR_avg[i, r_i])) * (1.0 if hp_end <= max(15, int(0.6 * env.max_hp)) else 0.0)
-                        rel_vals[r_i] = 1.0 if (rng.random() < p_burn) else 0.0
+            if rname == "LIZARD_TAIL":
+                if env.relic_props.get("LIZARD_TAIL", 0) == 1:
+                    rel_vals[r_i] = 1.0
                 else:
-                    tgt = int(round(float(sub_goals["relic_goals"][i, r_i, 0]))) if (sub_goals is not None) else (per - 1 if per > 1 else 0)
-                    if rng.random() < SR_avg[i, r_i]:
-                        rel_vals[r_i] = float(tgt)
-                    else:
-                        non_tgt = [v for v in range(max(per, 1)) if v != tgt]
-                        rel_vals[r_i] = float(non_tgt[int(rng.integers(0, len(non_tgt)))]) if non_tgt else float(tgt)
-            if self.is_eg:
-                pots_g = self._stochastic_int(float(R_avg[i, 0]), rng)
-                mhp_d = int(round(float(R_avg[i, 1])))
-                gold_d = int(round(float(R_avg[i, 2])))
-                c_lost = self._stochastic_int(float(R_avg[i, 3]), rng)
-                deck_g = self._stochastic_int(float(R_avg[i, 4]), rng)
-                extra_r = self._stochastic_int(float(R_avg[i, 5]), rng)
+                    p_burn = (1.0 - float(sr_row[r_i])) * (1.0 if hp_end <= max(15, int(0.6 * env.max_hp)) else 0.0)
+                    rel_vals[r_i] = 1.0 if (rng.random() < p_burn) else 0.0
             else:
-                pots_g = mhp_d = gold_d = c_lost = deck_g = extra_r = 0
-            env.apply_combat_result(
-                won=True, hp_end=hp_end, pots_kept_mask=kept_mask,
-                max_hp_delta=mhp_d, gold_delta=gold_d, pots_gained=pots_g,
-                deck_gain=deck_g, extra_rewards=extra_r, relic_end_vals=rel_vals, cards_lost=c_lost,
-            )
+                tgt = int(round(float(rel_tgt_row[r_i]))) if (rel_tgt_row is not None) else (per - 1 if per > 1 else 0)
+                if rng.random() < sr_row[r_i]:
+                    rel_vals[r_i] = float(tgt)
+                else:
+                    non_tgt = [v for v in range(max(per, 1)) if v != tgt]
+                    rel_vals[r_i] = float(non_tgt[int(rng.integers(0, len(non_tgt)))]) if non_tgt else float(tgt)
+        if is_eg:
+            pots_g = cls._stochastic_int(float(r_row[0]), rng)
+            mhp_d = int(round(float(r_row[1])))
+            gold_d = int(round(float(r_row[2])))
+            c_lost = cls._stochastic_int(float(r_row[3]), rng)
+            deck_g = cls._stochastic_int(float(r_row[4]), rng)
+            extra_r = cls._stochastic_int(float(r_row[5]), rng)
+        else:
+            pots_g = mhp_d = gold_d = c_lost = deck_g = extra_r = 0
+        env.apply_combat_result(
+            won=True, hp_end=hp_end, pots_kept_mask=kept_mask,
+            max_hp_delta=mhp_d, gold_delta=gold_d, pots_gained=pots_g,
+            deck_gain=deck_g, extra_rewards=extra_r, relic_end_vals=rel_vals, cards_lost=c_lost,
+        )
+
+    def resolve_batch(self, envs: list[MacroRunEnv], goals_list: dict[str, np.ndarray] | None = None, rng: np.random.Generator | None = None):
+        if not envs:
+            return
+        rng = rng or np.random.default_rng(0)
+        # Fur Coat nodes: all enemies start at 1 HP -> instant clean win!
+        active_idx = []
+        for i, e in enumerate(envs):
+            if e.pending_combat.get("fur_coat"):
+                e.apply_combat_result(won=True, hp_end=e.hp, pots_kept_mask=(1 << len(e.potions)) - 1)
+            else:
+                active_idx.append(i)
+        if not active_idx:
+            return
+        sub_envs = [envs[i] for i in active_idx]
+        sub_goals = ({k: v[active_idx] for k, v in goals_list.items()} if goals_list is not None else None)
+        scens = [e.pending_combat["scenario"] for e in sub_envs]
+        P_avg, PK_avg, SR_avg, R_avg = self.predict_raw(scens, sub_goals=sub_goals, rng=rng)
+        for i, env in enumerate(sub_envs):
+            rt = sub_goals["relic_goals"][i, :, 0] if sub_goals is not None else None
+            self.apply_predicted_one(env, P_avg[i], PK_avg[i], SR_avg[i], R_avg[i], self.is_eg, rt, rng)
 
 
 class RealCombatBackend:
