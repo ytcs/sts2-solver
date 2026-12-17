@@ -28,6 +28,8 @@ sys.path.insert(0, os.path.join(ROOT, "rl"))
 import sts2  # noqa: E402
 from model import DEV, TxBlock, mlp  # noqa: E402
 from .sim import (  # noqa: E402
+    ACT_IDX,
+    ACT_NAMES,
     CARD_ID,
     CHARACTERS,
     ENCH_ID,
@@ -37,6 +39,7 @@ from .sim import (  # noqa: E402
     MAX_MAP_TOK,
     MAX_OPTIONS,
     MAX_POTIONS,
+    N_EVENTS,
     OPT_IDX,
     OPT_KINDS,
     POTION_ID,
@@ -50,15 +53,19 @@ from .sim import (  # noqa: E402
 CHAR_IDX = {c: i for i, c in enumerate(CHARACTERS)}
 MAX_DECK_UNIQ = 36
 MAX_RELIC_TOK = 24
-GLOBAL_DIM = 20
+MAX_REM_ELITES = 3
+GLOBAL_DIM = 27
 
 
 def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = None) -> dict[str, np.ndarray]:
     """Pack a list of MacroRunEnvs (optionally with lightweight counterfactual overrides for shadow pricing) into numpy tensors."""
     B = len(envs)
     char_id = np.zeros(B, np.int64)
+    act_id = np.zeros(B, np.int64)
     glob = np.zeros((B, GLOBAL_DIM), np.float32)
     boss_id = np.zeros((B, 2), np.int64)
+    rem_elite_id = np.zeros((B, MAX_REM_ELITES), np.int64)
+    elig_events = np.zeros((B, N_EVENTS), np.float32)
     deck_cid = np.zeros((B, MAX_DECK_UNIQ), np.int64)
     deck_upg = np.zeros((B, MAX_DECK_UNIQ), np.int64)
     deck_enc = np.zeros((B, MAX_DECK_UNIQ), np.int64)
@@ -76,6 +83,7 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
     opt_upg = np.zeros((B, MAX_OPTIONS), np.int64)
     opt_rid = np.zeros((B, MAX_OPTIONS), np.int64)
     opt_pid = np.zeros((B, MAX_OPTIONS), np.int64)
+    opt_eid = np.zeros((B, MAX_OPTIONS), np.int64)
     opt_nums = np.zeros((B, MAX_OPTIONS, 6), np.float32)
     opt_mask = np.zeros((B, MAX_OPTIONS), np.bool_)
     opt_map_rc = np.zeros((B, MAX_OPTIONS, 2), np.int64)
@@ -92,6 +100,7 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
 
         sub = e.map["sub"].get((e.row, e.col), (0, 0, 0, 0, 0, 0, 0))
         char_id[b] = CHAR_IDX.get(e.character, 0)
+        act_id[b] = ACT_IDX.get(e.act_name, 0)
         glob[b] = [
             hp / max(1.0, float(max_hp)),
             np.log1p(max(0, hp)) / 5.0,
@@ -113,6 +122,13 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
             sub[3] / 10.0,  # max events left in act
             sub[5] / 6.0,  # min unavoidable elites left in act
             sub[6] / 15.0,  # floors to boss
+            e.weak_left / 3.0,  # remaining easy-pool hallway fights before hard pool
+            e.unknown_odds["M"],  # ? room pity odds: Monster
+            e.unknown_odds["S"],  # ? room pity odds: Shop
+            e.unknown_odds["T"],  # ? room pity odds: Treasure
+            1.0 if e.last_room == "S" else 0.0,  # shop excluded immediately after shop
+            float(e.boss_phase),  # Act 3 A10 double-boss phase (0 or 1)
+            1.0 if e.darv_seen else 0.0,  # Act 2 Darv seen -> shifts Act 3 Ancient pool
         ]
         # Lossless reachable Act map DAG from current (row, col)
         rmask = e.map["reach"].get((e.row, e.col))
@@ -122,7 +138,6 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
             map_cur[b, 0] = e.row
             map_cur[b, 1] = e.col
             rc_all = e.map["reach_rc"][(e.row, e.col)]
-            # Include all strictly future reachable nodes (current node is already fused into global token)
             fut = rc_all[rc_all[:, 0] > e.row]
             k_tok = min(len(fut), MAX_MAP_TOK)
             if k_tok > 0:
@@ -130,11 +145,21 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
                 map_tok_mask[b, :k_tok] = True
         for j, b_enc in enumerate(e.bosses[:2]):
             boss_id[b, j] = ENC_ID.get(b_enc, 0) + 1
+        # Remaining possible Act elites (no repeat until all 3 seen)
+        for j, el_enc in enumerate(e.remaining_elites()[:MAX_REM_ELITES]):
+            rem_elite_id[b, j] = ENC_ID.get(el_enc, 0) + 1
+        # State-conditioned eligible unvisited event pool in current Act (respects gold/HP/potions overrides!)
+        if ov is None:
+            elig_events[b] = e.eligible_event_mask()
+        else:
+            old_s = (e.hp, e.max_hp, e.gold, e.potions)
+            e.hp, e.max_hp, e.gold, e.potions = hp, max_hp, gold, pots
+            elig_events[b] = e.eligible_event_mask()
+            e.hp, e.max_hp, e.gold, e.potions = old_s
         # Compressed deck tokens
         cnt = Counter((c.cid, c.upgrade, c.enchant) for c in e.deck)
         items = list(cnt.items())
         if extra_upg and items:
-            # Counterfactual +1 upgrade on first unupgraded card
             for idx_i, ((cid, up, en), k) in enumerate(items):
                 if up == 0:
                     items[idx_i] = ((cid, 1, en), k)
@@ -157,6 +182,7 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
                 opt_upg[b, j] = min(3, max(0, o.upgrade))
                 opt_rid[b, j] = o.relic_id
                 opt_pid[b, j] = o.potion_id
+                opt_eid[b, j] = o.event_id
                 opt_nums[b, j] = o.nums
                 if o.kind == "MAP" and o.payload is not None:
                     opt_map_rc[b, j, 0] = int(o.payload[0])
@@ -164,12 +190,13 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
                     opt_is_map[b, j] = True
 
     return dict(
-        char_id=char_id, glob=glob, boss_id=boss_id,
+        char_id=char_id, act_id=act_id, glob=glob, boss_id=boss_id,
+        rem_elite_id=rem_elite_id, elig_events=elig_events,
         deck_cid=deck_cid, deck_upg=deck_upg, deck_enc=deck_enc, deck_cnt=deck_cnt,
         rel_id=rel_id, rel_val=rel_val, pot_id=pot_id,
         map_room=map_room, map_edges=map_edges, map_cur=map_cur,
         map_tok_rc=map_tok_rc, map_tok_mask=map_tok_mask,
-        opt_kind=opt_kind, opt_cid=opt_cid, opt_upg=opt_upg, opt_rid=opt_rid, opt_pid=opt_pid,
+        opt_kind=opt_kind, opt_cid=opt_cid, opt_upg=opt_upg, opt_rid=opt_rid, opt_pid=opt_pid, opt_eid=opt_eid,
         opt_nums=opt_nums, opt_mask=opt_mask, opt_map_rc=opt_map_rc, opt_is_map=opt_is_map,
     )
 
@@ -251,18 +278,21 @@ class MacroNet(nn.Module):
         self.pot_emb = nn.Embedding(len(nm["potion"]) + 1, e, padding_idx=0)
         self.boss_emb = nn.Embedding(len(nm["encounter"]) + 1, e, padding_idx=0)
         self.char_emb = nn.Embedding(max(6, len(CHARACTERS)), 16)
+        self.act_emb = nn.Embedding(len(ACT_NAMES), 8)
+        self.event_emb = nn.Embedding(N_EVENTS + 1, 16, padding_idx=0)
         self.opt_kind_emb = nn.Embedding(len(OPT_KINDS), 16)
 
-        self.glob_enc = mlp(GLOBAL_DIM + 16, d, d)
+        self.glob_enc = mlp(GLOBAL_DIM + 16 + 8, d, d)
         self.boss_enc = mlp(e, d, d)
         self.deck_enc = mlp(e + 8 + 8 + 1, d, d)
         self.rel_enc = mlp(e + 1, d, d)
         self.pot_enc = mlp(e, d, d)
         self.map_enc = MapDAGEncoder(d)
-        self.opt_enc = mlp(16 + e + 8 + e + e + 6, 2 * d, d)
+        self.elig_ev_enc = mlp(N_EVENTS, d, d)
+        self.opt_enc = mlp(16 + e + 8 + e + e + 16 + 6, 2 * d, d)
 
-        # 7 token types: 0 global, 1 boss, 2 deck, 3 relic, 4 potion, 5 map_node, 6 option
-        self.tok_type = nn.Embedding(7, d)
+        # 9 token types: 0 global, 1 boss, 2 rem_elite, 3 deck, 4 relic, 5 potion, 6 map_node, 7 elig_events, 8 option
+        self.tok_type = nn.Embedding(9, d)
         self.blocks = nn.ModuleList([TxBlock(d, nhead=nhead, ffn_mult=ffn_mult) for _ in range(layers)])
         self.final_norm = nn.LayerNorm(d)
 
@@ -283,9 +313,12 @@ class MacroNet(nn.Module):
         if state_only:
             g_in = g_in.clone()
             g_in[:, 13] = 0.0  # screen-invariant state value V_macro(state)
-        g_t = (self.glob_enc(torch.cat([g_in, self.char_emb(batch["char_id"])], -1)) + h_cur + tw[0]).unsqueeze(1)
+        g_t = (self.glob_enc(torch.cat([g_in, self.char_emb(batch["char_id"]), self.act_emb(batch["act_id"])], -1)) + h_cur + tw[0]).unsqueeze(1)
         b_p = batch["boss_id"] > 0
         b_t = self.boss_enc(self.boss_emb(batch["boss_id"])) + tw[1]
+
+        el_p = batch["rem_elite_id"] > 0
+        el_t = self.boss_enc(self.boss_emb(batch["rem_elite_id"])) + tw[2]
 
         d_p = batch["deck_cid"] > 0
         d_t = self.deck_enc(torch.cat([
@@ -293,21 +326,24 @@ class MacroNet(nn.Module):
             self.upg_emb(batch["deck_upg"]),
             self.enc_emb(batch["deck_enc"]),
             batch["deck_cnt"].unsqueeze(-1),
-        ], -1)) + tw[2]
+        ], -1)) + tw[3]
 
         r_p = batch["rel_id"] > 0
-        r_t = self.rel_enc(torch.cat([self.rel_emb(batch["rel_id"]), batch["rel_val"].unsqueeze(-1)], -1)) + tw[3]
+        r_t = self.rel_enc(torch.cat([self.rel_emb(batch["rel_id"]), batch["rel_val"].unsqueeze(-1)], -1)) + tw[4]
 
         p_p = batch["pot_id"] > 0
-        p_t = self.pot_enc(self.pot_emb(batch["pot_id"])) + tw[4]
+        p_t = self.pot_enc(self.pot_emb(batch["pot_id"])) + tw[5]
 
         m_p = batch["map_tok_mask"]
         mrc = batch["map_tok_rc"]
-        m_t = h_map[b_idx.unsqueeze(1), mrc[..., 0], mrc[..., 1]] + tw[5]
+        m_t = h_map[b_idx.unsqueeze(1), mrc[..., 0], mrc[..., 1]] + tw[6]
+
+        ev_t = (self.elig_ev_enc(batch["elig_events"]) + tw[7]).unsqueeze(1)
+        ev_p = torch.ones(B, 1, dtype=torch.bool, device=dev)
 
         if state_only:
-            x = torch.cat([g_t, b_t, d_t, r_t, p_t, m_t], 1)
-            valid = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=dev), b_p, d_p, r_p, p_p, m_p], 1)
+            x = torch.cat([g_t, b_t, el_t, d_t, r_t, p_t, m_t, ev_t], 1)
+            valid = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=dev), b_p, el_p, d_p, r_p, p_p, m_p, ev_p], 1)
         else:
             o_p = batch["opt_mask"]
             orc = batch["opt_map_rc"]
@@ -318,10 +354,11 @@ class MacroNet(nn.Module):
                 self.upg_emb(batch["opt_upg"]),
                 self.rel_emb(batch["opt_rid"]),
                 self.pot_emb(batch["opt_pid"]),
+                self.event_emb(batch["opt_eid"]),
                 batch["opt_nums"],
-            ], -1)) + o_map + tw[6]
-            x = torch.cat([g_t, b_t, d_t, r_t, p_t, m_t, o_t], 1)
-            valid = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=dev), b_p, d_p, r_p, p_p, m_p, o_p], 1)
+            ], -1)) + o_map + tw[8]
+            x = torch.cat([g_t, b_t, el_t, d_t, r_t, p_t, m_t, ev_t, o_t], 1)
+            valid = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=dev), b_p, el_p, d_p, r_p, p_p, m_p, ev_p, o_p], 1)
 
         attn_mask = valid[:, None, None, :]
         for blk in self.blocks:
