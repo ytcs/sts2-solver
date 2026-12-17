@@ -946,7 +946,7 @@ class EntityTransformer(nn.Module):
                 return torch.cat([p, p.new_zeros(B, 1)], 1)
             p_surv = 1.0 - p[:, 0]
             rn = self.res_logits(gctx).float()
-            sc = H._GLOBAL_SCALE_T.to(device=dev, dtype=torch.float32)
+            sc = self.global_scale.float()
             extra = (rn * sc * global_w.float()).sum(1)
             pk_l = self._pot_keep_logits(pot_o, price_o, pot_keep)
             p_spent = 1.0 - torch.sigmoid(pk_l.float())
