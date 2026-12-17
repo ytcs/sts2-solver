@@ -125,10 +125,27 @@ def main():
     print("  Top killers:", ", ".join(f"{k}:{v}" for k, v in res["top_deaths"]), flush=True)
     if a.save_combats:
         os.makedirs(os.path.dirname(os.path.abspath(a.save_combats)), exist_ok=True)
-        # Strip internal _goals for standard sts2 scenario JSON compatibility (keep clean list)
+        # Strip internal keys for standard sts2 scenario JSON compatibility (keep clean list)
         clean = [{k: v for k, v in sc.items() if not k.startswith("_")} for sc in res["recorded"]]
         json.dump(clean, open(a.save_combats, "w"))
-        print(f"  Saved {len(clean)} real-run combat scenarios -> {a.save_combats}", flush=True)
+        # Save sidecar calibration labels (realized outcomes, EpisodeDetails, and V_macro shadow goals) for Stage 5 calibration!
+        meta_rows = [sc for sc in res["recorded"] if "_result" in sc]
+        if meta_rows:
+            stem = a.save_combats[:-5] if a.save_combats.endswith(".json") else a.save_combats
+            meta_path = f"{stem}_meta.npz"
+            idx_m = np.array([i for i, sc in enumerate(res["recorded"]) if "_result" in sc], np.int32)
+            oc_a = np.array([sc["_result"]["oc"] for sc in meta_rows], np.int8)
+            hp_a = np.array([sc["_result"]["hp_end"] for sc in meta_rows], np.int32)
+            seed_a = np.array([sc["_result"]["seed"] for sc in meta_rows], np.uint64)
+            det_a = np.array([sc["_result"]["details"] for sc in meta_rows], np.float32)
+            kw = dict(idx=idx_m, oc=oc_a, hp_end=hp_a, seed=seed_a, details=det_a)
+            if all("_goals" in sc for sc in meta_rows):
+                for gk in ("hp_knots", "global_w", "pot_keep", "relic_goals"):
+                    kw[gk] = np.array([sc["_goals"][gk] for sc in meta_rows], np.float32)
+            np.savez_compressed(meta_path, **kw)
+            print(f"  Saved {len(clean)} real-run combat scenarios -> {a.save_combats} (+ {len(meta_rows)} calibration rows -> {meta_path})", flush=True)
+        else:
+            print(f"  Saved {len(clean)} real-run combat scenarios -> {a.save_combats}", flush=True)
 
 
 if __name__ == "__main__":

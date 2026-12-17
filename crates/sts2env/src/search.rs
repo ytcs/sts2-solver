@@ -19,6 +19,8 @@ pub const HEAD_BIN: i32 = 2;
 pub const HEAD_NB: usize = 75;
 pub const HEAD_NC: usize = HEAD_NB + 1;
 pub const POT: usize = sts2sim::state::MAX_POTIONS;
+pub const EXTRA_GLOBAL_W: usize = 6;
+pub const WORTH_EXTRA: usize = EXTRA_GLOBAL_W + 2 * crate::N_SETUP_RELICS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Worth {
@@ -27,11 +29,25 @@ pub struct Worth {
     // added to u on a win per root potion still in its slot (potions priced by a later fight)
     pub pot: [[f32; HEAD_NC]; POT],
     pub has_pot: bool,
+    // macro extras (global resource weights + setup-relic target bonuses)
+    pub global_w: [f32; EXTRA_GLOBAL_W],
+    pub relic_tgt: [f32; crate::N_SETUP_RELICS],
+    pub relic_bonus: [f32; crate::N_SETUP_RELICS],
+    pub has_extra: bool,
 }
 
 impl Worth {
     pub fn linear() -> Worth {
-        Worth { table: false, u: [0.0; HEAD_NC], pot: [[0.0; HEAD_NC]; POT], has_pot: false }
+        Worth {
+            table: false,
+            u: [0.0; HEAD_NC],
+            pot: [[0.0; HEAD_NC]; POT],
+            has_pot: false,
+            global_w: [0.0; EXTRA_GLOBAL_W],
+            relic_tgt: [0.0; crate::N_SETUP_RELICS],
+            relic_bonus: [0.0; crate::N_SETUP_RELICS],
+            has_extra: false,
+        }
     }
 }
 
@@ -68,16 +84,24 @@ struct Root {
     pots: [u16; POT],
     gold: i32,
     mhp: i32,
+    scen: u32,
+    exact: crate::exact::Root,
 }
 
 impl Default for Root {
     fn default() -> Self {
-        Root { pots: [u16::MAX; POT], gold: i32::MIN, mhp: i32::MIN }
+        Root {
+            pots: [u16::MAX; POT],
+            gold: i32::MIN,
+            mhp: i32::MIN,
+            scen: 0,
+            exact: crate::exact::Root { pots: [u16::MAX; POT], gold: 0, max_hp: 0, upgrades: 0, growth: 0, enchant_inc: 0 },
+        }
     }
 }
 
-fn root_of(cx: &Combat) -> Root {
-    Root { pots: pot_ids(cx), gold: cx.gold, mhp: cx.cr(sts2sim::state::PLAYER).max_hp }
+fn root_of(cx: &Combat, scen: u32, exact: crate::exact::Root) -> Root {
+    Root { pots: pot_ids(cx), gold: cx.gold, mhp: cx.cr(sts2sim::state::PLAYER).max_hp, scen, exact }
 }
 
 // Objective units: per root potion gone from its slot, per card a monster alive or escaped holds (returned only if it dies), per gold lost, per max HP lost.
@@ -109,7 +133,22 @@ fn end_score(cx: &Combat, oc: i8, r: f32, w: &Worth, root: &Root) -> f32 {
         // a worth table values the run state after the fight, which a time-out shares with a win (rewards are outside it)
         OUTCOME_WIN | OUTCOME_TIMEOUT => {
             let c = end_class(cx.cr(0).hp);
-            w.u[c] + if w.has_pot { pot_bonus(w, &held(cx, root), c) } else { 0.0 }
+            let mut s = w.u[c] + if w.has_pot { pot_bonus(w, &held(cx, root), c) } else { 0.0 };
+            if w.has_extra {
+                let (_, res, goals) = crate::EpisodeDetails::of(cx, &root.exact, oc);
+                s += w.global_w[0] * res.pots_gained as f32
+                    + w.global_w[1] * res.max_hp_delta as f32
+                    + w.global_w[2] * res.gold_delta as f32
+                    + w.global_w[3] * res.cards_lost as f32
+                    + w.global_w[4] * res.deck_gain as f32
+                    + w.global_w[5] * res.extra_rewards as f32;
+                for k in 0..crate::N_SETUP_RELICS {
+                    if goals.relic_val[k] >= 0 && (goals.relic_val[k] as f32 - w.relic_tgt[k]).abs() < 0.5 {
+                        s += w.relic_bonus[k];
+                    }
+                }
+            }
+            s
         }
         OUTCOME_LOSS => w.u[0],
         _ => 0.0,
@@ -126,6 +165,7 @@ fn leaf_value(r: &[f32], max_hp: i32, ceiling: i32, cfg: &SearchCfg, w: &Worth, 
         return r[0];
     }
     let p = &r[..HEAD_NC];
+    let extra = if r.len() > HEAD_NC { r[HEAD_NC] } else { 0.0 };
     if w.table {
         let top = if ceiling == i32::MAX { HEAD_NB } else { end_class(ceiling) };
         let mut v = 0.0f32;
@@ -137,7 +177,7 @@ fn leaf_value(r: &[f32], max_hp: i32, ceiling: i32, cfg: &SearchCfg, w: &Worth, 
                 v += p[b] * pot_bonus(w, held, b.min(top));
             }
         }
-        v
+        v + extra
     } else {
         let mx = max_hp.max(1) as f32;
         let half = (HEAD_BIN as f32 - 1.0) / 2.0;
@@ -147,7 +187,7 @@ fn leaf_value(r: &[f32], max_hp: i32, ceiling: i32, cfg: &SearchCfg, w: &Worth, 
             let c = (b as f32 * HEAD_BIN as f32 - half).min(top);
             v += pb * (cfg.win + cfg.hp_bonus * (c / mx).min(1.0));
         }
-        v
+        v + extra
     }
 }
 
@@ -386,6 +426,8 @@ struct Out {
     // Play-out moves are sampled with this uniform from the play-out's own stream: job seeds fix every play-out.
     pol_u: SendPtr<f32>,
     val_kind: SendPtr<u8>,
+    pol_scen: SendPtr<u32>,
+    val_scen: SendPtr<u32>,
     n_pol: AtomicUsize,
     n_val: AtomicUsize,
     shared: usize,
@@ -492,7 +534,7 @@ fn write_row(cx: &mut Combat, buf: &ActionBuf, playable: Option<u16>, obs: SendP
     cx.sync_overflow();
 }
 
-fn pol_row(out: &Out, sim: bool, cx: &Combat, u: f32) -> usize {
+fn pol_row(out: &Out, sim: bool, cx: &Combat, u: f32, scen: u32) -> usize {
     let kind = sim as u8 | (cx.decision.is_some() as u8) << 1;
     out.take_shared();
     let r = out.n_pol.fetch_add(1, Ordering::Relaxed);
@@ -500,6 +542,9 @@ fn pol_row(out: &Out, sim: bool, cx: &Combat, u: f32) -> usize {
     unsafe {
         *out.pol_kind.0.add(r) = kind;
         *out.pol_u.0.add(r) = u;
+        if !out.pol_scen.0.is_null() {
+            *out.pol_scen.0.add(r) = scen;
+        }
     }
     r
 }
@@ -510,11 +555,16 @@ fn unit(s: &mut u64) -> f32 {
 
 const ROLL_SALT: u64 = 0x5DEE_CE66_D1CE_4E5B;
 
-fn val_row(out: &Out, cx: &Combat) -> usize {
+fn val_row(out: &Out, cx: &Combat, scen: u32) -> usize {
     out.take_shared();
     let r = out.n_val.fetch_add(1, Ordering::Relaxed);
     // SAFETY: as in `pol_row`.
-    unsafe { *out.val_kind.0.add(r) = (cx.decision.is_some() as u8) << 1 };
+    unsafe {
+        *out.val_kind.0.add(r) = (cx.decision.is_some() as u8) << 1;
+        if !out.val_scen.0.is_null() {
+            *out.val_scen.0.add(r) = scen;
+        }
+    }
     r
 }
 
@@ -583,7 +633,7 @@ fn sim_run(sim: &mut Sim, mut act: Action, cfg: &SearchCfg, w: &Worth, out: &Out
         let at_leaf = turns >= cfg.leaf_turns as i64 && !(cfg.exact.on && turns < (cfg.leaf_turns + SETTLE_TURNS) as i64 && sim.cx.death_pending());
         if at_leaf || (capped && w.table) {
             let t0 = tsc();
-            let row = val_row(out, &sim.cx);
+            let row = val_row(out, &sim.cx, sim.pots0.scen);
             let buf = ActionBuf::new();
             write_row(&mut sim.cx, &buf, None, out.obs, None, out.val_obs_row(row));
             st.cy_obs += tsc() - t0;
@@ -635,7 +685,7 @@ fn sim_next(sim: &mut Sim, cfg: &SearchCfg, out: &Out, st: &mut SearchStats) -> 
     let t0 = tsc();
     let u = unit(&mut sim.rng);
     let u = if (sim.cx.player.turn_number - sim.start_turn) as i64 >= cfg.greedy_from as i64 { -1.0 } else { u };
-    let row = pol_row(out, true, &sim.cx, u);
+    let row = pol_row(out, true, &sim.cx, u, sim.pots0.scen);
     write_row(&mut sim.cx, &buf, Some(playable), out.obs, Some(out.pol_mask), row);
     st.cy_obs += tsc() - t0;
     st.policy_rows += 1;
@@ -813,7 +863,7 @@ impl Block {
                     return;
                 }
             } else {
-                let row = pol_row(out, false, &self.main, 0.5);
+                let row = pol_row(out, false, &self.main, 0.5, self.scen);
                 write_row(&mut self.main, &buf, Some(playable), out.obs, Some(out.pol_mask), row);
                 self.stats.policy_rows += 1;
                 self.st = RootSt::Pol(row as u32);
@@ -959,7 +1009,7 @@ impl Block {
     fn start_option(&mut self, j: usize, first: Action, lead: bool, cfg: &SearchCfg, w: &Worth, out: &Out, turn: i32) {
         let (base, c) = (j * self.kc, self.kc);
         let n_now = if lead { 1 } else { c };
-        let pots0 = root_of(&self.main);
+        let pots0 = root_of(&self.main, self.scen, self.exact_root);
         for kk in 0..c {
             let sim = &mut self.sims[base + kk];
             sim.pots0 = pots0;
@@ -1698,7 +1748,7 @@ impl Exact {
             return;
         }
         self.nodes[node as usize].v -= cost;
-        let row = val_row(out, cx);
+        let row = val_row(out, cx, self.pots0.scen);
         write_row(cx, &ActionBuf::new(), None, out.obs, None, out.val_obs_row(row));
         self.pending.push((row as u32, node, cx.cr(0).max_hp, hp_ceiling(cx, self.gain), held(cx, &self.pots0)));
         st.value_rows += 1;
@@ -1923,7 +1973,7 @@ impl Block {
         ex.turn = self.main.player.turn_number;
         ex.best = best;
         ex.gain = self.gain;
-        ex.pots0 = root_of(&self.main);
+        ex.pots0 = root_of(&self.main, self.scen, self.exact_root);
         ex.deaths0 = self.main.held_deaths;
         let root = Exact::copy_of(&mut ex.pool, &self.main);
         let ok = ex.add(root, NONE, cfg, &sh.worth[self.scen as usize], out, &mut self.stats) == Some(0);
@@ -2043,7 +2093,7 @@ impl SearchEngine {
     }
 
     pub fn new_with_starts(scen: Vec<(Scenario, ScenarioExtras)>, starts: Vec<Option<Combat>>, jobs: Vec<(u32, u64)>, n_roots: usize, cfg: SearchCfg, threads: usize, record: bool) -> Result<SearchEngine, EnvError> {
-        if scen.is_empty() || cfg.m == 0 || cfg.m > MAX_M || cfg.k == 0 || !(cfg.val_w == 1 || cfg.val_w == HEAD_NC) {
+        if scen.is_empty() || cfg.m == 0 || cfg.m > MAX_M || cfg.k == 0 || !(cfg.val_w == 1 || cfg.val_w == HEAD_NC || cfg.val_w == HEAD_NC + 1) {
             return Err(EnvError::Buffer("bad search configuration"));
         }
         if jobs.iter().any(|&(s, _)| s as usize >= scen.len()) {
@@ -2147,16 +2197,52 @@ impl SearchEngine {
 
     #[allow(clippy::too_many_arguments)]
     pub fn advance_shared(&mut self, pol: Option<&[f32]>, val: Option<&[f32]>, obs: &mut [f32], mask: &mut [u8], pol_kind: &mut [u8], pol_u: &mut [f32], val_kind: &mut [u8]) -> Result<(usize, usize), EnvError> {
+        self.advance_shared_scen(pol, val, obs, mask, pol_kind, pol_u, val_kind, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_shared_scen(
+        &mut self,
+        pol: Option<&[f32]>,
+        val: Option<&[f32]>,
+        obs: &mut [f32],
+        mask: &mut [u8],
+        pol_kind: &mut [u8],
+        pol_u: &mut [f32],
+        val_kind: &mut [u8],
+        pol_scen: Option<&mut [u32]>,
+        val_scen: Option<&mut [u32]>,
+    ) -> Result<(usize, usize), EnvError> {
         let cap = self.shared_rows();
         if obs.len() < cap * OBS_SIZE || mask.len() < cap * ACTION_SPACE || pol_kind.len() < cap || pol_u.len() < cap || val_kind.len() < cap {
             return Err(EnvError::Buffer("request buffers too small, see SearchEngine::shared_rows"));
         }
+        let pol_scen_ptr = match pol_scen {
+            Some(s) => {
+                if s.len() < cap {
+                    return Err(EnvError::Buffer("pol_scen buffer too small"));
+                }
+                s.as_mut_ptr()
+            }
+            None => std::ptr::null_mut(),
+        };
+        let val_scen_ptr = match val_scen {
+            Some(s) => {
+                if s.len() < cap {
+                    return Err(EnvError::Buffer("val_scen buffer too small"));
+                }
+                s.as_mut_ptr()
+            }
+            None => std::ptr::null_mut(),
+        };
         let out = Out {
             obs: SendPtr(obs.as_mut_ptr()),
             pol_mask: SendPtr(mask.as_mut_ptr()),
             pol_kind: SendPtr(pol_kind.as_mut_ptr()),
             pol_u: SendPtr(pol_u.as_mut_ptr()),
             val_kind: SendPtr(val_kind.as_mut_ptr()),
+            pol_scen: SendPtr(pol_scen_ptr),
+            val_scen: SendPtr(val_scen_ptr),
             n_pol: AtomicUsize::new(0),
             n_val: AtomicUsize::new(0),
             shared: cap,

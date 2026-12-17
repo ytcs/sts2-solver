@@ -115,7 +115,7 @@ def run_greedy(net, scens: list[dict], goals_np: dict[str, np.ndarray], seed: in
             sr_end[idx_n] = eg[idx_n, 2:]
             # Exact entity-goal terminal value
             sub_g = {k: v[idx_n] for k, v in goals_np.items()}
-            vals[idx_n] = H.terminal_reward_goals(oc, hp_abs, mhp, er[idx_n], eg[idx_n], sub_g)
+            vals[idx_n] = H.terminal_reward_goals(oc, hp_abs, mhp, er[idx_n], eg[idx_n], **sub_g)
             finished[idx_n] = True
 
     brier = float(np.mean((p_win_root - wins) ** 2))

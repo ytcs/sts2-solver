@@ -731,6 +731,12 @@ class EntityTransformer(nn.Module):
     def heads_out(self, obs, price=None, goals=None, **shape):
         return self.forward(obs, None, policy=False, value=False, _heads=True, price=price, goals=goals, **shape)
 
+    def leaf_out(self, obs, goals=None, **shape):
+        return self.forward(obs, None, policy=False, value=False, _heads="leaf", goals=goals, **shape)
+
+    def heads_out_goals(self, obs, goals=None, **shape):
+        return self.forward(obs, None, policy=False, value=False, _heads="goals", goals=goals, **shape)
+
     def _unpack_goals(self, goals, B, K, dev, dt):
         if goals is None:
             hp_knots = self.default_hp_knots.to(device=dev, dtype=dt).expand(B, H.HP_KNOTS)
@@ -913,6 +919,30 @@ class EntityTransformer(nn.Module):
         pot_o = x[:, 6 + E + H_:6 + E + H_ + K]
         sr_o = x[:, 6 + E + H_ + K:] if self.entity_goals else None
         gctx = torch.cat([player_o, price_o, dec_o], 1)
+        if _heads == "goals":
+            ol = self.outcome_logits(gctx)
+            rn = self.res_logits(gctx)
+            if self.entity_goals:
+                pk_l = self._pot_keep_logits(pot_o, price_o, pot_keep)
+                rh_l = self._relic_hit_logits(sr_o, price_o, sr_bonus)
+                return ol, rn, pk_l, rh_l, pot_p, has_sr
+            return ol, rn, ol.new_zeros(B, K), ol.new_zeros(B, self.n_sr), pot_p, torch.zeros(B, self.n_sr, dtype=torch.bool, device=dev)
+        if _heads == "leaf":
+            ol = self.outcome_logits(gctx)
+            p = torch.softmax(ol.float(), 1)
+            if not self.entity_goals:
+                return torch.cat([p, p.new_zeros(B, 1)], 1)
+            p_surv = 1.0 - p[:, 0]
+            rn = self.res_logits(gctx).float()
+            sc = H._GLOBAL_SCALE_T.to(device=dev, dtype=torch.float32)
+            extra = (rn * sc * global_w.float()).sum(1)
+            pk_l = self._pot_keep_logits(pot_o, price_o, pot_keep)
+            p_spent = 1.0 - torch.sigmoid(pk_l.float())
+            extra = extra - p_surv * (pot_p.float() * pot_keep.float() * p_spent).sum(1)
+            rh_l = self._relic_hit_logits(sr_o, price_o, sr_bonus)
+            p_hit = torch.sigmoid(rh_l.float())
+            extra = extra + p_surv * (has_sr.float() * sr_bonus.float() * p_hit).sum(1)
+            return torch.cat([p, extra.unsqueeze(1)], 1)
         if _heads:
             return self.outcome_logits(gctx)
         if not policy:

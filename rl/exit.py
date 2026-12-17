@@ -44,7 +44,7 @@ def collect(a):
     scen = [s for f in a.fights for s in json.load(open(f))]
     starts = json.load(open(a.starts)) if a.starts else [None] * len(scen)
     assert len(starts) == len(scen), f"--starts lists {len(starts)} states for {len(scen)} scenarios"
-    fs = FastSearch(load(a.ckpt), M=a.M, K=a.K, record=True, roots=a.roots, amp=True, cover=a.cover, futures=a.futures)
+    fs = FastSearch(load(a.ckpt), M=a.M, K=a.K, record=True, roots=a.roots, amp=True, cover=a.cover, futures=a.futures, exact_turn=a.exact_turn)
     W = fs.M
     fs.warm()
     jobs = [(i, att) for att in range(a.attempts) for i in range(len(scen))]
@@ -272,9 +272,12 @@ def train(a):
     def batch_loss(o, m, op, cl, qn, last, vt=None):
         o, m = torch.from_numpy(o).to(DEV), torch.from_numpy(m).to(DEV).long()
         op, cl = torch.from_numpy(op.astype(np.int64)).to(DEV), torch.from_numpy(cl.astype(np.int64)).to(DEV)
-        lg, _, ol = net(o, m, outcome=True)[:3]
+        amp = getattr(a, "amp", False) and DEV.type == "cuda"
+        with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+            lg, _, ol = net(o, m, outcome=True)[:3]
         with torch.no_grad():
-            pl0 = prior(o, m, value=False)[0].float()
+            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+                pl0 = prior(o, m, value=False)[0].float()
             sh = a.c * torch.from_numpy(qn).to(DEV)
             # scatter_add: padded slots (-1 -> 0) add nothing instead of overwriting a real option at action 0
             shift = torch.zeros_like(pl0).scatter_add_(1, op.clamp(min=0), torch.where(op >= 0, sh, 0.0))
@@ -344,6 +347,7 @@ def main():
     c.add_argument("--ckpt", required=True); c.add_argument("--fights", nargs="+", required=True); c.add_argument("--out", required=True)
     c.add_argument("--M", type=int, default=3); c.add_argument("--K", type=int, default=8); c.add_argument("--attempts", type=int, default=2)
     c.add_argument("--cover", action="store_true", help="every distinct legal action is a candidate (the live player's search); records 16 options per decision")
+    c.add_argument("--exact-turn", action="store_true", help="enable exact end-of-turn lethal/survival search during collection")
     c.add_argument("--futures", type=int, default=0, help="--cover: futures per decision in total (0 = K per candidate)")
     c.add_argument("--roots", type=int, default=2048); c.add_argument("--seed", type=int, default=101)
     c.add_argument("--chunk", type=int, default=2048, help="fights per saved part")
@@ -368,6 +372,7 @@ def main():
     t.add_argument("--lam", type=float, default=0.8, help="--value-target td: lambda (1 = realized ending)")
     t.add_argument("--lam-death", type=float, default=None, help="--value-target td: lambda in DEATH_ENCOUNTERS fights (default --lam)")
     t.add_argument("--holdout", type=float, default=0.05); t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--amp", action="store_true", help="bf16 autocast during ExIt training")
     a = ap.parse_args()
     if a.cmd == "train" and a.lam_death is None:
         a.lam_death = a.lam

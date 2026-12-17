@@ -12,13 +12,14 @@ OBS, ACT = sts2.OBS_SIZE, sts2.ACTIONS
 NC = sts2.names()["head_nc"]
 assert NC == heads.NC and sts2.names()["head_bin"] == heads.BIN, "rl/heads.py and the Rust search disagree on the outcome classes"
 WORTH_POT = sts2.names()["worth_pot"]
+WORTH_EXTRA = sts2.names().get("worth_extra", 0)
 WORTH_W = 1 + NC * (1 + WORTH_POT)
 BUCKETS = (256, 512, 1024, 2048, 4096, 8192, 16384)
 GRAPH_E = 8
 
 
-def worth_row(w):
-    r = np.zeros(WORTH_W, np.float32)
+def worth_row(w, with_extra=False):
+    r = np.zeros(WORTH_W + (WORTH_EXTRA if with_extra else 0), np.float32)
     if w is None:
         return r
     u = np.asarray(w["u"], np.float32)
@@ -27,6 +28,18 @@ def worth_row(w):
     r[1:1 + NC] = u
     for slot, row in (w.get("pot") or {}).items():
         r[1 + NC * (1 + int(slot)):1 + NC * (2 + int(slot))] = np.asarray(row, np.float32)
+    if with_extra and WORTH_EXTRA:
+        off = WORTH_W
+        gw = w.get("global_w")
+        if gw is not None:
+            gw_a = np.asarray(gw, np.float32)
+            r[off:off + len(gw_a)] = gw_a
+        rg = w.get("relic_goals")
+        if rg is not None:
+            rg_a = np.asarray(rg, np.float32)
+            nr = rg_a.shape[0]
+            r[off + 6:off + 6 + nr] = rg_a[:, 0]
+            r[off + 6 + nr:off + 6 + 2 * nr] = rg_a[:, 1]
     return r
 
 LEAF_TURNS = 2
@@ -184,8 +197,9 @@ class HostBuffers:
 
     def ensure(self, rows, pol_w, val_w):
         want = {"obs": (rows, OBS), "pol_mask": (rows, ACT), "pol_kind": (rows,), "pol_u": (rows,), "val_kind": (rows,),
+                "pol_scen": (rows,), "val_scen": (rows,),
                 "pol_out": (rows, pol_w), "val_out": (rows, val_w), "ix": (rows + 1024,)}
-        dts = {"pol_mask": np.uint8, "pol_kind": np.uint8, "val_kind": np.uint8, "ix": np.int64}
+        dts = {"pol_mask": np.uint8, "pol_kind": np.uint8, "val_kind": np.uint8, "pol_scen": np.uint32, "val_scen": np.uint32, "ix": np.int64}
         for name, shape in want.items():
             cur = self.a.get(name)
             if cur is not None and cur.shape[0] >= shape[0] and cur.shape[1:] == shape[1:]:
@@ -247,18 +261,19 @@ class FastSearch:
         self._copy = torch.cuda.Stream() if self.cuda else None
         self.use_graphs = self.cuda
 
-    def _run(self, fn, obs_np, obs_t, mask_t=None, u_t=None):
+    def _run(self, fn, obs_np, obs_t, mask_t=None, u_t=None, g_t=None):
         E, L, dec = host_shapes(obs_np)
         nd = int(dec.sum())
         uk = lambda i: {} if u_t is None else {"u": u_t if i is None else u_t[i]}
+        gk = lambda i: {} if g_t is None else {"goals": g_t if i is None else {k: v[i] for k, v in g_t.items()}}
         if nd == 0:
-            return fn(obs_t, mask_t, E=E, L=L, has_dec=False, **uk(None))
+            return fn(obs_t, mask_t, E=E, L=L, has_dec=False, **uk(None), **gk(None))
         if nd == len(dec):
-            return fn(obs_t, mask_t, E=E, L=L, has_dec=True, **uk(None))
+            return fn(obs_t, mask_t, E=E, L=L, has_dec=True, **uk(None), **gk(None))
         i1 = torch.from_numpy(np.flatnonzero(dec)).to(DEV)
         i0 = torch.from_numpy(np.flatnonzero(~dec)).to(DEV)
-        r0 = fn(obs_t[i0], None if mask_t is None else mask_t[i0], E=E, L=L, has_dec=False, **uk(i0))
-        r1 = fn(obs_t[i1], None if mask_t is None else mask_t[i1], E=E, L=L, has_dec=True, **uk(i1))
+        r0 = fn(obs_t[i0], None if mask_t is None else mask_t[i0], E=E, L=L, has_dec=False, **uk(i0), **gk(i0))
+        r1 = fn(obs_t[i1], None if mask_t is None else mask_t[i1], E=E, L=L, has_dec=True, **uk(i1), **gk(i1))
         out = r0.new_empty((len(dec),) + r0.shape[1:])
         out[i0] = r0
         out[i1] = r1
@@ -374,36 +389,55 @@ class FastSearch:
         G["event"].record()
 
     @torch.no_grad()
-    def _evaluate(self, G, n_pol, n_val):
-        if self.use_graphs:
+    def _evaluate(self, G, n_pol, n_val, goals_t=None, leaf_extra=False):
+        if self.use_graphs and goals_t is None and not leaf_extra:
             return self._evaluate_graphs(G, n_pol, n_val)
         M = self.M
+        vw = (NC + 1) if leaf_extra else self.val_w
         if n_pol:
             obs = G["obs_t"][:n_pol].to(DEV, non_blocking=True)
             mask = G["pol_mask_t"][:n_pol].to(DEV, non_blocking=True)
             u = G["pol_u_t"][:n_pol].to(DEV, non_blocking=True)
+            pg = None
+            if goals_t is not None:
+                ps = torch.from_numpy(G["pol_scen"][:n_pol].astype(np.int64)).to(DEV, non_blocking=True)
+                pg = {k: v[ps] for k, v in goals_t.items()}
+
             def pol_fn(net):
-                def pol(o, m, u, **shape):
-                    lg, _ = net(o, m, value=False, **shape)
+                use_g = getattr(net, "entity_goals", False)
+
+                def pol(o, m, u, goals=None, **shape):
+                    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp and self.cuda):
+                        lg, _ = net(o, m, value=False, **({"goals": goals} if use_g and goals is not None else {}), **shape)
                     p = torch.softmax(lg.float(), 1)
                     tp, ti = p.topk(M, 1)
                     act = _sample(p, u)
                     return torch.cat([ti.float(), tp, act.float().unsqueeze(1)], 1)
                 return pol
-            res = self._run(pol_fn(self.roll_net), G["obs"][:n_pol], obs, mask, u)
+            res = self._run(pol_fn(self.roll_net), G["obs"][:n_pol], obs, mask, u, pg)
             if self.roll_net is not self.net:
                 ir = np.flatnonzero((G["pol_kind"][:n_pol] & 1) == 0)
                 if len(ir):
                     ir_t = torch.from_numpy(ir).to(DEV)
-                    res[ir_t] = self._run(pol_fn(self.net), G["obs"][ir], obs[ir_t], mask[ir_t], u[ir_t])
+                    pg_r = None if pg is None else {k: v[ir_t] for k, v in pg.items()}
+                    res[ir_t] = self._run(pol_fn(self.net), G["obs"][ir], obs[ir_t], mask[ir_t], u[ir_t], pg_r)
             G["pol_out_t"][:n_pol].copy_(res, non_blocking=True)
         if n_val:
             vo_np, vo = self._val_obs(G, n_val)
-            def val(o, m, **shape):
-                if self.dist:
-                    return torch.softmax(self.net.heads_out(o, **shape), 1)
-                return self.net(o, None, policy=False, **shape)[1].unsqueeze(1)
-            G["val_out_t"][:n_val].copy_(self._run(val, vo_np, vo).view(n_val, self.val_w), non_blocking=True)
+            vg = None
+            if goals_t is not None:
+                vs = torch.from_numpy(G["val_scen"][:n_val].astype(np.int64)).to(DEV, non_blocking=True)
+                vg = {k: v[vs] for k, v in goals_t.items()}
+            use_g = getattr(self.net, "entity_goals", False)
+
+            def val(o, m, goals=None, **shape):
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp and self.cuda):
+                    if leaf_extra:
+                        return self.net.leaf_out(o, goals=goals if use_g else None, **shape).float()
+                    if self.dist:
+                        return torch.softmax(self.net.heads_out(o, **({"goals": goals} if use_g and goals is not None else {}), **shape).float(), 1)
+                    return self.net(o, None, policy=False, **({"goals": goals} if use_g and goals is not None else {}), **shape)[1].float().unsqueeze(1)
+            G["val_out_t"][:n_val].copy_(self._run(val, vo_np, vo, g_t=vg).view(n_val, vw), non_blocking=True)
         if self.cuda:
             G["event"].record()
 
@@ -414,22 +448,35 @@ class FastSearch:
         return G["obs"][s - n:s][::-1], G["obs_t"][s - n:s].to(DEV, non_blocking=True).flip(0)
 
     @staticmethod
-    def _advance(G, pol=None, val=None):
+    def _advance(G, pol=None, val=None, track_scen=False):
+        if track_scen:
+            return G["eng"].advance_shared(G["obs"], G["pol_mask"], G["pol_kind"], G["pol_u"], G["val_kind"], pol, val, G["pol_scen"], G["val_scen"])
         return G["eng"].advance_shared(G["obs"], G["pol_mask"], G["pol_kind"], G["pol_u"], G["val_kind"], pol, val)
 
     def _collect(self, g):
         if self.cuda:
             g["event"].synchronize()
 
-    def run(self, scenarios, job_scen, job_seed, starts=None, worth=None):
+    def run(self, scenarios, job_scen, job_seed, starts=None, worth=None, goals=None):
         if isinstance(scenarios, dict):
             scenarios = [scenarios]
         wt = None
+        has_extra = False
         if worth is not None and any(w is not None for w in worth):
             if not self.dist:
                 raise ValueError("a worth table needs dist value rows (an outcome-head network)")
             assert len(worth) == len(scenarios)
-            wt = np.stack([worth_row(w) for w in worth])
+            has_extra = bool(WORTH_EXTRA) and any(
+                w is not None and (w.get("global_w") is not None or w.get("relic_goals") is not None)
+                for w in worth
+            )
+            wt = np.stack([worth_row(w, with_extra=has_extra) for w in worth])
+        goals_t = None
+        if goals is not None and (getattr(self.net, "entity_goals", False) or getattr(self.roll_net, "entity_goals", False)):
+            goals_t = {k: torch.as_tensor(v, dtype=torch.float32, device=DEV) for k, v in goals.items()}
+        leaf_extra = bool(has_extra and goals_t is not None and self.dist and getattr(self.net, "entity_goals", False))
+        run_val_w = (NC + 1) if leaf_extra else self.val_w
+        track_scen = goals_t is not None
         job_scen = np.ascontiguousarray(job_scen, np.uint32)
         job_seed = np.ascontiguousarray(job_seed, np.uint64)
         nj = len(job_scen)
@@ -444,7 +491,7 @@ class FastSearch:
             eng = sts2._SearchEngine(sj, job_scen[idx], job_seed[idx], n_roots=max(1, self.roots // self.groups), m=self.M, k=self.K,
                                      roll_cap=self.roll_cap, max_steps=self.max_steps, win=1.0, loss=-1.0, hp_bonus=0.5, threads=min(self.threads, nb),
                                      record=self.record, starts=starts, leaf_turns=self.leaf_turns,
-                                     turn_cap=heads.TURN_CAP, val_w=self.val_w, worth=wt, clairvoyant=self.clairvoyant,
+                                     turn_cap=heads.TURN_CAP, val_w=run_val_w, worth=wt, clairvoyant=self.clairvoyant,
                                      cover=self.cover, futures=self.futures, hp_cap=self.hp_cap, pot_cost=self.pot_cost, greedy_from=self.greedy_from, stolen_cost=self.stolen_cost, gold_cost=self.gold_cost,
                                      maxhp_cost=self.maxhp_cost,
                                      **({} if self.exact is None else {"exact": True, **{"ex_" + k: v for k, v in self.exact.items()}}))
@@ -452,7 +499,7 @@ class FastSearch:
             while len(self._bufs) <= gi:
                 self._bufs.append(HostBuffers(self.cuda))
             B = self._bufs[gi]
-            B.ensure(shared, 2 * self.M + 1, self.val_w)
+            B.ensure(shared, 2 * self.M + 1, run_val_w)
             G = dict(eng=eng, idx=idx, n_pol=0, n_val=0, shared=shared)
             for name, arr in B.a.items():
                 G[name], G[name + "_t"] = arr, B.t[name]
@@ -460,19 +507,19 @@ class FastSearch:
                 G["event"] = torch.cuda.Event()
             groups.append(G)
         for G in groups:
-            G["n_pol"], G["n_val"] = self._advance(G)
-            self._evaluate(G, G["n_pol"], G["n_val"])
+            G["n_pol"], G["n_val"] = self._advance(G, track_scen=track_scen)
+            self._evaluate(G, G["n_pol"], G["n_val"], goals_t=goals_t, leaf_extra=leaf_extra)
         active = list(groups)
         while active:
             for G in list(active):
                 self._collect(G)
                 npol, nval = G["n_pol"], G["n_val"]
-                G["n_pol"], G["n_val"] = self._advance(G, G["pol_out"][:npol], G["val_out"][:nval].reshape(-1))
+                G["n_pol"], G["n_val"] = self._advance(G, G["pol_out"][:npol], G["val_out"][:nval].reshape(-1), track_scen=track_scen)
                 if G["n_pol"] == 0 and G["n_val"] == 0:
                     assert G["eng"].finished()
                     active.remove(G)
                     continue
-                self._evaluate(G, G["n_pol"], G["n_val"])
+                self._evaluate(G, G["n_pol"], G["n_val"], goals_t=goals_t, leaf_extra=leaf_extra)
         self._runs = [(G["idx"], G["eng"]) for G in groups]
         out = np.zeros((nj, 9), np.float32)
         det = np.zeros((nj, sts2.DETAILS_COLS), np.float32)
@@ -490,7 +537,7 @@ class FastSearch:
         self.stats = dict(tot)
         return out
 
-    def decide_many(self, scenario, sim, seeds, worth=None):
+    def decide_many(self, scenario, sim, seeds, worth=None, goals=None):
         """one root decision searched once per seed, all in one batched run (the same results as len(seeds) decide() calls)"""
         if self.clairvoyant:
             raise RuntimeError("FastSearch(clairvoyant=True) sees hidden information: diagnostic only, never a live decision")
@@ -498,7 +545,7 @@ class FastSearch:
         self.max_steps, self.record = 1, True
         n = len(seeds)
         try:
-            self.run([scenario], np.zeros(n, np.uint32), np.asarray(seeds, np.uint64), starts=[sim], worth=None if worth is None else [worth])
+            self.run([scenario], np.zeros(n, np.uint32), np.asarray(seeds, np.uint64), starts=[sim], worth=None if worth is None else [worth], goals=goals)
             out, W = [], self.M
             for gi, (_idx, eng) in enumerate(self._runs):
                 for jj in range(len(_idx)):
@@ -509,13 +556,13 @@ class FastSearch:
             self.max_steps, self.record = old
         return [r for _, r in sorted(out, key=lambda x: x[0])]
 
-    def decide(self, scenario, sim, seed=0, worth=None):
+    def decide(self, scenario, sim, seed=0, worth=None, goals=None):
         if self.clairvoyant:
             raise RuntimeError("FastSearch(clairvoyant=True) sees hidden information: diagnostic only, never a live decision")
         old = (self.max_steps, self.record)
         self.max_steps, self.record = 1, True
         try:
-            self.run([scenario], np.zeros(1, np.uint32), np.array([seed], np.uint64), starts=[sim], worth=None if worth is None else [worth])
+            self.run([scenario], np.zeros(1, np.uint32), np.array([seed], np.uint64), starts=[sim], worth=None if worth is None else [worth], goals=goals)
             acts, searched, opts, p, q, legal, exact = self._runs[0][1].moves(0)
         finally:
             self.max_steps, self.record = old

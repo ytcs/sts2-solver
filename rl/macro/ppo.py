@@ -280,7 +280,8 @@ def train(a):
         if a.eval_every > 0 and (upd % a.eval_every == 0 or upd == a.updates):
             ev_net = ema_net if ema_net is not None else net
             ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV)
-            print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f}", flush=True)
+            bc = " ".join(f"{k[:3]}={v:.2f}" for k, v in ev["by_char"].items())
+            print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} | {bc}", flush=True)
 
         if a.save_every > 0 and (upd % a.save_every == 0 or upd == a.updates):
             save_macro(a.out, net, net_args, total_steps)

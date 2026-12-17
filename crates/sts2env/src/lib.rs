@@ -163,7 +163,7 @@ impl Default for EpisodeGoals {
     }
 }
 
-pub const DETAILS_COLS: usize = 16 + N_SETUP_RELICS;
+pub const DETAILS_COLS: usize = 16 + N_SETUP_RELICS + sts2sim::state::MAX_POTIONS + 4;
 
 /// Full lossless combat-end readback for Stage 6 macro (shared by `BatchEnv` and `SearchEngine`).
 #[derive(Clone, Copy, Debug)]
@@ -185,6 +185,8 @@ pub struct EpisodeDetails {
     pub pots_root: u16,
     pub pots_kept: u16,
     pub relic_val: [i32; N_SETUP_RELICS],
+    pub pots_end: [i32; sts2sim::state::MAX_POTIONS],
+    pub lost_chunks: [u32; 4],
 }
 
 impl Default for EpisodeDetails {
@@ -194,6 +196,8 @@ impl Default for EpisodeDetails {
             upgrades: 0, growth: 0, enchant_inc: 0, hunt: 0, grimoire: 0, dummy: 0,
             lava_lamp: 0, pet_hp: 0, lizard_used: 0, pots_root: 0, pots_kept: 0,
             relic_val: [-1; N_SETUP_RELICS],
+            pots_end: [-1; sts2sim::state::MAX_POTIONS],
+            lost_chunks: [0; 4],
         }
     }
 }
@@ -219,6 +223,18 @@ impl EpisodeDetails {
                 }
             }
         }
+        let mut pots_end = [-1i32; sts2sim::state::MAX_POTIONS];
+        for (k, &pid) in eo.pots_end.iter().enumerate() {
+            if pid != u16::MAX {
+                pots_end[k] = pid as i32;
+            }
+        }
+        let lost_chunks = [
+            (eo.lost & 0xF_FFFF) as u32,
+            ((eo.lost >> 20) & 0xF_FFFF) as u32,
+            ((eo.lost >> 40) & 0xF_FFFF) as u32,
+            ((eo.lost >> 60) & 0xF_FFFF) as u32,
+        ];
         let det = EpisodeDetails {
             pots_spent: eo.pots_gone() as i32,
             pots_gained,
@@ -237,6 +253,8 @@ impl EpisodeDetails {
             pots_root: eo.pots_root,
             pots_kept: eo.pots_kept,
             relic_val,
+            pots_end,
+            lost_chunks,
         };
         let res = EpisodeResources {
             pots_spent: det.pots_spent,
@@ -269,8 +287,17 @@ impl EpisodeDetails {
         row[13] = self.lizard_used as f32;
         row[14] = self.pots_root as f32;
         row[15] = self.pots_kept as f32;
+        let off_sr = 16;
         for (j, &v) in self.relic_val.iter().enumerate() {
-            row[16 + j] = v as f32;
+            row[off_sr + j] = v as f32;
+        }
+        let off_pot = off_sr + N_SETUP_RELICS;
+        for (j, &v) in self.pots_end.iter().enumerate() {
+            row[off_pot + j] = v as f32;
+        }
+        let off_lost = off_pot + sts2sim::state::MAX_POTIONS;
+        for (j, &v) in self.lost_chunks.iter().enumerate() {
+            row[off_lost + j] = v as f32;
         }
     }
 }

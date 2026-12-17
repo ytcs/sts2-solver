@@ -1738,7 +1738,8 @@ class MacroRunEnv:
                             timed_out: bool = False, cards_lost: int = 0,
                             upgrades: int | None = None, growth: int | None = None, enchant_inc: int | None = None,
                             hunt: int | None = None, grimoire: int | None = None, dummy: int | None = None,
-                            lava_lamp_clean: bool | None = None, pet_hp: int | None = None):
+                            lava_lamp_clean: bool | None = None, pet_hp: int | None = None,
+                            pots_end_ids: np.ndarray | None = None, lost_chunks: np.ndarray | None = None):
         """Apply realized or sampled combat outcome and advance to post-combat rewards / next act."""
         assert self.pending_combat is not None
         pc = self.pending_combat
@@ -1764,14 +1765,23 @@ class MacroRunEnv:
         else:
             self.gold = max(0, self.gold + int(gold_delta))
 
-        # Update potions from kept bitmask
-        kept = [p for i, p in enumerate(self.potions) if (int(pots_kept_mask) >> i) & 1]
-        self.potions = kept
-        for _ in range(max(0, int(pots_gained))):
-            if len(self.potions) < self.max_potion_slots and "SOZU" not in self.relics:
-                p = self._draw_potion()
-                if p:
-                    self.potions.append(p)
+        # Update potions: prefer exact combat-end potion IDs (lossless for Alchemize/Entropic Brew/Delicate Frond/Petrified Toad)
+        if pots_end_ids is not None:
+            pnames = NAMES["potion"]
+            exact_pots = []
+            for v in pots_end_ids:
+                pid = int(round(float(v)))
+                if 0 <= pid < len(pnames):
+                    exact_pots.append(pnames[pid])
+            self.potions = exact_pots[:self.max_potion_slots]
+        else:
+            kept = [p for i, p in enumerate(self.potions) if (int(pots_kept_mask) >> i) & 1]
+            self.potions = kept
+            for _ in range(max(0, int(pots_gained))):
+                if len(self.potions) < self.max_potion_slots and "SOZU" not in self.relics:
+                    p = self._draw_potion()
+                    if p:
+                        self.potions.append(p)
 
         # Update persistent setup-relic counters/flags
         if relic_end_vals is not None:
@@ -1782,11 +1792,20 @@ class MacroRunEnv:
                         continue  # Used Lizard Tail can never resurrect!
                     self.relic_props[rname] = v
 
-        # Stolen/lost cards (Thieving Hopper escape)
-        for _ in range(max(0, int(cards_lost))):
-            rems = [i for i, c in enumerate(self.deck) if self._is_removable(c)]
-            if rems:
-                self.deck.pop(self.rng.choice(rems))
+        # Stolen/lost cards (Thieving Hopper escape): prefer exact deck index bitmask when available
+        if lost_chunks is not None:
+            lost_mask = 0
+            for ci, ch in enumerate(lost_chunks):
+                lost_mask |= (int(round(float(ch))) & 0xFFFFF) << (20 * ci)
+            if lost_mask:
+                for idx in range(min(len(self.deck), 80) - 1, -1, -1):
+                    if (lost_mask >> idx) & 1:
+                        self.deck.pop(idx)
+        else:
+            for _ in range(max(0, int(cards_lost))):
+                rems = [i for i, c in enumerate(self.deck) if self._is_removable(c)]
+                if rems:
+                    self.deck.pop(self.rng.choice(rems))
 
         # Exact split: upgrades vs permanent growth (Scythe/GA/ShowOff) vs Goopy enchant_inc
         if upgrades is not None or growth is not None or enchant_inc is not None:
@@ -2271,18 +2290,20 @@ class PredictorBackend:
                 }
 
         with torch.no_grad():
+            use_amp = (self.device.type == "cuda")
             for b in range(0, M, self.batch):
                 ob = torch.from_numpy(obs[b:b + self.batch]).to(self.device)
-                if self.is_eg:
-                    gb = {k: torch.from_numpy(v[b:b + self.batch]).to(self.device) for k, v in goals_tiled.items()}
-                    ol, rn, pkl, srl, _, _ = self.net.heads_out_goals(ob, gb)
-                    P_out[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
-                    PK_out[b:b + self.batch] = torch.sigmoid(pkl.float()).cpu().numpy()
-                    SR_out[b:b + self.batch] = torch.sigmoid(srl.float()).cpu().numpy()
-                    R_out[b:b + self.batch] = (rn.float().cpu().numpy() * H.GLOBAL_SCALE[None, :])
-                else:
-                    ol = self.net.heads_out(ob)
-                    P_out[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
+                with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                    if self.is_eg:
+                        gb = {k: torch.from_numpy(v[b:b + self.batch]).to(self.device) for k, v in goals_tiled.items()}
+                        ol, rn, pkl, srl, _, _ = self.net.heads_out_goals(ob, gb)
+                        P_out[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
+                        PK_out[b:b + self.batch] = torch.sigmoid(pkl.float()).cpu().numpy()
+                        SR_out[b:b + self.batch] = torch.sigmoid(srl.float()).cpu().numpy()
+                        R_out[b:b + self.batch] = (rn.float().cpu().numpy() * H.GLOBAL_SCALE[None, :])
+                    else:
+                        ol = self.net.heads_out(ob)
+                        P_out[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
 
         P_avg = P_out.reshape(self.shuffles, n, H.NC).mean(0)
         PK_avg = PK_out.reshape(self.shuffles, n, MAX_POTIONS).mean(0)
@@ -2297,7 +2318,7 @@ class PredictorBackend:
                 env.apply_combat_result(won=False, hp_end=0, pots_kept_mask=0)
                 continue
             # Preserve >150 HP cleanly when player starts above bin ceiling (149.5)
-            bin_hp = float(H.CENTERS0[cls - 1])
+            bin_hp = float(H.CENTERS0[cls])
             if env.max_hp > 150 and cls == H.NC - 1:
                 hp_end = env.hp
             else:
@@ -2372,6 +2393,7 @@ class RealCombatBackend:
         sub_envs = [envs[i] for i in active_idx]
         sub_goals = ({k: v[active_idx] for k, v in goals_list.items()} if goals_list is not None else None)
         scens = [e.pending_combat["scenario"] for e in sub_envs]
+        rec_start = len(self.recorded_scenarios)
         if self.record:
             for i, sc in enumerate(scens):
                 rec = dict(sc)
@@ -2383,25 +2405,37 @@ class RealCombatBackend:
             from fastsearch import FastSearch
             from .shadow import goals_to_worth
             worth = goals_to_worth(sub_goals, sub_envs) if sub_goals is not None else None
-            # Never double-charge pot_cost when worth table already carries per-slot potion values!
+            # Never double-charge resource costs when worth table already carries exact macro shadow prices!
+            no_w = worth is None
             fs = FastSearch(self.net, M=self.M, K=self.K, cover=self.cover, exact_turn=self.exact_turn, hp_cap=True,
                             roots=min(256, max(1, n)), groups=1, amp=(self.device.type == "cuda"),
-                            pot_cost=(0.0 if worth is not None else 0.06), stolen_cost=0.1, gold_cost=0.0005, maxhp_cost=0.008)
+                            pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
+                            gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0))
             seeds = np.array([e.pending_combat["seed"] for e in sub_envs], np.uint64)
-            res = fs.run(scens, np.arange(n, dtype=np.uint32), seeds, worth=worth)
+            res = fs.run(scens, np.arange(n, dtype=np.uint32), seeds, worth=worth, goals=sub_goals if self.is_eg else None)
             det = fs.details
+            n_sr = len(SETUP_RELICS)
+            off_pot = 16 + n_sr
+            off_lost = off_pot + MAX_POTIONS
             for i, env in enumerate(sub_envs):
                 oc = int(round(res[i, 1]))
                 won = (oc == 1)
                 timed_out = (oc == 5)
                 hp_end = int(round(res[i, 6])) if (won or timed_out) else 0
                 d = det[i]
+                if self.record:
+                    self.recorded_scenarios[rec_start + i]["_result"] = dict(
+                        oc=oc, hp_end=hp_end, max_hp=env.max_hp, seed=int(seeds[i]), details=d.tolist(),
+                    )
                 env.apply_combat_result(
                     won=won, timed_out=timed_out, hp_end=hp_end, pots_kept_mask=int(d[15]),
                     pots_gained=int(d[1]), max_hp_delta=int(d[2]), gold_delta=int(d[3]),
                     cards_lost=int(d[4]), upgrades=int(d[5]), growth=int(d[6]), enchant_inc=int(d[7]),
                     hunt=int(d[8]), grimoire=int(d[9]), dummy=int(d[10]),
-                    lava_lamp_clean=bool(d[11] > 0.5), pet_hp=int(d[12]), relic_end_vals=d[16:].copy(),
+                    lava_lamp_clean=bool(d[11] > 0.5), pet_hp=int(d[12]),
+                    relic_end_vals=d[16:off_pot].copy(),
+                    pots_end_ids=d[off_pot:off_lost].copy() if len(d) >= off_lost else None,
+                    lost_chunks=d[off_lost:off_lost + 4].copy() if len(d) >= off_lost + 4 else None,
                 )
             return
 
@@ -2410,6 +2444,9 @@ class RealCombatBackend:
         g_t = {k: torch.from_numpy(v).to(self.device) for k, v in sub_goals.items()} if (self.is_eg and sub_goals is not None) else None
         finished = np.zeros(n, bool)
         out_rows = [None] * n
+        n_sr = len(SETUP_RELICS)
+        off_pot = 16 + n_sr
+        off_lost = off_pot + MAX_POTIONS
         with torch.no_grad():
             for _ in range(305):
                 if finished.all():
@@ -2434,13 +2471,21 @@ class RealCombatBackend:
                     for i in np.flatnonzero(newly):
                         oc = int(info["outcome"][i])
                         d = det[i]
+                        hp_e = int(ei["hp_end_abs"][i])
+                        if self.record:
+                            self.recorded_scenarios[rec_start + i]["_result"] = dict(
+                                oc=oc, hp_end=hp_e, max_hp=sub_envs[i].max_hp,
+                                seed=int(sub_envs[i].pending_combat["seed"]), details=d.tolist(),
+                            )
                         out_rows[i] = dict(
-                            won=(oc == 1), timed_out=(oc == 5), hp_end=int(ei["hp_end_abs"][i]),
+                            won=(oc == 1), timed_out=(oc == 5), hp_end=hp_e,
                             pots_kept_mask=int(d[15]), pots_gained=int(d[1]), max_hp_delta=int(d[2]),
                             gold_delta=int(d[3]), cards_lost=int(d[4]), upgrades=int(d[5]),
                             growth=int(d[6]), enchant_inc=int(d[7]), hunt=int(d[8]), grimoire=int(d[9]),
                             dummy=int(d[10]), lava_lamp_clean=bool(d[11] > 0.5), pet_hp=int(d[12]),
-                            relic_end_vals=d[16:].copy(),
+                            relic_end_vals=d[16:off_pot].copy(),
+                            pots_end_ids=d[off_pot:off_lost].copy() if len(d) >= off_lost else None,
+                            lost_chunks=d[off_lost:off_lost + 4].copy() if len(d) >= off_lost + 4 else None,
                         )
                         finished[i] = True
         for i, env in enumerate(sub_envs):

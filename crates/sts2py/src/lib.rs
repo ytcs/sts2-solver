@@ -227,12 +227,15 @@ impl SearchEnginePy {
         let n_scen = scs.len();
         let mut eng = sts2env::search::SearchEngine::new_with_starts(scs, starts, jobs, n_roots, cfg, threads, record).map_err(|e| PyValueError::new_err(format!("cannot create the search engine: {e:?}")))?;
         if let Some(wa) = worth {
-            use sts2env::search::{Worth, HEAD_NC, POT};
+            use sts2env::search::{Worth, EXTRA_GLOBAL_W, HEAD_NC, POT, WORTH_EXTRA};
             let w = wa.as_slice().map_err(e)?;
-            let width = 1 + HEAD_NC * (1 + POT);
-            if w.len() != n_scen * width {
-                return Err(PyValueError::new_err(format!("worth must be [n_scenarios, {width}] (flag, {HEAD_NC} class worths, {POT} x {HEAD_NC} per-potion win bonuses)")));
+            let width_base = 1 + HEAD_NC * (1 + POT);
+            let width_ext = width_base + WORTH_EXTRA;
+            let width = wa.as_array().ncols();
+            if (width != width_base && width != width_ext) || w.len() != n_scen * width {
+                return Err(PyValueError::new_err(format!("worth must be [n_scenarios, {width_base}] or [n_scenarios, {width_ext}]")));
             }
+            let has_ext_cols = width == width_ext;
             let ws = (0..n_scen)
                 .map(|i| {
                     let r = &w[i * width..(i + 1) * width];
@@ -243,6 +246,14 @@ impl SearchEnginePy {
                         x.pot[k].copy_from_slice(&r[1 + HEAD_NC * (1 + k)..1 + HEAD_NC * (2 + k)]);
                     }
                     x.has_pot = x.pot.iter().flatten().any(|&v| v != 0.0);
+                    if has_ext_cols {
+                        let off = width_base;
+                        x.global_w.copy_from_slice(&r[off..off + EXTRA_GLOBAL_W]);
+                        let nr = sts2env::N_SETUP_RELICS;
+                        x.relic_tgt.copy_from_slice(&r[off + EXTRA_GLOBAL_W..off + EXTRA_GLOBAL_W + nr]);
+                        x.relic_bonus.copy_from_slice(&r[off + EXTRA_GLOBAL_W + nr..off + EXTRA_GLOBAL_W + 2 * nr]);
+                        x.has_extra = x.global_w.iter().any(|&v| v != 0.0) || x.relic_bonus.iter().any(|&v| v != 0.0);
+                    }
                     x
                 })
                 .collect();
@@ -259,7 +270,7 @@ impl SearchEnginePy {
         self.eng.shared_rows()
     }
 
-    #[pyo3(signature = (obs, mask, pol_kind, pol_u, val_kind, pol=None, val=None))]
+    #[pyo3(signature = (obs, mask, pol_kind, pol_u, val_kind, pol=None, val=None, pol_scen=None, val_scen=None))]
     #[allow(clippy::too_many_arguments)]
     fn advance_shared(
         &mut self,
@@ -271,6 +282,8 @@ impl SearchEnginePy {
         mut val_kind: PyReadwriteArray1<u8>,
         pol: Option<PyReadonlyArray2<f32>>,
         val: Option<PyReadonlyArray1<f32>>,
+        mut pol_scen: Option<PyReadwriteArray1<u32>>,
+        mut val_scen: Option<PyReadwriteArray1<u32>>,
     ) -> PyResult<(usize, usize)> {
         let er = |x: numpy::NotContiguousError| PyValueError::new_err(x.to_string());
         let o = obs.as_slice_mut().map_err(er)?;
@@ -286,8 +299,16 @@ impl SearchEnginePy {
             Some(v) => Some(v.as_slice().map_err(er)?),
             None => None,
         };
+        let ps = match &mut pol_scen {
+            Some(s) => Some(s.as_slice_mut().map_err(er)?),
+            None => None,
+        };
+        let vs = match &mut val_scen {
+            Some(s) => Some(s.as_slice_mut().map_err(er)?),
+            None => None,
+        };
         let eng = &mut self.eng;
-        py.detach(|| eng.advance_shared(pa, va, o, pm, pk, pu, vk)).map_err(|e| PyValueError::new_err(format!("{e:?}")))
+        py.detach(|| eng.advance_shared_scen(pa, va, o, pm, pk, pu, vk, ps, vs)).map_err(|e| PyValueError::new_err(format!("{e:?}")))
     }
 
     fn results(&self, mut out: PyReadwriteArray2<f32>) -> PyResult<()> {
@@ -477,6 +498,7 @@ fn names(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
     let d = pyo3::types::PyDict::new(py);
     d.set_item("head_nc", sts2env::search::HEAD_NC)?;
     d.set_item("worth_pot", sts2env::search::POT)?;
+    d.set_item("worth_extra", sts2env::search::WORTH_EXTRA)?;
     d.set_item("head_bin", sts2env::search::HEAD_BIN)?;
     d.set_item("max_m", sts2env::search::MAX_M)?;
     d.set_item("setup_relics", sts2env::SETUP_RELICS.to_vec())?;

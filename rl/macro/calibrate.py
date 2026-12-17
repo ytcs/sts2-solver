@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Stage 5 Predictor Calibration: calibrate a combat net's turn-1 outcome/resource/potion/setup-relic heads
+directly against realized FastSearch (or real-run) combat outcomes collected by `rl/macro/dyna.py`.
+
+Eliminates the PPO-vs-FastSearch surrogate gap inside `PredictorBackend` so `MacroNet` trains against the exact
+win rate, HP distribution, potion retention, and setup-relic hit rate of the live combat solver.
+
+Usage:
+  python rl/macro/calibrate.py --init models/ppo_v115_d192_eg_ema.pt --combats target/dyna_r1_combats.json \
+      --out models/pred_r1.pt --epochs 8 --shuffles 2 --amp
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "rl"))
+import heads as H  # noqa: E402
+import sts2  # noqa: E402
+from model import DEV, EntityTransformer, load as load_combat  # noqa: E402
+
+
+def hl_gauss(cls: torch.Tensor, sigma: float = 0.75) -> torch.Tensor:
+    t = torch.zeros(len(cls), H.NC, device=cls.device)
+    win = cls > 0
+    t[~win, 0] = 1.0
+    if win.any():
+        b = torch.arange(1, H.NC, device=cls.device, dtype=torch.float32)
+        g = torch.exp(-0.5 * ((b.unsqueeze(0) - cls[win].float().unsqueeze(1)) / sigma) ** 2)
+        t[win, 1:] = g / g.sum(1, keepdim=True)
+    return t
+
+
+def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
+    all_obs, all_cls, all_res, all_p_root, all_p_kept, all_sr = [], [], [], [], [], []
+    all_goals = {k: [] for k in ("hp_knots", "global_w", "pot_keep", "relic_goals")}
+    has_goals = True
+    n_sr = len(sts2.SETUP_RELICS)
+
+    for path in combat_paths:
+        scens = json.load(open(path))
+        stem = path[:-5] if path.endswith(".json") else path
+        meta_path = f"{stem}_meta.npz"
+        if not os.path.exists(meta_path):
+            raise FileNotFoundError(f"Missing calibration sidecar {meta_path}; run dyna.py --save-combats {path}")
+        z = np.load(meta_path)
+        idx = z["idx"]
+        sub_scens = [scens[int(i)] for i in idx]
+        oc = z["oc"]
+        hp_end = z["hp_end"]
+        det = z["details"]
+        # Keep only valid terminal fights (win=1, loss=-1, timeout=5)
+        keep = np.isin(oc, (1, -1, 5))
+        sub_scens = [sub_scens[i] for i in np.flatnonzero(keep)]
+        oc = oc[keep]
+        hp_end = hp_end[keep]
+        det = det[keep]
+        if not sub_scens:
+            continue
+        cls = H.end_class((oc == 1) | (oc == 5), hp_end).astype(np.int64)
+        # Global resources matching GLOBAL_RES_IDX: [pots_gained, max_hp_delta, gold_delta, cards_lost, deck_gain, extra_rewards]
+        deck_gain = det[:, 5] + det[:, 6] + det[:, 7]
+        extra_rew = det[:, 8] + det[:, 9] + (det[:, 10] > 0).astype(np.float32)
+        g_res = np.stack([det[:, 1], det[:, 2], det[:, 3], det[:, 4], deck_gain, extra_rew], axis=1).astype(np.float32)
+        # Zero resource targets on loss
+        g_res[oc == -1] = 0.0
+        p_root = det[:, 14].astype(np.int64)
+        p_kept = det[:, 15].astype(np.int64)
+        sr_end = det[:, 16:16 + n_sr].astype(np.float32)
+
+        starts = sts2.FightStarts(sub_scens)
+        for s in range(shuffles):
+            obs_s = starts.observe(seed + s * 1009 + len(all_obs))[0].copy()
+            all_obs.append(obs_s)
+            all_cls.append(cls)
+            all_res.append(g_res)
+            all_p_root.append(p_root)
+            all_p_kept.append(p_kept)
+            all_sr.append(sr_end)
+            if all(k in z.files for k in all_goals):
+                for k in all_goals:
+                    all_goals[k].append(z[k][keep].astype(np.float32))
+            else:
+                has_goals = False
+
+    obs = np.concatenate(all_obs, axis=0)
+    cls = np.concatenate(all_cls, axis=0)
+    g_res = np.concatenate(all_res, axis=0)
+    p_root = np.concatenate(all_p_root, axis=0)
+    p_kept = np.concatenate(all_p_kept, axis=0)
+    sr_end = np.concatenate(all_sr, axis=0)
+    goals = {k: np.concatenate(v, axis=0) for k, v in all_goals.items()} if has_goals else None
+    return obs, cls, g_res, p_root, p_kept, sr_end, goals
+
+
+@torch.no_grad()
+def eval_metrics(net, obs, cls, goals, idx, mb=1024, amp=False):
+    net.eval()
+    is_eg = isinstance(net, EntityTransformer) and net.entity_goals
+    p_win = np.empty(len(idx), np.float32)
+    nll_sum = 0.0
+    for s0 in range(0, len(idx), mb):
+        ib = idx[s0:s0 + mb]
+        ot = torch.from_numpy(obs[ib]).to(DEV)
+        ct = torch.from_numpy(cls[ib]).to(DEV)
+        with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp and DEV.type == "cuda"):
+            if is_eg and goals is not None:
+                gb = {k: torch.from_numpy(v[ib]).to(DEV) for k, v in goals.items()}
+                ol = net.heads_out_goals(ot, gb)[0]
+            else:
+                ol = net.heads_out(ot)
+        pr = torch.softmax(ol.float(), 1)
+        p_win[s0:s0 + len(ib)] = (1.0 - pr[:, 0]).cpu().numpy()
+        nll_sum += float(-(hl_gauss(ct) * F.log_softmax(ol.float(), 1)).sum(1).sum().item())
+    y = (cls[idx] > 0).astype(np.float32)
+    brier = float(np.mean((p_win - y) ** 2))
+    order = np.argsort(p_win)
+    dec_bias = []
+    for d in range(10):
+        sl = order[d * len(idx) // 10:(d + 1) * len(idx) // 10]
+        if len(sl):
+            dec_bias.append(abs(float(p_win[sl].mean() - y[sl].mean())))
+    if not dec_bias:
+        dec_bias = [abs(float(p_win.mean() - y.mean()))]
+    return dict(nll=nll_sum / max(len(idx), 1), brier=brier, dec_mean=float(np.mean(dec_bias)), dec_max=float(np.max(dec_bias)),
+                pred_win=float(p_win.mean()), true_win=float(y.mean()))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--init", required=True)
+    ap.add_argument("--combats", nargs="+", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--shuffles", type=int, default=2)
+    ap.add_argument("--epochs", type=int, default=10)
+    ap.add_argument("--mb", type=int, default=512)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--heads-only", action="store_true", help="freeze transformer backbone and tune only prediction heads")
+    ap.add_argument("--holdout", type=float, default=0.15)
+    ap.add_argument("--amp", action="store_true")
+    ap.add_argument("--seed", type=int, default=42)
+    a = ap.parse_args()
+
+    torch.manual_seed(a.seed)
+    rng = np.random.default_rng(a.seed)
+    ck = torch.load(a.init, map_location="cpu", weights_only=False)
+    net = load_combat(a.init).to(DEV)
+    is_eg = isinstance(net, EntityTransformer) and net.entity_goals
+
+    t0 = time.time()
+    obs, cls, g_res, p_root, p_kept, sr_end, goals = load_dataset(a.combats, shuffles=a.shuffles, seed=a.seed)
+    N = len(obs)
+    n_base = N // a.shuffles
+    perm_base = rng.permutation(n_base)
+    n_hold = max(1, int(n_base * a.holdout))
+    hold_base, tr_base = perm_base[:n_hold], perm_base[n_hold:]
+    hold_idx = np.concatenate([hold_base + s * n_base for s in range(a.shuffles)])
+    tr_idx = np.concatenate([tr_base + s * n_base for s in range(a.shuffles)])
+
+    before = eval_metrics(net, obs, cls, goals, hold_idx, mb=a.mb, amp=a.amp)
+    print(f"Calibrate {a.init} on {N:,} rows ({n_base:,} fights x {a.shuffles} shuf, load {time.time()-t0:.1f}s)", flush=True)
+    print(f"  before: nll={before['nll']:.4f} brier={before['brier']:.4f} dec_bias={before['dec_mean']:.3f}(max {before['dec_max']:.3f}) "
+          f"pred_win={before['pred_win']:.3f} true_win={before['true_win']:.3f}", flush=True)
+
+    if a.heads_only:
+        head_names = ("outcome", "res_head", "pot_keep_head", "relic_hit_head")
+        for name, p in net.named_parameters():
+            p.requires_grad_(any(name.startswith(h + ".") for h in head_names))
+    params = [p for p in net.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=1e-4)
+    sc_t = torch.tensor(H.GLOBAL_SCALE.tolist(), device=DEV, dtype=torch.float32)
+    K_pot = sts2.names()["worth_pot"]
+    bit_shifts = np.arange(K_pot, dtype=np.int64)[None, :]
+
+    for ep in range(1, a.epochs + 1):
+        net.train()
+        order = tr_idx[rng.permutation(len(tr_idx))]
+        for s0 in range(0, len(order), a.mb):
+            ib = order[s0:s0 + a.mb]
+            ot = torch.from_numpy(obs[ib]).to(DEV)
+            ct = torch.from_numpy(cls[ib]).to(DEV)
+            rt = torch.from_numpy(g_res[ib]).to(DEV) / sc_t
+            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=a.amp and DEV.type == "cuda"):
+                if is_eg and goals is not None:
+                    gb = {k: torch.from_numpy(v[ib]).to(DEV) for k, v in goals.items()}
+                    ol, rn, pkl, srl, _, _ = net.heads_out_goals(ot, gb)
+                else:
+                    ol = net.heads_out(ot)
+                    rn = pkl = srl = None
+            loss = -(hl_gauss(ct) * F.log_softmax(ol.float(), 1)).sum(1).mean()
+            if rn is not None:
+                loss = loss + 0.25 * F.huber_loss(rn.float(), rt, delta=1.0)
+            if pkl is not None:
+                win_m = (cls[ib] > 0)
+                if win_m.any():
+                    pr_b = ((p_root[ib][win_m, None] >> bit_shifts) & 1).astype(np.float32)
+                    pk_b = ((p_kept[ib][win_m, None] >> bit_shifts) & 1).astype(np.float32)
+                    if pr_b.sum() > 0:
+                        pr_t = torch.from_numpy(pr_b).to(DEV)
+                        pk_t = torch.from_numpy(pk_b).to(DEV)
+                        loss = loss + 0.25 * (F.binary_cross_entropy_with_logits(pkl[win_m].float(), pk_t, reduction="none") * pr_t).sum() / pr_t.sum().clamp(min=1.0)
+                    sr_v = sr_end[ib][win_m]
+                    sr_owned = sr_v >= 0
+                    if sr_owned.any():
+                        sr_tgt = goals["relic_goals"][ib][win_m, :, 0]
+                        sr_hit = (np.abs(sr_v - sr_tgt) < 0.5).astype(np.float32)
+                        om = torch.from_numpy(sr_owned.astype(np.float32)).to(DEV)
+                        ht = torch.from_numpy(sr_hit).to(DEV)
+                        loss = loss + 0.25 * (F.binary_cross_entropy_with_logits(srl[win_m].float(), ht, reduction="none") * om).sum() / om.sum().clamp(min=1.0)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step()
+
+    after = eval_metrics(net, obs, cls, goals, hold_idx, mb=a.mb, amp=a.amp)
+    print(f"  after : nll={after['nll']:.4f} brier={after['brier']:.4f} dec_bias={after['dec_mean']:.3f}(max {after['dec_max']:.3f}) "
+          f"pred_win={after['pred_win']:.3f} true_win={after['true_win']:.3f}", flush=True)
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    torch.save({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "args": ck.get("args", {}), "calibrated": vars(a)}, a.out)
+    print(f"-> {a.out}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

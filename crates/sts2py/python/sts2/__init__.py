@@ -9,7 +9,7 @@ OBS_VERSION = layout()["consts"]["OBS_VERSION"]
 OBS_SIZE_V2 = layout()["consts"]["OBS_SIZE_V2"]
 RESOURCE_NAMES = ("pots_spent", "pots_gained", "max_hp_delta", "gold_delta", "cards_lost", "deck_gain", "extra_rewards", "lizard_used")
 SETUP_RELICS = names()["setup_relics"]
-DETAILS_COLS = 16 + len(SETUP_RELICS)
+DETAILS_COLS = 16 + len(SETUP_RELICS) + names()["worth_pot"] + 4
 _ENC = json.JSONEncoder(check_circular=False, separators=(",", ":"))
 
 

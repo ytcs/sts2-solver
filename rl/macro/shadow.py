@@ -145,11 +145,13 @@ def shadow_goals(macro_net: MacroNet, envs: list[MacroRunEnv], dev=DEV) -> dict[
 
 
 def goals_to_worth(goals: dict[str, np.ndarray], envs: list[MacroRunEnv]) -> list[dict]:
-    """Convert `shadow_goals` output into per-scenario `FastSearch` `worth` tables (`u` + per-slot `pot`)."""
+    """Convert `shadow_goals` output into per-scenario `FastSearch` `worth` tables (`u` + per-slot `pot` + macro extras)."""
     mx = torch.tensor([max(1, e.max_hp) for e in envs], dtype=torch.float32)
     kn = torch.from_numpy(goals["hp_knots"]).float()
     u_all = H.utility_knots(mx, kn).numpy()  # (N, NC)
     pk = goals["pot_keep"]  # (N, MAX_POTIONS)
+    gw = goals["global_w"]  # (N, N_GLOBAL_W)
+    rg = goals["relic_goals"]  # (N, R, 2)
     worth_pot = sts2.names()["worth_pot"]
     out = []
     for i, e in enumerate(envs):
@@ -159,5 +161,5 @@ def goals_to_worth(goals: dict[str, np.ndarray], envs: list[MacroRunEnv]) -> lis
                 row = np.zeros(H.NC, np.float32)
                 row[1:] = float(pk[i, k])
                 pot_map[k] = row
-        out.append({"u": u_all[i], "pot": pot_map})
+        out.append({"u": u_all[i], "pot": pot_map, "global_w": gw[i], "relic_goals": rg[i]})
     return out
