@@ -615,6 +615,9 @@ class EntityTransformer(nn.Module):
         self.player_enc = mlp(n_player_in, 2 * d, d)
         n_enemy_in = e + e + 7 + 3 * (8 + 3) + 4 * 8 + C["LOOK_H"] * (C["LOOK_NODES"] + 1) + C["MOVE_STATE_F"] * 8 + cx + 4 + len(DEATH_NUM) + 3 + 2
         self.enemy_enc = mlp(n_enemy_in, 2 * d, d)
+        # Zero-init Doom lethal/margin side projection (fixes end-turn doom = hp vs hp-1 sign gate cleanly)
+        self.doom_v4 = zlin(3, d)
+        self._doom_pid = (sts2.names()["power"].index("DOOM_POWER") + 1) if "DOOM_POWER" in sts2.names()["power"] else -1
         self.price_enc = mlp((H.HP_KNOTS + H.N_GLOBAL_W) if self.entity_goals else H.PRICE_DIM, d, d)
         self.dec_src = nn.Embedding(10, 8)
         base = [0, 0, C["N_CARDS"], C["N_CARDS"] + C["N_POTIONS"], C["N_CARDS"] + C["N_POTIONS"] + C["N_RELICS"]]
@@ -832,6 +835,15 @@ class EntityTransformer(nn.Module):
         lk = torch.cat([look[..., :-1], slook[..., -1:] / 3.0], -1).flatten(2)
         me = self.node(moves.long().clamp(0, C["LOOK_NODES"] + 7)).flatten(2)
         enemy = self.enemy_enc(torch.cat([mon, epow, esc, torch.cat([ie, inum], -1).flatten(2), pe, lk, me, xe_cr, self._v4_death(obs, pl, E)], -1))
+        if self._doom_pid > 0:
+            epw_raw = enemies[..., 8:8 + PF * P].view(B, E, P, PF)
+            doom_amt = ((epw_raw[..., 0].long() == self._doom_pid).to(obs.dtype) * epw_raw[..., 1]).sum(-1)
+            en_hp = enemies[..., 3]
+            has_doom = (doom_amt > 0.5) & ep & (en_hp > 0.5)
+            d_margin = (doom_amt - en_hp) * has_doom.to(obs.dtype)
+            d_lethal = ((doom_amt >= en_hp) & has_doom).to(obs.dtype)
+            doom_f = torch.stack([d_lethal, d_margin.clamp(-20.0, 20.0) / 20.0, S(d_margin) / 3.0], -1)
+            enemy = enemy + self.doom_v4(doom_f)
         cid = enemies[..., 1].long().clamp(0, T - 1)
         # Hand & potions
         hp_ = hand[..., 0] > 0
@@ -1061,7 +1073,9 @@ def load(path):
             obs=int(args.get("obs_version", 4)),
             entity_goals=bool(args.get("entity_goals", False)),
         )
-        missing, unexpected = net.load_state_dict(ck["net"] if "net" in ck else ck, strict=True)
+        missing, unexpected = net.load_state_dict(ck["net"] if "net" in ck else ck, strict=False)
+        # Allow zero-init doom_v4 side projection when loading pre-v4 EntityTransformer checkpoints
+        missing = [k for k in missing if not k.startswith("doom_v4.")]
     else:
         net = Net(d=args.get("d", 64), rounds=args.get("rounds", 2), heads=bool(args.get("heads", False)), obs=int(args.get("obs_version", 2)))
         missing, unexpected = net.load_state_dict(ck["net"] if "net" in ck else ck, strict=False)

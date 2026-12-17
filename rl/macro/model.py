@@ -31,6 +31,7 @@ from .sim import (  # noqa: E402
     ACT_IDX,
     ACT_NAMES,
     CARD_ID,
+    CARD_META,
     CHARACTERS,
     ENCH_ID,
     ENC_ID,
@@ -44,6 +45,7 @@ from .sim import (  # noqa: E402
     OPT_KINDS,
     POTION_ID,
     RELIC_ID,
+    RELIC_RARITY_OF,
     ROOM_TYPES,
     SCREEN_IDX,
     SCREENS,
@@ -55,6 +57,46 @@ MAX_DECK_UNIQ = 48
 MAX_RELIC_TOK = 40
 MAX_REM_ELITES = 3
 GLOBAL_DIM = 27
+CARD_TYPES = ("Attack", "Skill", "Power", "Status", "Curse", "Quest")
+CARD_RARITIES = ("Basic", "Common", "Uncommon", "Rare", "Ancient")
+REL_RARITIES = ("Starter", "Common", "Uncommon", "Rare", "Shop", "Ancient", "Event")
+CARD_FEAT_DIM = len(CARD_TYPES) + (len(CARD_RARITIES) + 1) + 4  # 6 + 6 + 4 = 16
+REL_FEAT_DIM = len(REL_RARITIES)  # 7
+
+
+def _build_static_tables() -> tuple[torch.Tensor, torch.Tensor]:
+    """Static card & relic metadata tables from data/catalog.json (zero extra env encoding cost)."""
+    nm = sts2.names()
+    ct_i = {k: i for i, k in enumerate(CARD_TYPES)}
+    cr_i = {k: i for i, k in enumerate(CARD_RARITIES)}
+    rr_i = {k: i for i, k in enumerate(REL_RARITIES)}
+    c_tbl = np.zeros((len(nm["card"]) + 1, CARD_FEAT_DIM), np.float32)
+    for idx, cid in enumerate(nm["card"], start=1):
+        meta = CARD_META.get(cid)
+        if not meta:
+            continue
+        ti = ct_i.get(meta.get("type", ""), -1)
+        if ti >= 0:
+            c_tbl[idx, ti] = 1.0
+        ri = cr_i.get(meta.get("rarity", ""), len(CARD_RARITIES))
+        c_tbl[idx, len(CARD_TYPES) + ri] = 1.0
+        cost = meta.get("cost")
+        is_x = bool(meta.get("x", False))
+        unplay = (cost is None) or (isinstance(cost, (int, float)) and cost < 0)
+        c_norm = 0.0 if (unplay or is_x) else float(np.clip(float(cost) / 3.0, 0.0, 2.0))
+        is_basic_junk = cid.startswith(("STRIKE_", "DEFEND_", "ASCENDERS_BANE"))
+        off = len(CARD_TYPES) + len(CARD_RARITIES) + 1
+        c_tbl[idx, off + 0] = c_norm
+        c_tbl[idx, off + 1] = 1.0 if is_x else 0.0
+        c_tbl[idx, off + 2] = 1.0 if unplay else 0.0
+        c_tbl[idx, off + 3] = 1.0 if is_basic_junk else 0.0
+    r_tbl = np.zeros((len(nm["relic"]) + 1, REL_FEAT_DIM), np.float32)
+    for idx, rid in enumerate(nm["relic"], start=1):
+        rar = RELIC_RARITY_OF.get(rid, "")
+        ri = rr_i.get(rar, -1)
+        if ri >= 0:
+            r_tbl[idx, ri] = 1.0
+    return torch.from_numpy(c_tbl), torch.from_numpy(r_tbl)
 
 
 def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = None) -> dict[str, np.ndarray]:
@@ -283,9 +325,10 @@ class MapDAGEncoder(nn.Module):
 class MacroNet(nn.Module):
     """Entity-token Transformer + lossless Act Map-DAG encoder for A10 macro (`pi_macro`, `V_macro`)."""
 
-    def __init__(self, d: int = 128, e: int = 32, layers: int = 4, nhead: int = 4, ffn_mult: int = 2):
+    def __init__(self, d: int = 128, e: int = 32, layers: int = 4, nhead: int = 4, ffn_mult: int = 2, static_feats: bool = False):
         super().__init__()
         self.d, self.e, self.layers, self.nhead, self.ffn_mult = d, e, layers, nhead, ffn_mult
+        self.static_feats = bool(static_feats)
         nm = sts2.names()
         self.card_emb = nn.Embedding(len(nm["card"]) + 1, e, padding_idx=0)
         self.upg_emb = nn.Embedding(4, 8)
@@ -298,14 +341,21 @@ class MacroNet(nn.Module):
         self.event_emb = nn.Embedding(N_EVENTS + 1, 16, padding_idx=0)
         self.opt_kind_emb = nn.Embedding(len(OPT_KINDS), 16)
 
+        cf_d = CARD_FEAT_DIM if self.static_feats else 0
+        rf_d = REL_FEAT_DIM if self.static_feats else 0
+        if self.static_feats:
+            c_tbl, r_tbl = _build_static_tables()
+            self.register_buffer("card_feats", c_tbl, persistent=False)
+            self.register_buffer("rel_feats", r_tbl, persistent=False)
+
         self.glob_enc = mlp(GLOBAL_DIM + 16 + 8, d, d)
         self.boss_enc = mlp(e, d, d)
-        self.deck_enc = mlp(e + 8 + 8 + 2, d, d)
-        self.rel_enc = mlp(e + 1, d, d)
+        self.deck_enc = mlp(e + 8 + 8 + 2 + cf_d, d, d)
+        self.rel_enc = mlp(e + 1 + rf_d, d, d)
         self.pot_enc = mlp(e, d, d)
         self.map_enc = MapDAGEncoder(d)
         self.elig_ev_enc = mlp(N_EVENTS, d, d)
-        self.opt_enc = mlp(16 + e + 8 + e + e + 16 + 6, 2 * d, d)
+        self.opt_enc = mlp(16 + e + 8 + e + e + 16 + 6 + cf_d + rf_d, 2 * d, d)
 
         # 9 token types: 0 global, 1 boss, 2 rem_elite, 3 deck, 4 relic, 5 potion, 6 map_node, 7 elig_events, 8 option
         self.tok_type = nn.Embedding(9, d)
@@ -314,6 +364,43 @@ class MacroNet(nn.Module):
 
         self.opt_head = mlp(2 * d, d, 1)
         self.val_head = mlp(d, d, 1)
+
+    @torch.no_grad()
+    def init_from_combat(self, combat_ckpt: str, target_rms: float = 0.35):
+        """Transfer pretrained combat card/upgrade/enchant/relic/potion embeddings from an EntityTransformer checkpoint."""
+        ck = torch.load(combat_ckpt, map_location="cpu", weights_only=False)
+        sd = ck["net"] if isinstance(ck, dict) and "net" in ck else ck
+
+        def _copy(dst: nn.Embedding, src: torch.Tensor, keep_pad: bool = True):
+            n = min(dst.weight.shape[0], src.shape[0])
+            w = src[:n].float().clone()
+            d_dst, d_src = dst.weight.shape[1], w.shape[1]
+            if d_src > d_dst:
+                w = w[:, :d_dst]
+            elif d_src < d_dst:
+                pad = torch.zeros(n, d_dst - d_src, dtype=w.dtype)
+                w = torch.cat([w, pad], dim=1)
+            sl = w[1:] if keep_pad else w
+            rms = float(sl.pow(2).mean().sqrt().item()) if sl.numel() else 1.0
+            if rms > 1e-6:
+                w = w * (target_rms / rms)
+            if keep_pad:
+                w[0].zero_()
+            dst.weight[:n].copy_(w.to(dst.weight.device, dtype=dst.weight.dtype))
+
+        if "card.card.weight" in sd:
+            cw = sd["card.card.weight"].float()
+            if "pile.emb.weight" in sd and sd["pile.emb.weight"].shape[0] >= cw.shape[0]:
+                cw = 0.5 * (cw + sd["pile.emb.weight"][:cw.shape[0]].float())
+            _copy(self.card_emb, cw, keep_pad=True)
+        if "card.upg.weight" in sd:
+            _copy(self.upg_emb, sd["card.upg.weight"], keep_pad=False)
+        if "card.ench.weight" in sd:
+            _copy(self.enc_emb, sd["card.ench.weight"], keep_pad=True)
+        if "relic.emb.weight" in sd:
+            _copy(self.rel_emb, sd["relic.emb.weight"][:self.rel_emb.num_embeddings], keep_pad=True)
+        if "potion.weight" in sd:
+            _copy(self.pot_emb, sd["potion.weight"], keep_pad=True)
 
     def forward(self, batch: dict[str, torch.Tensor], policy: bool = True, state_only: bool = False):
         B = batch["glob"].shape[0]
@@ -337,16 +424,22 @@ class MacroNet(nn.Module):
         el_t = self.boss_enc(self.boss_emb(batch["rem_elite_id"])) + tw[2]
 
         d_p = batch["deck_cid"] > 0
-        d_t = self.deck_enc(torch.cat([
+        d_parts = [
             self.card_emb(batch["deck_cid"]),
             self.upg_emb(batch["deck_upg"]),
             self.enc_emb(batch["deck_enc"]),
             batch["deck_cnt"].unsqueeze(-1),
             batch["deck_grow"].unsqueeze(-1),
-        ], -1)) + tw[3]
+        ]
+        if self.static_feats:
+            d_parts.append(self.card_feats[batch["deck_cid"]])
+        d_t = self.deck_enc(torch.cat(d_parts, -1)) + tw[3]
 
         r_p = batch["rel_id"] > 0
-        r_t = self.rel_enc(torch.cat([self.rel_emb(batch["rel_id"]), batch["rel_val"].unsqueeze(-1)], -1)) + tw[4]
+        r_parts = [self.rel_emb(batch["rel_id"]), batch["rel_val"].unsqueeze(-1)]
+        if self.static_feats:
+            r_parts.append(self.rel_feats[batch["rel_id"]])
+        r_t = self.rel_enc(torch.cat(r_parts, -1)) + tw[4]
 
         p_p = batch["pot_id"] > 0
         p_t = self.pot_enc(self.pot_emb(batch["pot_id"])) + tw[5]
@@ -365,7 +458,7 @@ class MacroNet(nn.Module):
             o_p = batch["opt_mask"]
             orc = batch["opt_map_rc"]
             o_map = h_map[b_idx.unsqueeze(1), orc[..., 0], orc[..., 1]] * batch["opt_is_map"].float().unsqueeze(-1)
-            o_t = self.opt_enc(torch.cat([
+            o_parts = [
                 self.opt_kind_emb(batch["opt_kind"]),
                 self.card_emb(batch["opt_cid"]),
                 self.upg_emb(batch["opt_upg"]),
@@ -373,7 +466,11 @@ class MacroNet(nn.Module):
                 self.pot_emb(batch["opt_pid"]),
                 self.event_emb(batch["opt_eid"]),
                 batch["opt_nums"],
-            ], -1)) + o_map + tw[8]
+            ]
+            if self.static_feats:
+                o_parts.append(self.card_feats[batch["opt_cid"]])
+                o_parts.append(self.rel_feats[batch["opt_rid"]])
+            o_t = self.opt_enc(torch.cat(o_parts, -1)) + o_map + tw[8]
             x = torch.cat([g_t, b_t, el_t, d_t, r_t, p_t, m_t, ev_t, o_t], 1)
             valid = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=dev), b_p, el_p, d_p, r_p, p_p, m_p, ev_p, o_p], 1)
 
@@ -399,6 +496,10 @@ def to_device(batch_np: dict[str, np.ndarray], dev=DEV) -> dict[str, torch.Tenso
 def load_macro(path: str, dev=DEV) -> MacroNet:
     ck = torch.load(path, map_location="cpu", weights_only=False)
     a = ck.get("args", {})
-    net = MacroNet(d=int(a.get("d", 128)), e=int(a.get("e", 32)), layers=int(a.get("layers", 4)), nhead=int(a.get("nhead", 4)), ffn_mult=int(a.get("ffn_mult", 2)))
+    net = MacroNet(
+        d=int(a.get("d", 128)), e=int(a.get("e", 32)), layers=int(a.get("layers", 4)),
+        nhead=int(a.get("nhead", 4)), ffn_mult=int(a.get("ffn_mult", 2)),
+        static_feats=bool(a.get("static_feats", False)),
+    )
     net.load_state_dict(ck["net"], strict=True)
     return net.to(dev).eval()

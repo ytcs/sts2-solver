@@ -120,8 +120,13 @@ def train(a):
         ck = torch.load(a.init, map_location="cpu", weights_only=False)
         net_args = ck.get("args", {})
     else:
-        net = MacroNet(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult).to(DEV)
-        net_args = dict(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult)
+        net = MacroNet(
+            d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult, static_feats=a.static_feats,
+        ).to(DEV)
+        net_args = dict(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult, static_feats=a.static_feats)
+        if a.init_emb_from_combat and a.combat_ckpt:
+            net.init_from_combat(a.combat_ckpt)
+            print(f"Initialized MacroNet embeddings from combat checkpoint: {a.combat_ckpt}", flush=True)
 
     ema_net = copy.deepcopy(net).eval() if a.ema > 0 else None
     if ema_net is not None:
@@ -313,6 +318,8 @@ def main():
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--nhead", type=int, default=4)
     ap.add_argument("--ffn-mult", type=int, default=2)
+    ap.add_argument("--static-feats", action="store_true", help="include static catalog card/relic features in MacroNet")
+    ap.add_argument("--init-emb-from-combat", action="store_true", help="initialize MacroNet card/relic/potion embeddings from --combat-ckpt")
     ap.add_argument("--envs", type=int, default=128)
     ap.add_argument("--horizon", type=int, default=64)
     ap.add_argument("--updates", type=int, default=400)
