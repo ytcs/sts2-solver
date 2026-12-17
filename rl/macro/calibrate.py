@@ -41,10 +41,11 @@ def hl_gauss(cls: torch.Tensor, sigma: float = 0.75) -> torch.Tensor:
 
 
 def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
-    all_obs, all_cls, all_res, all_p_root, all_p_kept, all_sr = [], [], [], [], [], []
+    all_obs, all_cls, all_res, all_p_root, all_p_kept, all_sr, all_fid = [], [], [], [], [], [], []
     all_goals = {k: [] for k in ("hp_knots", "global_w", "pot_keep", "relic_goals")}
     has_goals = True
     n_sr = len(sts2.SETUP_RELICS)
+    fid_off = 0
 
     for path in combat_paths:
         scens = json.load(open(path))
@@ -76,6 +77,8 @@ def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
         p_root = det[:, 14].astype(np.int64)
         p_kept = det[:, 15].astype(np.int64)
         sr_end = det[:, 16:16 + n_sr].astype(np.float32)
+        fids = np.arange(fid_off, fid_off + len(sub_scens), dtype=np.int64)
+        fid_off += len(sub_scens)
 
         starts = sts2.FightStarts(sub_scens)
         for s in range(shuffles):
@@ -86,6 +89,7 @@ def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
             all_p_root.append(p_root)
             all_p_kept.append(p_kept)
             all_sr.append(sr_end)
+            all_fid.append(fids)
             if all(k in z.files for k in all_goals):
                 for k in all_goals:
                     all_goals[k].append(z[k][keep].astype(np.float32))
@@ -98,8 +102,9 @@ def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
     p_root = np.concatenate(all_p_root, axis=0)
     p_kept = np.concatenate(all_p_kept, axis=0)
     sr_end = np.concatenate(all_sr, axis=0)
+    fid = np.concatenate(all_fid, axis=0)
     goals = {k: np.concatenate(v, axis=0) for k, v in all_goals.items()} if has_goals else None
-    return obs, cls, g_res, p_root, p_kept, sr_end, goals
+    return obs, cls, g_res, p_root, p_kept, sr_end, goals, fid
 
 
 @torch.no_grad()
@@ -157,30 +162,40 @@ def main():
     is_eg = isinstance(net, EntityTransformer) and net.entity_goals
 
     t0 = time.time()
-    obs, cls, g_res, p_root, p_kept, sr_end, goals = load_dataset(a.combats, shuffles=a.shuffles, seed=a.seed)
+    obs, cls, g_res, p_root, p_kept, sr_end, goals, fid = load_dataset(a.combats, shuffles=a.shuffles, seed=a.seed)
     N = len(obs)
-    n_base = N // a.shuffles
+    n_base = int(fid.max()) + 1
     perm_base = rng.permutation(n_base)
     n_hold = max(1, int(n_base * a.holdout))
-    hold_base, tr_base = perm_base[:n_hold], perm_base[n_hold:]
-    hold_idx = np.concatenate([hold_base + s * n_base for s in range(a.shuffles)])
-    tr_idx = np.concatenate([tr_base + s * n_base for s in range(a.shuffles)])
+    hold_fids = set(perm_base[:n_hold].tolist())
+    is_hold = np.array([int(f) in hold_fids for f in fid], dtype=bool)
+    hold_idx = np.flatnonzero(is_hold)
+    tr_idx = np.flatnonzero(~is_hold)
 
     before = eval_metrics(net, obs, cls, goals, hold_idx, mb=a.mb, amp=a.amp)
     print(f"Calibrate {a.init} on {N:,} rows ({n_base:,} fights x {a.shuffles} shuf, load {time.time()-t0:.1f}s)", flush=True)
     print(f"  before: nll={before['nll']:.4f} brier={before['brier']:.4f} dec_bias={before['dec_mean']:.3f}(max {before['dec_max']:.3f}) "
           f"pred_win={before['pred_win']:.3f} true_win={before['true_win']:.3f}", flush=True)
 
+    head_names = ("outcome", "res_head", "pot_keep_head", "relic_hit_head")
     if a.heads_only:
-        head_names = ("outcome", "res_head", "pot_keep_head", "relic_hit_head")
         for name, p in net.named_parameters():
             p.requires_grad_(any(name.startswith(h + ".") for h in head_names))
+        param_groups = [{"params": [p for p in net.parameters() if p.requires_grad], "lr": a.lr}]
+    else:
+        # Preserve 60M-step backbone generalization with 0.15x backbone LR vs full head LR
+        head_p, body_p = [], []
+        for name, p in net.named_parameters():
+            (head_p if any(name.startswith(h + ".") for h in head_names) else body_p).append(p)
+        param_groups = [{"params": head_p, "lr": a.lr}, {"params": body_p, "lr": a.lr * 0.15}]
     params = [p for p in net.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=1e-4)
+    opt = torch.optim.AdamW(param_groups, weight_decay=1e-4)
     sc_t = torch.tensor(H.GLOBAL_SCALE.tolist(), device=DEV, dtype=torch.float32)
     K_pot = sts2.names()["worth_pot"]
     bit_shifts = np.arange(K_pot, dtype=np.int64)[None, :]
 
+    best_nll = before["nll"]
+    best_sd = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
     for ep in range(1, a.epochs + 1):
         net.train()
         order = tr_idx[rng.permutation(len(tr_idx))]
@@ -221,11 +236,17 @@ def main():
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
 
+        m_ep = eval_metrics(net, obs, cls, goals, hold_idx, mb=a.mb, amp=a.amp)
+        if m_ep["nll"] < best_nll:
+            best_nll = m_ep["nll"]
+            best_sd = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+
+    net.load_state_dict(best_sd)
     after = eval_metrics(net, obs, cls, goals, hold_idx, mb=a.mb, amp=a.amp)
     print(f"  after : nll={after['nll']:.4f} brier={after['brier']:.4f} dec_bias={after['dec_mean']:.3f}(max {after['dec_max']:.3f}) "
           f"pred_win={after['pred_win']:.3f} true_win={after['true_win']:.3f}", flush=True)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    torch.save({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "args": ck.get("args", {}), "calibrated": vars(a)}, a.out)
+    torch.save({"net": best_sd, "args": ck.get("args", {}), "calibrated": vars(a)}, a.out)
     print(f"-> {a.out}", flush=True)
 
 
