@@ -889,11 +889,19 @@ class MacroRunEnv:
         opts = []
         if return_screen == "shop":
             opts.append(RunOption("SKIP", payload=(mode, -1, 0, return_screen)))
+        mode_nums = (
+            cost / 300.0,
+            1.0 if mode == "remove" else 0.0,
+            1.0 if mode == "upgrade" else 0.0,
+            1.0 if mode in ("transform", "transform_upgrade") else 0.0,
+            1.0 if mode == "duplicate" else 0.0,
+            1.0 if mode == "to_maul" else 0.0,
+        )
         for idx, c in cands[:MAX_OPTIONS - len(opts)]:
             opts.append(RunOption(
                 opt_kind, payload=(mode, idx, cost, return_screen),
                 card_id=CARD_ID[c.cid] + 1, upgrade=c.upgrade, price=cost,
-                nums=(cost / 300.0, 0, 0, 0, 0, 0),
+                nums=mode_nums,
             ))
         self.options = opts
 
