@@ -12,8 +12,8 @@ def main():
     ap.add_argument("--n", type=int, default=1000)
     ap.add_argument("--seed", default="1")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--catalog", default=next((q for q in (os.path.join(ROOT, "target/train/catalog.json"), os.path.join(ROOT, "data/catalog.json")) if os.path.exists(q)), os.path.join(ROOT, "data/catalog.json")))
-    ap.add_argument("--character", help="comma list; default all five (weights as in the fuzz generator)")
+    ap.add_argument("--catalog", default=os.path.join(ROOT, "data/catalog.json"))
+    ap.add_argument("--character", help="comma list; default all six characters equally")
     ap.add_argument("--act", help="comma list of acts 0,1,2 (default all)")
     ap.add_argument("--room", help="comma list of monster,elite,boss")
     ap.add_argument("--encounter")
@@ -24,16 +24,18 @@ def main():
     ap.add_argument("--energy-prob", type=float, default=0.0, help="fraction of scenarios with 4-7 energy a turn (the base set has 4+ in 3%% and 5+ in 0.03%%: decks with Pyre / Lantern / Seal of Gold are outside it)")
     a = ap.parse_args()
     g = fg.Gen(a.catalog)
-    chars = a.character.split(",") if a.character else None
+    chars = a.character.split(",") if a.character else list(fg.STARTERS)
     acts = [int(x) for x in a.act.split(",")] if a.act else [0, 1, 2]
+    import sts2
     out = []
     i = 0
     while len(out) < a.n:
         ns = argparse.Namespace(character=None, encounter=a.encounter, act=None, room=a.room, mode="uniform", focus=a.focus,
-                                enchant=a.enchant, force_cards=None, force_potions=None, force_relics=None, relics=a.relics)
+                                enchant=a.enchant, force_cards=None, force_potions=None, force_relics=None, relics=a.relics,
+                                each_encounter=False, each_relic=False, each_potion=False, ascension="10",
+                                fool_w=0, tarot=0.0, cross=0.15, cross_w=0)
         r = random.Random(f"pick/{a.seed}/{i}")
-        if chars:
-            ns.character = r.choice(chars)
+        ns.character = r.choice(chars)
         ns.act = r.choice(acts)
         try:
             s = g.scenario(i, a.seed, ns)
@@ -47,6 +49,10 @@ def main():
         if a.energy_prob and random.Random(f"energy/{a.seed}/{i}").random() < a.energy_prob:
             s["max_energy"] = random.Random(f"energy2/{a.seed}/{i}").choices([4, 5, 6, 7], [50, 25, 15, 10])[0]
         s["name"] = f"tr{a.seed}_{s['name']}"
+        try:
+            sts2.Sim(json.dumps(s), 0)
+        except Exception:  # noqa: BLE001
+            continue
         out.append(s)
     json.dump(out, open(a.out, "w"))
     from collections import Counter

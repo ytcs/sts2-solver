@@ -7,6 +7,7 @@ OBS_SIZE = obs_size()
 ACTIONS = action_space()
 OBS_VERSION = layout()["consts"]["OBS_VERSION"]
 OBS_SIZE_V2 = layout()["consts"]["OBS_SIZE_V2"]
+RESOURCE_NAMES = ("pots_spent", "pots_gained", "max_hp_delta", "gold_delta", "cards_lost", "deck_gain", "extra_rewards", "lizard_used")
 _ENC = json.JSONEncoder(check_circular=False, separators=(",", ":"))
 
 
@@ -23,6 +24,7 @@ class VecEnv:
         self.outcome = np.zeros(n_envs, np.int8)
         self.illegal = np.zeros(n_envs, np.uint8)
         self._ep = np.zeros((n_envs, 7), np.float32)
+        self._res = np.zeros((n_envs, 8), np.float32)
 
     def reset(self):
         self._env.observe_all(self.obs, self.mask)
@@ -38,6 +40,10 @@ class VecEnv:
         e = self._ep
         return {"scenario": e[:, 0].astype(np.int32), "hp_lost": e[:, 1], "hp_end": e[:, 2], "length": e[:, 3].astype(np.int32),
                 "hp_end_abs": e[:, 4].astype(np.int32), "max_hp_end": e[:, 5].astype(np.int32), "turns": e[:, 6].astype(np.int32)}
+
+    def episode_resources(self):
+        self._env.episode_resources(self._res)
+        return self._res
 
 
 class FightStarts:

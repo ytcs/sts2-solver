@@ -54,7 +54,10 @@ def _gen_train(n, seed):
 def scenarios(rng):
     mp = _multiplayer_only()
     clean = lambda xs: [x for x in xs if not any(_cid(c) in mp for c in x["deck"])]  # noqa: E731
-    s = {"eval": clean(_gen_train(800, 122))[:600], "corpus": clean(_load("data/corpus/fights_holdout.json"))}
+    s = {"eval": clean(_gen_train(800, 122))[:600]}
+    corpus_path = os.path.join(ROOT, "data/corpus/fights_holdout.json")
+    if os.path.exists(corpus_path):
+        s["corpus"] = clean(json.load(open(corpus_path)))
     mix = clean(_curriculum(4000, 141))
     rng.shuffle(mix)
     s["mix"] = mix[:600]
@@ -214,7 +217,7 @@ def build(a):
         print(f"{name}: {len(scen)} fights x {ATTEMPTS} in {time.time() - t0:.0f}s, win {np.mean([r['win'] for r in res]):.3f}", flush=True)
     path = os.path.join(OUT, "pairs.json")
     if not os.path.exists(path) or a.force:
-        base = sets["eval"][:200] + sets["mix"][:150] + sets["tail"][:100] + sets["corpus"][:100]
+        base = sets["eval"][:200] + sets["mix"][:150] + sets["tail"][:100] + sets.get("corpus", [])[:100]
         tri = pairs(base, rng)[:a.pairs]
         flat = [x for b, v, _ in tri for x in (b, v)]
         groups = [i // 2 for i in range(len(flat))]

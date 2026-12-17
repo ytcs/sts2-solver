@@ -87,6 +87,29 @@ impl BatchEnvPy {
         }
         Ok(())
     }
+
+    fn episode_resources(&self, mut out: PyReadwriteArray2<f32>) -> PyResult<()> {
+        let o = out.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let n = self.env.len();
+        if o.len() < n * 8 {
+            return Err(PyValueError::new_err("buffer shorter than n_envs * 8"));
+        }
+        let mut res = vec![sts2env::EpisodeResources::default(); n];
+        self.env.episode_resources(&mut res);
+        for (k, r) in res.iter().enumerate() {
+            o[k * 8..k * 8 + 8].copy_from_slice(&[
+                r.pots_spent as f32,
+                r.pots_gained as f32,
+                r.max_hp_delta as f32,
+                r.gold_delta as f32,
+                r.cards_lost as f32,
+                r.deck_gain as f32,
+                r.extra_rewards as f32,
+                r.lizard_used as f32,
+            ]);
+        }
+        Ok(())
+    }
 }
 
 #[pyclass]

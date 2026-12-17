@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fuzz_gen_mix as fg  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-CHAR_W = {"IRONCLAD": 30, "SILENT": 17.5, "DEFECT": 17.5, "NECROBINDER": 17.5, "REGENT": 17.5}
+CHAR_W = {"IRONCLAD": 1, "SILENT": 1, "DEFECT": 1, "NECROBINDER": 1, "REGENT": 1, "FOOL": 1}
 BELT_RELICS = {"POTION_BELT": 2}
 
 
@@ -71,7 +71,9 @@ class Curriculum:
         res = []
         for rid in out:
             props = self.g.relic_props.get(rid)
-            if props and r.random() < 0.6:
+            if rid in fg.SPECIAL_PROPS:
+                res.append({"id": rid, "props": fg.SPECIAL_PROPS[rid](r)})
+            elif props and r.random() < 0.6:
                 res.append({"id": rid, "props": {name: (r.random() < 0.5) if kind == "flag" else r.choice([0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) for name, kind in props}})
             else:
                 res.append(rid)
@@ -137,7 +139,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--stage", default="full", choices=["full", "easy"])
     ap.add_argument("--potions-max", type=int, default=8)
-    ap.add_argument("--catalog", default=next((q for q in (os.path.join(ROOT, "target/train/catalog.json"), os.path.join(ROOT, "data/catalog.json")) if os.path.exists(q))))
+    ap.add_argument("--catalog", default=os.path.join(ROOT, "data/catalog.json"))
     a = ap.parse_args()
     import sts2
     C = Curriculum(a.catalog)

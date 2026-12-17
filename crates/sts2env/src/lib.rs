@@ -138,7 +138,9 @@ struct Slot {
     episode: u64,
     scen: u32,
     hp0: f32,
+    root: exact::Root,
     last: EpisodeInfo,
+    last_res: EpisodeResources,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -150,6 +152,19 @@ pub struct EpisodeInfo {
     pub hp_end_abs: i32,
     pub max_hp_end: i32,
     pub turns: i32,
+}
+
+/// Macro-relevant resource deltas at episode end (measured against the fight's root state via `exact::Outcome::of`).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct EpisodeResources {
+    pub pots_spent: i32,
+    pub pots_gained: i32,
+    pub max_hp_delta: i32,
+    pub gold_delta: i32,
+    pub cards_lost: i32,
+    pub deck_gain: i32,
+    pub extra_rewards: i32,
+    pub lizard_used: i32,
 }
 
 #[derive(Debug)]
@@ -259,14 +274,35 @@ fn step_one(
         let me = slot.cx.cr(0);
         let alive = oc == OUTCOME_WIN || oc == OUTCOME_TIMEOUT;
         let end_frac = if alive { me.hp as f32 / me.max_hp.max(1) as f32 } else { 0.0 };
+        let end_kind = match oc {
+            OUTCOME_WIN => exact::End::Win,
+            OUTCOME_TIMEOUT => exact::End::Timeout,
+            OUTCOME_LOSS => exact::End::Loss,
+            _ => exact::End::Abort,
+        };
+        let eo = exact::Outcome::of(&slot.cx, &slot.root, end_kind);
+        let pots_gained = (0..sts2sim::state::MAX_POTIONS)
+            .filter(|&k| eo.pots_end[k] != u16::MAX && (eo.pots_kept & (1 << k)) == 0)
+            .count() as i32;
         slot.last = EpisodeInfo { scen: slot.scen, hp_lost: slot.hp0 - end_frac, hp_end: end_frac, len: slot.steps, hp_end_abs: if alive { me.hp } else { 0 },
                                   max_hp_end: me.max_hp, turns: slot.cx.player.turn_number };
+        slot.last_res = EpisodeResources {
+            pots_spent: eo.pots_gone() as i32,
+            pots_gained,
+            max_hp_delta: eo.max_hp_delta,
+            gold_delta: eo.gold_delta + eo.royalties + eo.heist,
+            cards_lost: eo.cards_held,
+            deck_gain: eo.upgrades + eo.growth + eo.enchant_inc,
+            extra_rewards: eo.hunt as i32 + eo.grimoire as i32 + i32::from(eo.dummy > 0),
+            lizard_used: i32::from(eo.lizard_used),
+        };
         slot.episode += 1;
         slot.steps = 0;
         let seed = BatchEnv::episode_seed(base, env, slot.episode);
         start_episode(source, env, seed, &mut slot.cx);
         slot.scen = source.index(env, seed);
         slot.hp0 = slot.cx.cr(0).hp as f32 / slot.cx.cr(0).max_hp.max(1) as f32;
+        slot.root = exact::Root::of(&slot.cx);
     }
     write_obs_mask(&mut slot.cx, obs, mask);
 }
@@ -288,7 +324,8 @@ impl BatchEnv {
                     let default_ex = ScenarioExtras::default();
                     let cx = Combat::try_new_with(&sc, source.extras(i, episode).unwrap_or(&default_ex))?;
                     let hp0 = cx.cr(0).hp as f32 / cx.cr(0).max_hp.max(1) as f32;
-                    Ok(Slot { cx, steps: 0, episode: 0, scen: source.index(i, episode), hp0, last: EpisodeInfo::default() })
+                    let root = exact::Root::of(&cx);
+                    Ok(Slot { cx, steps: 0, episode: 0, scen: source.index(i, episode), hp0, root, last: EpisodeInfo::default(), last_res: EpisodeResources::default() })
                 })
                 .collect()
         });
@@ -314,6 +351,12 @@ impl BatchEnv {
     pub fn episode_info(&self, out: &mut [EpisodeInfo]) {
         for (o, s) in out.iter_mut().zip(self.slots.iter()) {
             *o = s.last;
+        }
+    }
+
+    pub fn episode_resources(&self, out: &mut [EpisodeResources]) {
+        for (o, s) in out.iter_mut().zip(self.slots.iter()) {
+            *o = s.last_res;
         }
     }
 
