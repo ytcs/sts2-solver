@@ -8,6 +8,7 @@ ACTIONS = action_space()
 OBS_VERSION = layout()["consts"]["OBS_VERSION"]
 OBS_SIZE_V2 = layout()["consts"]["OBS_SIZE_V2"]
 RESOURCE_NAMES = ("pots_spent", "pots_gained", "max_hp_delta", "gold_delta", "cards_lost", "deck_gain", "extra_rewards", "lizard_used")
+SETUP_RELICS = names()["setup_relics"]
 _ENC = json.JSONEncoder(check_circular=False, separators=(",", ":"))
 
 
@@ -25,6 +26,7 @@ class VecEnv:
         self.illegal = np.zeros(n_envs, np.uint8)
         self._ep = np.zeros((n_envs, 7), np.float32)
         self._res = np.zeros((n_envs, 8), np.float32)
+        self._goals = np.zeros((n_envs, 2 + len(SETUP_RELICS)), np.float32)
 
     def reset(self):
         self._env.observe_all(self.obs, self.mask)
@@ -44,6 +46,10 @@ class VecEnv:
     def episode_resources(self):
         self._env.episode_resources(self._res)
         return self._res
+
+    def episode_goals(self):
+        self._env.episode_goals(self._goals)
+        return self._goals
 
 
 class FightStarts:

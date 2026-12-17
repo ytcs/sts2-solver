@@ -314,7 +314,10 @@ class Net(nn.Module):
             tgt = (tgt, hand[..., 6], alive)
         hand_t = self.card(hand, torch.stack([regent[:, :H], osty[:, -H:], torch.zeros_like(osty[:, -H:])], -1), sl(So, "hand").view(B, H, C["CARD_F"]),
                            torch.stack([sregent[:, :H], sosty[:, -H:]], -1), xin=None if self.obs == 2 else self.v3_cards(sl(obs, "hand_x").view(B, H, C["CARDX_F"]), tgt_f))
-        pot_t = self.potion_enc(torch.cat([self.potion(pid), potions[..., 1:2]], -1))
+        if self.entity_goals:
+            pot_t = self.potion_enc(torch.cat([self.potion(pid), potions[..., 1:2], (pot_keep * 3.0).unsqueeze(-1)], -1))
+        else:
+            pot_t = self.potion_enc(torch.cat([self.potion(pid), potions[..., 1:2]], -1))
         pot_p = pid > 0
         if rows is not None:
             pass
@@ -576,11 +579,12 @@ class EntityTransformer(nn.Module):
     power_coverage, and blind combat PPO (returns outcome_logits + normalized resource deltas when resources=True).
     """
 
-    def __init__(self, d=128, e=32, layers=4, nhead=4, ffn_mult=2, heads=True, obs=4):
+    def __init__(self, d=128, e=32, layers=4, nhead=4, ffn_mult=2, heads=True, obs=4, entity_goals=False):
         super().__init__()
         if obs < 4 or obs > C["OBS_VERSION"]:
             raise RuntimeError(f"EntityTransformer needs obs_v4 (requested obs={obs}, module OBS_VERSION={C['OBS_VERSION']})")
         self.arch = "transformer"
+        self.entity_goals = bool(entity_goals)
         self.d, self.e, self.layers, self.nhead, self.ffn_mult = d, e, layers, nhead, ffn_mult
         self.C, self.SEC = C, SEC
         self.heads = heads
@@ -602,7 +606,7 @@ class EntityTransformer(nn.Module):
         self.node = nn.Embedding(C["LOOK_NODES"] + 8, 8, padding_idx=0)
         self.relic = Bag(C["N_RELICS"], e, 2)
         self.potion = nn.Embedding(C["N_POTIONS"] + 1, e, padding_idx=0)
-        self.potion_enc = mlp(e + 1, d, d)
+        self.potion_enc = mlp(e + (2 if self.entity_goals else 1), d, d)
         self.orb = nn.Embedding(C["N_ORBS"] + 2, 4, padding_idx=0)
         self.pile = Bag(C["N_CARDS"], e, 2)
         self.pile_enc = nn.ModuleList([mlp(e + 1 + X_PILE + X_PILEX, d, d) for _ in range(3)])
@@ -611,7 +615,7 @@ class EntityTransformer(nn.Module):
         self.player_enc = mlp(n_player_in, 2 * d, d)
         n_enemy_in = e + e + 7 + 3 * (8 + 3) + 4 * 8 + C["LOOK_H"] * (C["LOOK_NODES"] + 1) + C["MOVE_STATE_F"] * 8 + cx + 4 + len(DEATH_NUM) + 3 + 2
         self.enemy_enc = mlp(n_enemy_in, 2 * d, d)
-        self.price_enc = mlp(H.PRICE_DIM, d, d)
+        self.price_enc = mlp((H.HP_KNOTS + H.N_GLOBAL_W) if self.entity_goals else H.PRICE_DIM, d, d)
         self.dec_src = nn.Embedding(10, 8)
         base = [0, 0, C["N_CARDS"], C["N_CARDS"] + C["N_POTIONS"], C["N_CARDS"] + C["N_POTIONS"] + C["N_RELICS"]]
         self.register_buffer("src_base", torch.tensor(base), persistent=False)
@@ -619,8 +623,8 @@ class EntityTransformer(nn.Module):
         self.played = nn.Linear(d, d)
         self.cand_sum = nn.Linear(d, d)
         self.dec_enc = mlp(8 + 7 + 8, d, d)
-        # 9 token types: 0 player, 1 price, 2 draw, 3 discard, 4 exhaust, 5 dec, 6 enemy, 7 hand, 8 potion
-        self.tok_type = nn.Embedding(9, d)
+        # Token types: 0 player, 1 price, 2 draw, 3 discard, 4 exhaust, 5 dec, 6 enemy, 7 hand, 8 potion [, 9 setup_relic]
+        self.tok_type = nn.Embedding(10 if self.entity_goals else 9, d)
         self.blocks = nn.ModuleList([TxBlock(d, nhead=nhead, ffn_mult=ffn_mult) for _ in range(layers)])
         self.final_norm = nn.LayerNorm(d)
         self.cand_cross = CrossBlock(d, nhead=nhead, ffn_mult=ffn_mult)
@@ -631,8 +635,8 @@ class EntityTransformer(nn.Module):
         self.b_card = mlp(d, d, 1)
         self.x_tgt = nn.Linear(2, 1, bias=False)
         self.u_pot = mlp(d, d, d)
-        self.b_pot = mlp(d, d, 1)
-        self.disc_pot = mlp(d, d, 1)
+        self.b_pot = mlp(2 * d + 1, d, 1) if self.entity_goals else mlp(d, d, 1)
+        self.disc_pot = mlp(2 * d + 1, d, 1) if self.entity_goals else mlp(d, d, 1)
         self.pick = mlp(3 * d, d, 1)
         self.confirm = mlp(3 * d, d, 1)
         self.end = mlp(3 * d, d, 1)
@@ -640,10 +644,22 @@ class EntityTransformer(nn.Module):
         self.value = mlp(3 * d, 2 * d, 1)
         if heads:
             self.outcome = mlp(3 * d, 2 * d, H.NC)
-        self.res_head = mlp(3 * d, d, H.N_RES)
+        self.res_head = mlp(3 * d, d, H.N_GLOBAL_W if self.entity_goals else H.N_RES)
+        if self.entity_goals:
+            sr_list = sts2.names()["setup_relics"]
+            self.n_sr = len(sr_list)
+            self.register_buffer("setup_rid", torch.tensor([rid + 1 for rid, _ in sr_list], dtype=torch.long), persistent=False)
+            self.register_buffer("setup_period", torch.tensor([per for _, per in sr_list], dtype=torch.float32), persistent=False)
+            self.sr_emb = nn.Embedding(self.n_sr, e)
+            self.sr_enc = mlp(e + 6, d, d)
+            self.pot_keep_head = mlp(2 * d + 1, d, 1)
+            self.relic_hit_head = mlp(2 * d + 1, d, 1)
+            self.register_buffer("default_hp_knots", torch.tensor(H.DEFAULT_HP_KNOTS.tolist()), persistent=False)
+            self.register_buffer("default_global_w", torch.tensor(H.DEFAULT_GLOBAL_W.tolist()), persistent=False)
+            self.register_buffer("global_scale", torch.tensor(H.GLOBAL_SCALE.tolist()), persistent=False)
         # Normalisation constants (fixed buffers)
-        self.register_buffer("default_price", torch.tensor(H.DEFAULT_LINEAR_PRICE), persistent=False)
-        self.register_buffer("price_scale", torch.tensor(H.PRICE_SCALE), persistent=False)
+        self.register_buffer("default_price", torch.tensor(H.DEFAULT_LINEAR_PRICE.tolist()), persistent=False)
+        self.register_buffer("price_scale", torch.tensor(H.PRICE_SCALE.tolist()), persistent=False)
         self.register_buffer("sc_div", torch.tensor([3.0, 1.0, 3.0, 1.0, 1.0, 1.0, 1.0, 1.0]), persistent=False)
         self.register_buffer("esc_div", torch.tensor([3.0, 1.0, 3.0, 3.0, 1.0, 1.0, 1.0]), persistent=False)
         self.register_buffer("inum_div", torch.tensor([2.0, 1.0]), persistent=False)
@@ -712,10 +728,23 @@ class EntityTransformer(nn.Module):
         parts.append(tgt_f if tgt_f is not None else xc.new_zeros(*xc.shape[:-1], 2))
         return torch.cat(parts, -1)
 
-    def heads_out(self, obs, price=None, **shape):
-        return self.forward(obs, None, policy=False, value=False, _heads=True, price=price, **shape)
+    def heads_out(self, obs, price=None, goals=None, **shape):
+        return self.forward(obs, None, policy=False, value=False, _heads=True, price=price, goals=goals, **shape)
 
-    def forward(self, obs, mask, policy=True, value=True, outcome=False, _heads=False, price=None, resources=False,
+    def _unpack_goals(self, goals, B, K, dev, dt):
+        if goals is None:
+            hp_knots = self.default_hp_knots.to(device=dev, dtype=dt).expand(B, H.HP_KNOTS)
+            global_w = self.default_global_w.to(device=dev, dtype=dt).expand(B, H.N_GLOBAL_W)
+            pot_keep = torch.zeros(B, K, device=dev, dtype=dt)
+            relic_goals = torch.zeros(B, self.n_sr, 2, device=dev, dtype=dt)
+        else:
+            hp_knots = goals["hp_knots"].to(device=dev, dtype=dt)
+            global_w = goals["global_w"].to(device=dev, dtype=dt)
+            pot_keep = goals["pot_keep"].to(device=dev, dtype=dt)
+            relic_goals = goals["relic_goals"].to(device=dev, dtype=dt)
+        return hp_knots, global_w, pot_keep, relic_goals
+
+    def forward(self, obs, mask, policy=True, value=True, outcome=False, _heads=False, price=None, goals=None, resources=False,
                 E=None, L=None, has_dec=None, rows=None, rows_w=None):
         B = obs.shape[0]
         C, SEC = self.C, self.SEC
@@ -750,8 +779,9 @@ class EntityTransformer(nn.Module):
         opow = self.pp_osty(pw[:, -1:], spw[:, -1:])[:, 0]
         xp_cr, xe_cr = self._v3_creatures(obs, pw, E)
         rid = relics[..., 0].long().clamp(0, C["N_RELICS"])
+        rx_raw = sl_(obs, "relic_x").view(B, -1, 2)
         rb = self.relic(rid, torch.stack([torch.ones_like(relics[..., 1]), sl_(So, "relics").view(B, -1, 2)[..., 1] / 2.0], -1))
-        rxb = self.relic_x(rid, S(sl_(obs, "relic_x").view(B, -1, 2)) / 2.0)
+        rxb = self.relic_x(rid, S(rx_raw) / 2.0)
         pid = potions[..., 0].long().clamp(0, C["N_POTIONS"])
         pb = self.potion(pid).sum(1)
         orb_kind = orbs[:, :C["MAX_ORBS"] * 3].view(B, C["MAX_ORBS"], 3)
@@ -760,9 +790,27 @@ class EntityTransformer(nn.Module):
         osty_f = torch.cat([osty[:, :2], sosty[:, 2:4] / 3.0, opow], 1)
         player = self.player_enc(torch.cat([sc, gsc, g[:, 2:5], ppow, rb, pb, orb_e, orb_v, osty_f,
                                             xp_cr, rxb, self._v4_player(obs, rid), self._known_top(obs)], 1))
-        # Macro price token
-        pr = self.default_price.to(device=dev, dtype=obs.dtype).expand(B, H.PRICE_DIM) if price is None else price.to(device=dev, dtype=obs.dtype)
-        price_tok = self.price_enc(pr * self.price_scale.to(device=dev, dtype=obs.dtype))
+        # Macro price / goals token (+ per-slot potion keep & stateful relic tokens when entity_goals=True)
+        if self.entity_goals:
+            hp_knots, global_w, pot_keep, relic_goals = self._unpack_goals(goals, B, K, dev, obs.dtype)
+            price_tok = self.price_enc(torch.cat([hp_knots, global_w * self.global_scale.to(device=dev, dtype=obs.dtype)], 1))
+            sr_match = rid.unsqueeze(1) == self.setup_rid[None, :, None]  # (B, R, 40)
+            has_sr = sr_match.any(-1)  # (B, R)
+            sr_cnt = sr_match.sum(-1).clamp(min=1).to(obs.dtype)
+            cur_val = (sr_match.to(obs.dtype) * rx_raw[..., 0].unsqueeze(1)).sum(-1) / sr_cnt
+            per = self.setup_period.to(device=dev, dtype=obs.dtype)
+            cyc = per > 1.5
+            per_safe = per.clamp(min=1.0)
+            cur_mod = torch.where(cyc, torch.remainder(cur_val, per_safe), cur_val.clamp(0.0, 1.0))
+            sr_tgt = relic_goals[..., 0]
+            sr_bonus = relic_goals[..., 1]
+            sr_dist = torch.where(cyc, torch.remainder(sr_tgt - cur_mod, per_safe) / per_safe, (cur_mod - sr_tgt).abs())
+            sr_at = ((cur_mod - sr_tgt).abs() < 0.5).to(obs.dtype)
+            sr_feats = torch.stack([cur_mod / per_safe, sr_tgt / per_safe, sr_dist, sr_at, sr_bonus / H.MAX_RELIC_BONUS, (sr_bonus > 0).to(obs.dtype)], -1)
+            sr_t = self.sr_enc(torch.cat([self.sr_emb.weight.unsqueeze(0).expand(B, -1, -1), sr_feats], -1))
+        else:
+            pr = self.default_price.to(device=dev, dtype=obs.dtype).expand(B, H.PRICE_DIM) if price is None else price.to(device=dev, dtype=obs.dtype)
+            price_tok = self.price_enc(pr * self.price_scale.to(device=dev, dtype=obs.dtype))
         # Enemies
         ep = enemies[..., 0] > 0.5
         mon = self.mon(enemies[..., 2].long().clamp(0, C["N_MONSTERS"]))
@@ -789,7 +837,10 @@ class EntityTransformer(nn.Module):
         hand_t = self.card(hand, torch.stack([regent[:, :H_], osty[:, -H_:], torch.zeros_like(osty[:, -H_:])], -1),
                            sl_(So, "hand").view(B, H_, C["CARD_F"]), torch.stack([sregent[:, :H_], sosty[:, -H_:]], -1),
                            xin=self._v3_cards(sl_(obs, "hand_x").view(B, H_, C["CARDX_F"]), tgt_f))
-        pot_t = self.potion_enc(torch.cat([self.potion(pid), potions[..., 1:2]], -1))
+        if self.entity_goals:
+            pot_t = self.potion_enc(torch.cat([self.potion(pid), potions[..., 1:2], (pot_keep * 3.0).unsqueeze(-1)], -1))
+        else:
+            pot_t = self.potion_enc(torch.cat([self.potion(pid), potions[..., 1:2]], -1))
         pot_p = pid > 0
         # Decision rows & candidates
         if rows is None:
@@ -833,9 +884,9 @@ class EntityTransformer(nn.Module):
             up = (pv_[..., 1] > 0).float()
             w = torch.stack([1.0 - up, up], -1) / 4.0
             piles.append(self.pile_enc[k](torch.cat([self.pile(ids, w), sizes[:, k:k + 1], self.pile_x(ids, w), self._pile_extras(sl_(obs, nm + "_x"))], 1)))
-        # Assemble entity sequence: [player, price, draw, discard, exhaust, dec, enemies(E), hand(H_), potions(K)]
+        # Assemble entity sequence: [player, price, draw, discard, exhaust, dec, enemies(E), hand(H_), potions(K), (setup_relics(R))]
         tw = self.tok_type.weight
-        x = torch.cat([
+        toks = [
             (player + tw[0]).unsqueeze(1),
             (price_tok + tw[1]).unsqueeze(1),
             (piles[0] + tw[2]).unsqueeze(1),
@@ -845,8 +896,13 @@ class EntityTransformer(nn.Module):
             enemy + tw[6],
             hand_t + tw[7],
             pot_t + tw[8],
-        ], 1)
-        valid = torch.cat([torch.ones(B, 6, dtype=torch.bool, device=dev), ep, hp_, pot_p], 1)
+        ]
+        vparts = [torch.ones(B, 6, dtype=torch.bool, device=dev), ep, hp_, pot_p]
+        if self.entity_goals:
+            toks.append(sr_t + tw[9])
+            vparts.append(has_sr)
+        x = torch.cat(toks, 1)
+        valid = torch.cat(vparts, 1)
         attn_mask = valid[:, None, None, :]
         for blk in self.blocks:
             x = blk(x, attn_mask)
@@ -855,10 +911,17 @@ class EntityTransformer(nn.Module):
         enemy_o = x[:, 6:6 + E]
         hand_o = x[:, 6 + E:6 + E + H_]
         pot_o = x[:, 6 + E + H_:6 + E + H_ + K]
+        sr_o = x[:, 6 + E + H_ + K:] if self.entity_goals else None
         gctx = torch.cat([player_o, price_o, dec_o], 1)
         if _heads:
             return self.outcome_logits(gctx)
         if not policy:
+            if self.entity_goals:
+                ol = self.outcome_logits(gctx)
+                rn = self.res_logits(gctx)
+                pk_l = self._pot_keep_logits(pot_o, price_o, pot_keep)
+                rh_l = self._relic_hit_logits(sr_o, price_o, sr_bonus)
+                return None, H.goals_value(ol, pl[:, 1], hp_knots, global_w, rn, pot_keep, pot_p, pk_l, sr_bonus, has_sr, rh_l)
             return None, self._value(gctx, obs, price=price)
         # Pointer policy head
         v = self.v_tgt(enemy_o) * ep.unsqueeze(-1)
@@ -869,8 +932,13 @@ class EntityTransformer(nn.Module):
         play = torch.einsum("bhd,btd->bht", self.u_card(hand_o), V) * inv_s + self.b_card(hand_o)
         dt = self.x_tgt(torch.stack([S(tgt_raw) / 2.0, S(tgt_raw - hand[..., 6].unsqueeze(-1)) / 2.0], -1)).squeeze(-1) * alive.unsqueeze(1).to(play.dtype)
         play = play.scatter_add(2, cid.unsqueeze(1).expand(-1, play.shape[1], -1), dt.to(play.dtype))
-        pot_l = torch.einsum("bkd,btd->bkt", self.u_pot(pot_o), V) * inv_s + self.b_pot(pot_o)
-        disc = self.disc_pot(pot_o).squeeze(-1)
+        if self.entity_goals:
+            pot_ctx = torch.cat([pot_o, price_o.unsqueeze(1).expand(-1, K, -1), (pot_keep * 3.0).unsqueeze(-1)], -1)
+            pot_l = torch.einsum("bkd,btd->bkt", self.u_pot(pot_o), V) * inv_s + self.b_pot(pot_ctx)
+            disc = self.disc_pot(pot_ctx).squeeze(-1)
+        else:
+            pot_l = torch.einsum("bkd,btd->bkt", self.u_pot(pot_o), V) * inv_s + self.b_pot(pot_o)
+            disc = self.disc_pot(pot_o).squeeze(-1)
         pick = torch.zeros(B, C["MAX_PICK"], device=dev)
         if len(rows):
             cand_o = self.cand_cross(cand_t, x[rows], attn_mask[rows])
@@ -898,13 +966,39 @@ class EntityTransformer(nn.Module):
         if resources:
             ol = self.outcome_logits(gctx)
             rn = self.res_logits(gctx)
+            if self.entity_goals:
+                pk_l = self._pot_keep_logits(pot_o, price_o, pot_keep)
+                rh_l = self._relic_hit_logits(sr_o, price_o, sr_bonus)
+                val = H.goals_value(ol, pl[:, 1], hp_knots, global_w, rn, pot_keep, pot_p, pk_l, sr_bonus, has_sr, rh_l)
+                return logits, val, ol, rn, pk_l, rh_l
             val = H.priced_value(ol, pl[:, 1], price=price, res_norm=rn)
             return logits, val, ol, rn
         if outcome:
             ol = self.outcome_logits(gctx)
+            if self.entity_goals:
+                rn = self.res_logits(gctx)
+                pk_l = self._pot_keep_logits(pot_o, price_o, pot_keep)
+                rh_l = self._relic_hit_logits(sr_o, price_o, sr_bonus)
+                return logits, H.goals_value(ol, pl[:, 1], hp_knots, global_w, rn, pot_keep, pot_p, pk_l, sr_bonus, has_sr, rh_l), ol
             rn = self.res_logits(gctx) if price is not None else None
             return logits, H.priced_value(ol, pl[:, 1], price=price, res_norm=rn), ol
+        if value and self.entity_goals:
+            ol = self.outcome_logits(gctx)
+            rn = self.res_logits(gctx)
+            pk_l = self._pot_keep_logits(pot_o, price_o, pot_keep)
+            rh_l = self._relic_hit_logits(sr_o, price_o, sr_bonus)
+            return logits, H.goals_value(ol, pl[:, 1], hp_knots, global_w, rn, pot_keep, pot_p, pk_l, sr_bonus, has_sr, rh_l)
         return logits, (self._value(gctx, obs, price=price) if value else None)
+
+    def _pot_keep_logits(self, pot_o, price_o, pot_keep):
+        with torch.autocast(pot_o.device.type, enabled=False):
+            ctx = torch.cat([pot_o.float(), price_o.float().unsqueeze(1).expand(-1, pot_o.shape[1], -1), (pot_keep.float() * 3.0).unsqueeze(-1)], -1)
+            return self.pot_keep_head(ctx).squeeze(-1)
+
+    def _relic_hit_logits(self, sr_o, price_o, sr_bonus):
+        with torch.autocast(sr_o.device.type, enabled=False):
+            ctx = torch.cat([sr_o.float(), price_o.float().unsqueeze(1).expand(-1, sr_o.shape[1], -1), (sr_bonus.float() / H.MAX_RELIC_BONUS).unsqueeze(-1)], -1)
+            return self.relic_hit_head(ctx).squeeze(-1)
 
     def outcome_logits(self, gctx):
         with torch.autocast(gctx.device.type, enabled=False):
@@ -935,6 +1029,7 @@ def load(path):
             ffn_mult=int(args.get("ffn_mult", 2)),
             heads=bool(args.get("heads", True)),
             obs=int(args.get("obs_version", 4)),
+            entity_goals=bool(args.get("entity_goals", False)),
         )
         missing, unexpected = net.load_state_dict(ck["net"] if "net" in ck else ck, strict=True)
     else:

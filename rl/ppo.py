@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Blind combat PPO trainer in sts2sim with macro price-vector conditioning, distributional outcome head, and resource head.
+"""Blind combat PPO trainer in sts2sim with entity-attached macro goals (concave HP curve, per-slot potion keep values,
+stateful relic setup targets/bonuses, global resource weights), distributional outcome head, and auxiliary entity heads.
 
 Usage:
-  python rl/ppo.py --fights target/train/cur_v115.json --eval data/train/eval.json --out models/ppo_v1.pt
+  python rl/ppo.py --fights target/train/cur_v115.json --eval data/train/eval.json --out models/ppo_v2.pt
 """
 import argparse
 import copy
@@ -23,6 +24,8 @@ from model import C, DEV, EntityTransformer, Net, SEC, load  # noqa: E402
 
 DEC_COL = SEC["decision"][0]
 ENEMY_OFF, ENEMY_STRIDE, ENEMY_MAX = SEC["enemies"][0], C["ENEMY_F"], C["OBS_MAX_ENEMIES"]
+POT_OFF, POT_K = SEC["potions"][0], C["MAX_POTIONS"]
+N_SR = len(sts2.SETUP_RELICS)
 
 
 def _host_shape_kwargs(obs_np, dev):
@@ -33,6 +36,17 @@ def _host_shape_kwargs(obs_np, dev):
     if len(rows_np) == 0:
         return dict(E=E, L=64, has_dec=False)
     return dict(E=E, L=64, rows=torch.from_numpy(rows_np).to(dev, non_blocking=True))
+
+
+def _goals_to_dev(g_np, idx=None, dev=DEV):
+    if idx is None:
+        return {k: torch.from_numpy(v).to(dev, non_blocking=True) for k, v in g_np.items()}
+    return {k: torch.from_numpy(v[idx]).to(dev, non_blocking=True) for k, v in g_np.items()}
+
+
+def _unpack_mask(bits_f32, K):
+    b = bits_f32.astype(np.int64)
+    return ((b[:, None] >> np.arange(K, dtype=np.int64)[None, :]) & 1).astype(np.float32)
 
 
 def hl_gauss(cls, sigma=0.75):
@@ -53,7 +67,7 @@ def _masked_log_probs(logits, mask):
 
 
 @torch.no_grad()
-def evaluate_policy(net, scenarios, n_eval=256, seed=9001, max_steps=300, price_vec=None, batch=256):
+def evaluate_policy(net, scenarios, n_eval=256, seed=9001, max_steps=300, price_vec=None, goals_mode="linear", batch=256):
     """Greedy blind evaluation on held-out scenarios using sts2.VecEnv (one attempt per scenario)."""
     was_train = net.training
     net.eval()
@@ -61,15 +75,34 @@ def evaluate_policy(net, scenarios, n_eval=256, seed=9001, max_steps=300, price_
     n = len(sc)
     env = sts2.VecEnv(n, sc, seed=seed, max_steps=max_steps, win=H.WIN, loss=H.LOSS, hp_bonus=H.HP_BONUS, round_robin=True, turn_cap=H.TURN_CAP)
     obs, mask = env.reset()
-    pv = H.DEFAULT_LINEAR_PRICE if price_vec is None else np.asarray(price_vec, np.float32)
-    pr_np = np.broadcast_to(pv[None, :], (n, H.PRICE_DIM)).copy()
-    pr_t = torch.from_numpy(pr_np).to(DEV)
+    is_eg = isinstance(net, EntityTransformer) and net.entity_goals
+    is_tx = isinstance(net, EntityTransformer)
 
-    # Record initial fight-start win probability prediction for Brier calibration
+    if is_eg:
+        g_np = H.sample_goals(np.random.default_rng(0), n, sts2.SETUP_RELICS, max_potions=POT_K, mode=goals_mode)
+        if goals_mode == "hoard":
+            g_np = H.sample_goals(np.random.default_rng(0), n, sts2.SETUP_RELICS, max_potions=POT_K, mode="macro")
+            g_np["pot_keep"][:] = 0.35
+            g_np["relic_goals"][:, :, 1] = H.MAX_RELIC_BONUS
+        g_t = _goals_to_dev(g_np, dev=DEV)
+        pr_np = pr_t = None
+    else:
+        pv = H.DEFAULT_LINEAR_PRICE if price_vec is None else np.asarray(price_vec, np.float32)
+        pr_np = np.broadcast_to(pv[None, :], (n, H.PRICE_DIM)).copy()
+        pr_t = torch.from_numpy(pr_np).to(DEV)
+        g_np = g_t = None
+
+    # Fight-start win probability prediction for Brier calibration
     p0 = np.empty(n, np.float32)
     for b in range(0, n, batch):
         ot = torch.from_numpy(obs[b:b + batch]).to(DEV)
-        ol = net.heads_out(ot, price=pr_t[b:b + batch]) if isinstance(net, EntityTransformer) else net.heads_out(ot)
+        if is_eg:
+            gb = {k: v[b:b + batch] for k, v in g_t.items()}
+            ol = net.heads_out(ot, goals=gb)
+        elif is_tx:
+            ol = net.heads_out(ot, price=pr_t[b:b + batch])
+        else:
+            ol = net.heads_out(ot)
         p0[b:b + batch] = 1.0 - torch.softmax(ol.float(), 1)[:, 0].cpu().numpy()
 
     finished = np.zeros(n, bool)
@@ -77,6 +110,7 @@ def evaluate_policy(net, scenarios, n_eval=256, seed=9001, max_steps=300, price_
     hp_ends = np.zeros(n, np.float32)
     rewards = np.zeros(n, np.float32)
     pots_spent = np.zeros(n, np.float32)
+    sr_owned_tot, sr_hit_tot = 0, 0
     steps = 0
     while not finished.all() and steps < max_steps + 5:
         acts = np.zeros(n, np.int32)
@@ -85,7 +119,10 @@ def evaluate_policy(net, scenarios, n_eval=256, seed=9001, max_steps=300, price_
             idx = active[b:b + batch]
             ot = torch.from_numpy(obs[idx]).to(DEV)
             mt = torch.from_numpy(mask[idx]).to(DEV)
-            if isinstance(net, EntityTransformer):
+            if is_eg:
+                gb = {k: v[idx] for k, v in g_t.items()}
+                lg = net(ot, mt, value=False, goals=gb)[0]
+            elif is_tx:
                 lg = net(ot, mt, value=False, price=pr_t[idx])[0]
             else:
                 lg = net(ot, mt, value=False)[0]
@@ -95,11 +132,24 @@ def evaluate_policy(net, scenarios, n_eval=256, seed=9001, max_steps=300, price_
         if newly.any():
             ei = env.episode_info()
             er = env.episode_resources()
+            eg = env.episode_goals()
             oc = info["outcome"][newly]
             outcomes[newly] = oc
             hp_ends[newly] = ei["hp_end"][newly]
             pots_spent[newly] = er[newly, 0]
-            rewards[newly] = H.terminal_reward(oc, ei["hp_end_abs"][newly], ei["max_hp_end"][newly], er[newly], pr_np[newly])
+            if is_eg:
+                gn = {k: v[newly] for k, v in g_np.items()}
+                rewards[newly] = H.terminal_reward_goals(oc, ei["hp_end_abs"][newly], ei["max_hp_end"][newly], er[newly], eg[newly],
+                                                         gn["hp_knots"], gn["global_w"], gn["pot_keep"], gn["relic_goals"])
+                won_m = (oc == 1) | (oc == 5)
+                if won_m.any():
+                    re_ = eg[newly][won_m, 2:]
+                    tg_ = gn["relic_goals"][won_m, :, 0]
+                    own = re_ >= 0
+                    sr_owned_tot += int(own.sum())
+                    sr_hit_tot += int((own & (np.abs(re_ - tg_) < 0.5)).sum())
+            else:
+                rewards[newly] = H.terminal_reward(oc, ei["hp_end_abs"][newly], ei["max_hp_end"][newly], er[newly], pr_np[newly])
             finished[newly] = True
         steps += 1
     if was_train:
@@ -114,6 +164,8 @@ def evaluate_policy(net, scenarios, n_eval=256, seed=9001, max_steps=300, price_
         "hp_win": float(hp_ends[outcomes == 1].mean()) if (outcomes == 1).any() else 0.0,
         "brier": brier,
         "pots": float(pots_spent[valid].mean()) if valid.any() else 0.0,
+        "sr_hit": (sr_hit_tot / sr_owned_tot) if sr_owned_tot else float("nan"),
+        "sr_n": sr_owned_tot,
     }
 
 
@@ -124,8 +176,9 @@ def make_net(a):
         args = ck.get("args", {})
         return net, args
     if a.arch == "transformer":
-        net = EntityTransformer(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult, heads=True, obs=sts2.OBS_VERSION).to(DEV)
-        args = dict(arch="transformer", d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult, heads=True, obs_version=sts2.OBS_VERSION)
+        eg = bool(a.entity_goals)
+        net = EntityTransformer(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult, heads=True, obs=sts2.OBS_VERSION, entity_goals=eg).to(DEV)
+        args = dict(arch="transformer", d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult, heads=True, obs_version=sts2.OBS_VERSION, entity_goals=eg)
     else:
         net = Net(d=a.d, e=a.e, rounds=a.layers, heads=True, obs=sts2.OBS_VERSION).to(DEV)
         args = dict(arch="mlp", d=a.d, e=a.e, rounds=a.layers, heads=True, obs_version=sts2.OBS_VERSION)
@@ -149,6 +202,7 @@ def train(a):
     eval_scen = json.load(open(a.eval)) if a.eval else None
     net, net_args = make_net(a)
     is_tx = isinstance(net, EntityTransformer)
+    is_eg = is_tx and net.entity_goals
     n_params = sum(p.numel() for p in net.parameters())
     ema_net = copy.deepcopy(net).eval() if a.ema > 0 else None
     if ema_net is not None:
@@ -163,27 +217,44 @@ def train(a):
     N, T = a.envs, a.horizon
     env = sts2.VecEnv(N, scenarios, seed=a.seed, max_steps=a.max_steps, win=H.WIN, loss=H.LOSS, hp_bonus=H.HP_BONUS, round_robin=False, turn_cap=H.TURN_CAP)
     obs, mask = env.reset()
-    cur_price = H.sample_prices(rng, N, mode=a.price_mode)
+
+    if is_eg:
+        cur_goals = H.sample_goals(rng, N, sts2.SETUP_RELICS, max_potions=POT_K, mode=a.price_mode)
+        cur_price = None
+    else:
+        cur_price = H.sample_prices(rng, N, mode=a.price_mode)
+        cur_goals = None
 
     # Pre-allocated rollout buffers on host
     b_obs = np.empty((T, N, sts2.OBS_SIZE), np.float32)
     b_mask = np.empty((T, N, sts2.ACTIONS), np.uint8)
-    b_price = np.empty((T, N, H.PRICE_DIM), np.float32)
     b_act = np.empty((T, N), np.int64)
     b_logp = np.empty((T, N), np.float32)
     b_val = np.empty((T, N), np.float32)
     b_rew = np.empty((T, N), np.float32)
     b_done = np.empty((T, N), np.float32)
-    b_oc = np.empty((T, N), np.int8)
     b_cls = np.empty((T, N), np.int16)
-    b_res = np.empty((T, N, H.N_RES), np.float32)
-    res_scale = H.RES_SCALE[None, :]
+    if is_eg:
+        b_hp_knots = np.empty((T, N, H.HP_KNOTS), np.float32)
+        b_global_w = np.empty((T, N, H.N_GLOBAL_W), np.float32)
+        b_pot_keep = np.empty((T, N, POT_K), np.float32)
+        b_relic_goals = np.empty((T, N, N_SR, 2), np.float32)
+        b_res = np.empty((T, N, H.N_GLOBAL_W), np.float32)
+        b_pk_mask = np.empty((T, N, POT_K), np.float32)
+        b_pk_tgt = np.empty((T, N, POT_K), np.float32)
+        b_sr_mask = np.empty((T, N, N_SR), np.float32)
+        b_sr_tgt = np.empty((T, N, N_SR), np.float32)
+        g_scale = H.GLOBAL_SCALE[None, :]
+    else:
+        b_price = np.empty((T, N, H.PRICE_DIM), np.float32)
+        b_res = np.empty((T, N, H.N_RES), np.float32)
+        res_scale = H.RES_SCALE[None, :]
 
-    print(f"PPO start: {len(scenarios)} train fights, {a.arch} ({n_params:,} params), dev={DEV}, amp={amp}, envs={N}, T={T}, "
+    print(f"PPO start: {len(scenarios)} train fights, {a.arch} (entity_goals={is_eg}, {n_params:,} params), dev={DEV}, amp={amp}, envs={N}, T={T}, "
           f"updates={a.updates}, price_mode={a.price_mode}", flush=True)
 
     if eval_scen and a.eval_every > 0:
-        ev = evaluate_policy(net, eval_scen, n_eval=a.eval_n, seed=9001, max_steps=a.max_steps, batch=a.eval_batch)
+        ev = evaluate_policy(net, eval_scen, n_eval=a.eval_n, seed=9001, max_steps=a.max_steps, goals_mode="linear", batch=a.eval_batch)
         print(f"upd 0 eval(lin): win={ev['win']:.3f} val={ev['val']:+.3f} hp_win={ev['hp_win']:.3f} brier={ev['brier']:.4f} pots={ev['pots']:.2f}", flush=True)
 
     t_start = time.time()
@@ -203,20 +274,28 @@ def train(a):
         for t in range(T):
             b_obs[t] = obs
             b_mask[t] = mask
-            b_price[t] = cur_price
+            if is_eg:
+                b_hp_knots[t] = cur_goals["hp_knots"]
+                b_global_w[t] = cur_goals["global_w"]
+                b_pot_keep[t] = cur_goals["pot_keep"]
+                b_relic_goals[t] = cur_goals["relic_goals"]
+            else:
+                b_price[t] = cur_price
             with torch.no_grad():
                 ot = torch.from_numpy(obs).to(DEV, non_blocking=True)
                 mt = torch.from_numpy(mask).to(DEV, non_blocking=True)
-                pt = torch.from_numpy(cur_price).to(DEV, non_blocking=True)
                 shp = _host_shape_kwargs(obs, DEV)
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                    if is_tx:
+                    if is_eg:
+                        gt = _goals_to_dev(cur_goals, dev=DEV)
+                        lg, val = fwd_net(ot, mt, goals=gt, value=True, **shp)
+                    elif is_tx:
+                        pt = torch.from_numpy(cur_price).to(DEV, non_blocking=True)
                         lg, val, _ol, _rn = fwd_net(ot, mt, price=pt, resources=True, **shp)
                     else:
                         lg, val = fwd_net(ot, mt, policy=True, value=True, **shp)
                 lp = _masked_log_probs(lg, mt)
-                probs = lp.exp()
-                act = torch.multinomial(probs, 1).squeeze(1)
+                act = torch.multinomial(lp.exp(), 1).squeeze(1)
                 logp = lp.gather(1, act.unsqueeze(1)).squeeze(1)
             act_np = act.cpu().numpy()
             b_act[t] = act_np
@@ -227,83 +306,138 @@ def train(a):
             d_bool = done > 0
             b_done[t] = d_bool.astype(np.float32)
             oc = info["outcome"]
-            b_oc[t] = oc
             rew = np.zeros(N, np.float32)
             b_cls[t] = -1
             b_res[t] = 0.0
+            if is_eg:
+                b_pk_mask[t] = 0.0
+                b_pk_tgt[t] = 0.0
+                b_sr_mask[t] = 0.0
+                b_sr_tgt[t] = 0.0
             if d_bool.any():
                 ei = env.episode_info()
                 er = env.episode_resources()
                 idx = np.flatnonzero(d_bool)
                 oc_d = oc[idx]
-                tr = H.terminal_reward(oc_d, ei["hp_end_abs"][idx], ei["max_hp_end"][idx], er[idx], cur_price[idx])
-                rew[idx] = tr
-                # Outcome & resource targets for completed Win/Loss fights
-                wl = (oc_d == 1) | (oc_d == -1)
-                if wl.any():
-                    wli = idx[wl]
-                    won = oc_d[wl] == 1
-                    b_cls[t, wli] = H.end_class(won, ei["hp_end_abs"][wli]).astype(np.int16)
-                    b_res[t, wli] = np.where(won[:, None], er[wli] / res_scale, 0.0)
+                if is_eg:
+                    eg = env.episode_goals()[idx]
+                    tr = H.terminal_reward_goals(oc_d, ei["hp_end_abs"][idx], ei["max_hp_end"][idx], er[idx], eg,
+                                                 cur_goals["hp_knots"][idx], cur_goals["global_w"][idx],
+                                                 cur_goals["pot_keep"][idx], cur_goals["relic_goals"][idx])
+                    rew[idx] = tr
+                    wl = (oc_d == 1) | (oc_d == -1)
+                    if wl.any():
+                        wli = idx[wl]
+                        won = oc_d[wl] == 1
+                        b_cls[t, wli] = H.end_class(won, ei["hp_end_abs"][wli]).astype(np.int16)
+                        g_res = er[wli][:, H.GLOBAL_RES_IDX]
+                        b_res[t, wli] = np.where(won[:, None], g_res / g_scale, 0.0)
+                    # Conditional-on-survival targets for per-slot potion keep & setup relic hit
+                    surv = (oc_d == 1) | (oc_d == 5)
+                    if surv.any():
+                        si = idx[surv]
+                        egs = eg[surv]
+                        b_pk_mask[t, si] = _unpack_mask(egs[:, 0], POT_K)
+                        b_pk_tgt[t, si] = _unpack_mask(egs[:, 1], POT_K)
+                        re_ = egs[:, 2:]
+                        own = re_ >= 0
+                        b_sr_mask[t, si] = own.astype(np.float32)
+                        b_sr_tgt[t, si] = (own & (np.abs(re_ - cur_goals["relic_goals"][si, :, 0]) < 0.5)).astype(np.float32)
+                    fresh = H.sample_goals(rng, len(idx), sts2.SETUP_RELICS, max_potions=POT_K, mode=a.price_mode)
+                    for k in cur_goals:
+                        cur_goals[k][idx] = fresh[k]
+                else:
+                    tr = H.terminal_reward(oc_d, ei["hp_end_abs"][idx], ei["max_hp_end"][idx], er[idx], cur_price[idx])
+                    rew[idx] = tr
+                    wl = (oc_d == 1) | (oc_d == -1)
+                    if wl.any():
+                        wli = idx[wl]
+                        won = oc_d[wl] == 1
+                        b_cls[t, wli] = H.end_class(won, ei["hp_end_abs"][wli]).astype(np.int16)
+                        b_res[t, wli] = np.where(won[:, None], er[wli] / res_scale, 0.0)
+                    cur_price[idx] = H.sample_prices(rng, len(idx), mode=a.price_mode)
                 for k_i, o_k in enumerate(oc_d):
                     if o_k in (1, -1, 5):
                         ep_wins.append(1.0 if o_k == 1 else 0.0)
                         ep_vals.append(float(tr[k_i]))
                         ep_lens.append(int(ei["length"][idx[k_i]]))
-                cur_price[idx] = H.sample_prices(rng, len(idx), mode=a.price_mode)
             b_rew[t] = rew
 
         # Bootstrap value for final state
         with torch.no_grad():
             ot = torch.from_numpy(obs).to(DEV, non_blocking=True)
-            pt = torch.from_numpy(cur_price).to(DEV, non_blocking=True)
             shp = _host_shape_kwargs(obs, DEV)
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                if is_tx:
+                if is_eg:
+                    last_val = fwd_net(ot, None, policy=False, value=True, goals=_goals_to_dev(cur_goals, dev=DEV), **shp)[1].float().cpu().numpy()
+                elif is_tx:
+                    pt = torch.from_numpy(cur_price).to(DEV, non_blocking=True)
                     last_val = fwd_net(ot, None, policy=False, value=True, price=pt, **shp)[1].float().cpu().numpy()
                 else:
                     last_val = fwd_net(ot, None, policy=False, value=True, **shp)[1].float().cpu().numpy()
 
-        # 2. Compute GAE advantages and propagate completed-episode outcome/resource targets backwards
+        # 2. GAE advantages and backwards propagation of completed-episode targets
         adv = np.empty((T, N), np.float32)
         ep_cls = np.full((T, N), -1, np.int16)
-        ep_res = np.zeros((T, N, H.N_RES), np.float32)
+        ep_res = np.zeros_like(b_res)
+        if is_eg:
+            ep_pk_m = np.zeros_like(b_pk_mask)
+            ep_pk_t = np.zeros_like(b_pk_tgt)
+            ep_sr_m = np.zeros_like(b_sr_mask)
+            ep_sr_t = np.zeros_like(b_sr_tgt)
+            c_pkm, c_pkt = np.zeros((N, POT_K), np.float32), np.zeros((N, POT_K), np.float32)
+            c_srm, c_srt = np.zeros((N, N_SR), np.float32), np.zeros((N, N_SR), np.float32)
         gae = np.zeros(N, np.float32)
         cur_cls = np.full(N, -1, np.int16)
-        cur_res = np.zeros((N, H.N_RES), np.float32)
+        cur_res = np.zeros((N, b_res.shape[2]), np.float32)
         for t in range(T - 1, -1, -1):
             nonterm = 1.0 - b_done[t]
             next_v = last_val if t == T - 1 else b_val[t + 1]
             delta = b_rew[t] + a.gamma * next_v * nonterm - b_val[t]
             gae = delta + a.gamma * a.gae_lam * nonterm * gae
             adv[t] = gae
-            # Episode targets: at done[t], replace running target with this step's terminal outcome (or -1 if truncated/timeout)
             d_i = b_done[t] > 0.5
             if d_i.any():
                 cur_cls = np.where(d_i, b_cls[t], cur_cls)
                 cur_res = np.where(d_i[:, None], b_res[t], cur_res)
+                if is_eg:
+                    c_pkm = np.where(d_i[:, None], b_pk_mask[t], c_pkm)
+                    c_pkt = np.where(d_i[:, None], b_pk_tgt[t], c_pkt)
+                    c_srm = np.where(d_i[:, None], b_sr_mask[t], c_srm)
+                    c_srt = np.where(d_i[:, None], b_sr_tgt[t], c_srt)
             ep_cls[t] = cur_cls
             ep_res[t] = cur_res
+            if is_eg:
+                ep_pk_m[t], ep_pk_t[t] = c_pkm, c_pkt
+                ep_sr_m[t], ep_sr_t[t] = c_srm, c_srt
         ret = adv + b_val
 
         # Flatten (T * N)
         B_tot = T * N
         f_obs = b_obs.reshape(B_tot, sts2.OBS_SIZE)
         f_mask = b_mask.reshape(B_tot, sts2.ACTIONS)
-        f_price = b_price.reshape(B_tot, H.PRICE_DIM)
         f_act = b_act.reshape(B_tot)
         f_logp = b_logp.reshape(B_tot)
         f_adv = adv.reshape(B_tot)
         f_ret = ret.reshape(B_tot)
         f_cls = ep_cls.reshape(B_tot)
-        f_res = ep_res.reshape(B_tot, H.N_RES)
-        # Skip single-action forced states from PPO policy ratio gradient (entropy = 0, logp = 0)
-        n_legal = f_mask.sum(1)
-        f_choice = (n_legal > 1).astype(np.float32)
+        f_res = ep_res.reshape(B_tot, -1)
+        f_choice = (f_mask.sum(1) > 1).astype(np.float32)
+        if is_eg:
+            f_goals = dict(
+                hp_knots=b_hp_knots.reshape(B_tot, H.HP_KNOTS),
+                global_w=b_global_w.reshape(B_tot, H.N_GLOBAL_W),
+                pot_keep=b_pot_keep.reshape(B_tot, POT_K),
+                relic_goals=b_relic_goals.reshape(B_tot, N_SR, 2),
+            )
+            f_pkm, f_pkt = ep_pk_m.reshape(B_tot, POT_K), ep_pk_t.reshape(B_tot, POT_K)
+            f_srm, f_srt = ep_sr_m.reshape(B_tot, N_SR), ep_sr_t.reshape(B_tot, N_SR)
+        else:
+            f_price = b_price.reshape(B_tot, H.PRICE_DIM)
 
         # 3. PPO update epochs
         net.train()
-        st = np.zeros(7, np.float64)
+        st = np.zeros(9, np.float64)
         nb = 0
         opt_step = (upd - 1) * a.epochs * ((B_tot + a.mb - 1) // a.mb)
         for _ep in range(a.epochs):
@@ -314,7 +448,6 @@ def train(a):
                 shp = _host_shape_kwargs(ob_mb, DEV)
                 ot = torch.from_numpy(ob_mb).to(DEV, non_blocking=True)
                 mt = torch.from_numpy(f_mask[ib]).to(DEV, non_blocking=True)
-                pt = torch.from_numpy(f_price[ib]).to(DEV, non_blocking=True)
                 at = torch.from_numpy(f_act[ib]).to(DEV, non_blocking=True)
                 old_lp = torch.from_numpy(f_logp[ib]).to(DEV, non_blocking=True)
                 adv_t = torch.from_numpy(f_adv[ib]).to(DEV, non_blocking=True)
@@ -322,12 +455,14 @@ def train(a):
                 cls_t = torch.from_numpy(f_cls[ib].astype(np.int64)).to(DEV, non_blocking=True)
                 res_t = torch.from_numpy(f_res[ib]).to(DEV, non_blocking=True)
                 ch_t = torch.from_numpy(f_choice[ib]).to(DEV, non_blocking=True)
-
-                # Normalize advantages over choice steps
                 adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
 
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                    if is_tx:
+                    if is_eg:
+                        gt = _goals_to_dev(f_goals, ib, DEV)
+                        lg, val, ol, rn, pk_l, sr_l = fwd_net(ot, mt, goals=gt, resources=True, **shp)
+                    elif is_tx:
+                        pt = torch.from_numpy(f_price[ib]).to(DEV, non_blocking=True)
                         lg, val, ol, rn = fwd_net(ot, mt, price=pt, resources=True, **shp)
                     else:
                         lg, val, ol = fwd_net(ot, mt, outcome=True, **shp)
@@ -341,10 +476,8 @@ def train(a):
                 ch_sum = ch_t.sum().clamp(min=1.0)
                 pg_loss = (torch.maximum(pg1, pg2) * ch_t).sum() / ch_sum
 
-                probs = lp.exp()
-                ent = -(probs * lp.clamp(min=-30.0)).sum(1)
+                ent = -(lp.exp() * lp.clamp(min=-30.0)).sum(1)
                 ent_loss = (ent * ch_t).sum() / ch_sum
-
                 vf_loss = F.mse_loss(val.float(), ret_t)
 
                 valid_ep = cls_t >= 0
@@ -356,7 +489,22 @@ def train(a):
                     dist_loss = torch.zeros((), device=DEV)
                     res_loss = torch.zeros((), device=DEV)
 
-                loss = pg_loss + a.vf_coef * vf_loss + a.dist_coef * dist_loss + a.res_coef * res_loss - ent_now * ent_loss
+                pk_loss = torch.zeros((), device=DEV)
+                sr_loss = torch.zeros((), device=DEV)
+                if is_eg:
+                    # Only supervise pot_keep on slots that are currently held in obs AND were root potions
+                    cur_pot_p = (ot[:, POT_OFF:POT_OFF + POT_K * 2:2] > 0.5).float()
+                    pkm = torch.from_numpy(f_pkm[ib]).to(DEV, non_blocking=True) * cur_pot_p
+                    pkt = torch.from_numpy(f_pkt[ib]).to(DEV, non_blocking=True)
+                    if pkm.sum() > 0:
+                        pk_loss = (F.binary_cross_entropy_with_logits(pk_l.float(), pkt, reduction="none") * pkm).sum() / pkm.sum()
+                    srm = torch.from_numpy(f_srm[ib]).to(DEV, non_blocking=True)
+                    srt = torch.from_numpy(f_srt[ib]).to(DEV, non_blocking=True)
+                    if srm.sum() > 0:
+                        sr_loss = (F.binary_cross_entropy_with_logits(sr_l.float(), srt, reduction="none") * srm).sum() / srm.sum()
+
+                loss = (pg_loss + a.vf_coef * vf_loss + a.dist_coef * dist_loss + a.res_coef * res_loss
+                        + a.entity_coef * (pk_loss + sr_loss) - ent_now * ent_loss)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), a.max_grad_norm)
@@ -372,7 +520,7 @@ def train(a):
                 with torch.no_grad():
                     kl = ((old_lp - new_lp) * ch_t).sum() / ch_sum
                     clipfrac = (((ratio - 1.0).abs() > a.clip).float() * ch_t).sum() / ch_sum
-                st += [pg_loss.item(), vf_loss.item(), dist_loss.item(), res_loss.item(), ent_loss.item(), kl.item(), clipfrac.item()]
+                st += [pg_loss.item(), vf_loss.item(), dist_loss.item(), res_loss.item(), pk_loss.item(), sr_loss.item(), ent_loss.item(), kl.item(), clipfrac.item()]
                 nb += 1
 
         total_steps += B_tot
@@ -383,16 +531,18 @@ def train(a):
             v_mean = float(np.mean(ep_vals[-500:])) if ep_vals else 0.0
             l_mean = float(np.mean(ep_lens[-500:])) if ep_lens else 0.0
             st /= max(nb, 1)
+            eg_str = f" pk={st[4]:.3f} sr={st[5]:.3f}" if is_eg else ""
             print(f"upd {upd}/{a.updates} steps {total_steps:,} ({sps:,.0f}/s, {dt:.1f}s) | tr_win={w_mean:.3f} tr_val={v_mean:+.3f} len={l_mean:.1f} | "
-                  f"pg={st[0]:+.4f} vf={st[1]:.4f} dist={st[2]:.3f} res={st[3]:.4f} ent={st[4]:.3f} kl={st[5]:.4f} clip={st[6]:.2f} lr={lr_now:.2e}",
+                  f"pg={st[0]:+.4f} vf={st[1]:.4f} dist={st[2]:.3f} res={st[3]:.4f}{eg_str} ent={st[6]:.3f} kl={st[7]:.4f} clip={st[8]:.2f} lr={lr_now:.2e}",
                   flush=True)
 
         if eval_scen and a.eval_every > 0 and (upd % a.eval_every == 0 or upd == a.updates):
             ev_net = ema_net if ema_net is not None else net
-            ev_lin = evaluate_policy(ev_net, eval_scen, n_eval=a.eval_n, seed=9001, max_steps=a.max_steps, price_vec=H.DEFAULT_LINEAR_PRICE, batch=a.eval_batch)
-            ev_mac = evaluate_policy(ev_net, eval_scen, n_eval=a.eval_n, seed=9001, max_steps=a.max_steps, price_vec=H.DEFAULT_MACRO_PRICE, batch=a.eval_batch)
+            ev_lin = evaluate_policy(ev_net, eval_scen, n_eval=a.eval_n, seed=9001, max_steps=a.max_steps, price_vec=H.DEFAULT_LINEAR_PRICE, goals_mode="linear", batch=a.eval_batch)
+            ev_mac = evaluate_policy(ev_net, eval_scen, n_eval=a.eval_n, seed=9001, max_steps=a.max_steps, price_vec=H.DEFAULT_MACRO_PRICE, goals_mode="macro", batch=a.eval_batch)
+            sr_info = f" sr_hit={ev_lin['sr_hit']:.2f}->{ev_mac['sr_hit']:.2f}(n={ev_mac['sr_n']})" if is_eg and ev_mac["sr_n"] else ""
             print(f"  eval(lin): win={ev_lin['win']:.3f} val={ev_lin['val']:+.3f} hp_win={ev_lin['hp_win']:.3f} brier={ev_lin['brier']:.4f} pots={ev_lin['pots']:.2f} | "
-                  f"eval(mac): win={ev_mac['win']:.3f} val={ev_mac['val']:+.3f} pots={ev_mac['pots']:.2f}", flush=True)
+                  f"eval(mac): win={ev_mac['win']:.3f} val={ev_mac['val']:+.3f} pots={ev_mac['pots']:.2f}{sr_info}", flush=True)
 
         if a.save_every > 0 and (upd % a.save_every == 0 or upd == a.updates):
             save_ckpt(a.out, net, net_args, total_steps, extra=vars(a))
@@ -410,6 +560,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--init", default=None)
     ap.add_argument("--arch", choices=["transformer", "mlp"], default="transformer")
+    ap.add_argument("--entity-goals", action=argparse.BooleanOptionalAction, default=True,
+                    help="Phase B entity-attached goals (concave HP curve, per-slot pot_keep, stateful relic tokens)")
     ap.add_argument("--d", type=int, default=128)
     ap.add_argument("--e", type=int, default=32)
     ap.add_argument("--layers", type=int, default=4)
@@ -427,10 +579,11 @@ def main():
     ap.add_argument("--gae-lam", type=float, default=0.95)
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf-coef", type=float, default=0.5)
-    ap.add_argument("--dist-coef", type=float, default=0.5)
+    ap.add_argument("--dist-coef", type=float, default=0.25)
     ap.add_argument("--res-coef", type=float, default=0.25)
-    ap.add_argument("--ent-coef", type=float, default=0.02)
-    ap.add_argument("--ent-end", type=float, default=0.005)
+    ap.add_argument("--entity-coef", type=float, default=0.2)
+    ap.add_argument("--ent-coef", type=float, default=0.006)
+    ap.add_argument("--ent-end", type=float, default=0.0005)
     ap.add_argument("--sigma", type=float, default=0.75)
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--ema", type=float, default=0.995)

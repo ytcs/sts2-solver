@@ -110,6 +110,26 @@ impl BatchEnvPy {
         }
         Ok(())
     }
+
+    fn episode_goals(&self, mut out: PyReadwriteArray2<f32>) -> PyResult<()> {
+        let o = out.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let n = self.env.len();
+        let w = 2 + sts2env::N_SETUP_RELICS;
+        if o.len() < n * w {
+            return Err(PyValueError::new_err("buffer shorter than n_envs * (2 + N_SETUP_RELICS)"));
+        }
+        let mut goals = vec![sts2env::EpisodeGoals::default(); n];
+        self.env.episode_goals(&mut goals);
+        for (k, g) in goals.iter().enumerate() {
+            let row = &mut o[k * w..(k + 1) * w];
+            row[0] = g.pots_root as f32;
+            row[1] = g.pots_kept as f32;
+            for (j, &v) in g.relic_val.iter().enumerate() {
+                row[2 + j] = v as f32;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[pyclass]
@@ -430,6 +450,7 @@ fn names(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
     d.set_item("worth_pot", sts2env::search::POT)?;
     d.set_item("head_bin", sts2env::search::HEAD_BIN)?;
     d.set_item("max_m", sts2env::search::MAX_M)?;
+    d.set_item("setup_relics", sts2env::SETUP_RELICS.to_vec())?;
     d.set_item("card", ids::card::NAMES.to_vec())?;
     d.set_item("power", ids::power::NAMES.to_vec())?;
     d.set_item("relic", ids::relic::NAMES.to_vec())?;

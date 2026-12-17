@@ -92,7 +92,7 @@ class Curriculum:
         pool = [p for p in self.g.potions[ch] + self.g.potions["SHARED"] if p["usage"] in ("CombatOnly", "AnyTime")]
         return [{"id": r.choice(pool)["id"], "slot": i} for i in range(n)], slots
 
-    def scenario(self, i, seed, stage, pmax, character=None, act=None, rooms=None, n_add=None, force_cards=(), force_potions=(), encounters=None):
+    def scenario(self, i, seed, stage, pmax, character=None, act=None, rooms=None, n_add=None, force_cards=(), force_potions=(), encounters=None, setup_relic_prob=0.0):
         r = random.Random(f"m3/{seed}/{i}")
         easy = stage == "easy"
         ch = character or r.choices(list(CHAR_W), list(CHAR_W.values()))[0]
@@ -118,6 +118,20 @@ class Curriculum:
                 c = self.g.pick_card(r, [x for x in self.g.cards[other] if x["rarity"] in ("Common", "Uncommon", "Rare")])
                 deck.append(c["id"])
         relics = self.relics(r, ch, act, easy)
+        if setup_relic_prob and r.random() < setup_relic_prob:
+            import sts2
+            rnames = sts2.names()["relic"]
+            have = {x if isinstance(x, str) else x["id"] for x in relics}
+            sr_cands = [(rnames[rid], per) for rid, per in sts2.SETUP_RELICS if rnames[rid] not in have]
+            if sr_cands:
+                srid, per = r.choice(sr_cands)
+                props = self.g.relic_props.get(srid)
+                if props:
+                    pname, pkind = props[0]
+                    val = False if pkind == "flag" else r.randrange(max(per, 1))
+                    relics.append({"id": srid, "props": {pname: val}})
+                else:
+                    relics.append(srid)
         rids = [x if isinstance(x, str) else x["id"] for x in relics]
         potions, slots = self.potions(r, ch, rids, pmax, easy)
         hp = int(round(max_hp * (r.uniform(0.75, 1.0) if easy else r.uniform(0.2, 1.0)))) or 1
@@ -139,10 +153,17 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--stage", default="full", choices=["full", "easy"])
     ap.add_argument("--potions-max", type=int, default=8)
+    ap.add_argument("--character", help="comma list of characters")
+    ap.add_argument("--encounters", help="comma list of encounter ids")
+    ap.add_argument("--force-cards", help="comma list of card ids added to every deck")
+    ap.add_argument("--setup-relic-prob", type=float, default=0.0, help="probability to ensure at least one persistent setup relic (with randomized counter)")
     ap.add_argument("--catalog", default=os.path.join(ROOT, "data/catalog.json"))
     a = ap.parse_args()
     import sts2
     C = Curriculum(a.catalog)
+    chars = a.character.split(",") if a.character else None
+    encs = set(a.encounters.split(",")) if a.encounters else None
+    fcards = tuple(a.force_cards.split(",")) if a.force_cards else ()
     out, i, bad = [], 0, Counter()
 
     def valid(chunk):
@@ -156,7 +177,10 @@ def main():
             h = len(chunk) // 2
             return valid(chunk[:h]) + valid(chunk[h:])
     while len(out) < a.n:
-        chunk = [C.scenario(i + k, a.seed, a.stage, a.potions_max) for k in range(min(2000, a.n - len(out)))]
+        chunk = [C.scenario(i + k, a.seed, a.stage, a.potions_max,
+                            character=(chars[(i + k) % len(chars)] if chars else None),
+                            force_cards=fcards, encounters=encs, setup_relic_prob=a.setup_relic_prob)
+                 for k in range(min(2000, a.n - len(out)))]
         i += len(chunk)
         out += valid(chunk)
     json.dump(out, open(a.out, "w"))

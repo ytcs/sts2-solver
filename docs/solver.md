@@ -3,8 +3,9 @@ In: deck, relics, potions, HP, encounter (A10). Out: play maximising the fight o
 
 | file | role |
 |---|---|
-| `rl/model.py` | policy/value net (entity encoders, 2 message-passing rounds, pointer head over the dense action space) |
-| `rl/heads.py` | outcome head: categorical over loss / win x end-HP bin (`NC`, `BIN` must match Rust: asserted) |
+| `rl/model.py` | policy/value nets: legacy `Net` and `EntityTransformer` (SDPA entity transformer over `obs_v4` with entity-attached macro goals: global HP curve + resource weights, per-potion `keep_value`, stateful relic `(target_val, setup_bonus)`, pointer head) |
+| `rl/heads.py` | outcome head (`NC`, `BIN` must match Rust: asserted), concave HP utility, macro goal/reward pricing, and resource scales |
+| `rl/ppo.py` | blind combat PPO trainer in `sts2.VecEnv` with entity-attached macro goal sampling, HL-Gauss distributional loss, resource/potion/relic auxiliary heads, and EMA |
 | `rl/fastsearch.py` | `FastSearch`: networks for the Rust state machine; CUDA graphs per padded batch, `torch.compile`, bf16, copy-stream uploads |
 | `rl/solver.py` | `Solver`: batch solver |
 | `rl/predictor.py` | fight-start outcome distribution for macro pricing |

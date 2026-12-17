@@ -132,6 +132,37 @@ pub fn looped(cx: &Combat) -> bool {
     cx.overflow & sts2sim::state::ov::LOOP != 0
 }
 
+/// Observed combat-controllable persistent relics: `(relic_id, period)`.
+/// `period > 1`: cyclic counter (`counter.rem_euclid(period)`); `period == 0`: binary flag (`flag(0)` as 0/1).
+pub const N_SETUP_RELICS: usize = 11;
+pub const SETUP_RELICS: [(u16, i32); N_SETUP_RELICS] = [
+    (sts2sim::ids::relic::PEN_NIB, 10),
+    (sts2sim::ids::relic::NUNCHAKU, sts2sim::content::gen_relics::nunchaku::CARDS),
+    (sts2sim::ids::relic::TUNING_FORK, sts2sim::content::gen_relics::tuning_fork::CARDS),
+    (sts2sim::ids::relic::IRON_CLUB, sts2sim::content::gen_relics::iron_club::CARDS),
+    (sts2sim::ids::relic::JOSS_PAPER, sts2sim::content::gen_relics::joss_paper::EXHAUST_AMOUNT),
+    (sts2sim::ids::relic::GALACTIC_DUST, sts2sim::content::gen_relics::galactic_dust::STARS),
+    (sts2sim::ids::relic::HAPPY_FLOWER, sts2sim::content::gen_relics::happy_flower::TURNS),
+    (sts2sim::ids::relic::FAKE_HAPPY_FLOWER, sts2sim::content::gen_relics::fake_happy_flower::TURNS),
+    (sts2sim::ids::relic::PENDULUM, sts2sim::content::gen_relics::pendulum::TURNS),
+    (sts2sim::ids::relic::POLLINOUS_CORE, sts2sim::content::gen_relics::pollinous_core::TURNS),
+    (sts2sim::ids::relic::LIZARD_TAIL, 0),
+];
+
+/// Per-slot potion survival masks and persistent setup-relic end values (`-1` = relic not owned).
+#[derive(Clone, Copy, Debug)]
+pub struct EpisodeGoals {
+    pub pots_root: u16,
+    pub pots_kept: u16,
+    pub relic_val: [i32; N_SETUP_RELICS],
+}
+
+impl Default for EpisodeGoals {
+    fn default() -> EpisodeGoals {
+        EpisodeGoals { pots_root: 0, pots_kept: 0, relic_val: [-1; N_SETUP_RELICS] }
+    }
+}
+
 struct Slot {
     cx: Combat,
     steps: u32,
@@ -141,6 +172,7 @@ struct Slot {
     root: exact::Root,
     last: EpisodeInfo,
     last_res: EpisodeResources,
+    last_goals: EpisodeGoals,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -296,6 +328,15 @@ fn step_one(
             extra_rewards: eo.hunt as i32 + eo.grimoire as i32 + i32::from(eo.dummy > 0),
             lizard_used: i32::from(eo.lizard_used),
         };
+        let mut relic_val = [-1i32; N_SETUP_RELICS];
+        for r in slot.cx.player.relics.iter() {
+            for (k, &(rid, period)) in SETUP_RELICS.iter().enumerate() {
+                if r.id == rid {
+                    relic_val[k] = if period > 1 { r.counter.rem_euclid(period) } else { i32::from(r.flag(0)) };
+                }
+            }
+        }
+        slot.last_goals = EpisodeGoals { pots_root: eo.pots_root, pots_kept: eo.pots_kept, relic_val };
         slot.episode += 1;
         slot.steps = 0;
         let seed = BatchEnv::episode_seed(base, env, slot.episode);
@@ -325,7 +366,7 @@ impl BatchEnv {
                     let cx = Combat::try_new_with(&sc, source.extras(i, episode).unwrap_or(&default_ex))?;
                     let hp0 = cx.cr(0).hp as f32 / cx.cr(0).max_hp.max(1) as f32;
                     let root = exact::Root::of(&cx);
-                    Ok(Slot { cx, steps: 0, episode: 0, scen: source.index(i, episode), hp0, root, last: EpisodeInfo::default(), last_res: EpisodeResources::default() })
+                    Ok(Slot { cx, steps: 0, episode: 0, scen: source.index(i, episode), hp0, root, last: EpisodeInfo::default(), last_res: EpisodeResources::default(), last_goals: EpisodeGoals::default() })
                 })
                 .collect()
         });
@@ -357,6 +398,12 @@ impl BatchEnv {
     pub fn episode_resources(&self, out: &mut [EpisodeResources]) {
         for (o, s) in out.iter_mut().zip(self.slots.iter()) {
             *o = s.last_res;
+        }
+    }
+
+    pub fn episode_goals(&self, out: &mut [EpisodeGoals]) {
+        for (o, s) in out.iter_mut().zip(self.slots.iter()) {
+            *o = s.last_goals;
         }
     }
 

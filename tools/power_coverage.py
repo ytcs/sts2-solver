@@ -161,11 +161,53 @@ GATE = [("player Intangible 1 raises p_win", "player intangible 1", ">", "baseli
         ("player Plating 5 raises p_win", "player plating 5", ">", "baseline")]
 
 
+def eval_rollout_states(eval_path, net, n, n_death, seed=0):
+    """Collect clean single-enemy play states, end-turn-only states, and held-death encounter states via greedy policy rollouts."""
+    import torch
+    ev = json.load(open(eval_path))
+    X, Y = [], []
+    by_enc = {enc: [] for enc, _, _, _, _ in DEATH_ROWS}
+    mon_of = {enc: mon for enc, mon, _, _, _ in DEATH_ROWS}
+    ob, mk = np.zeros(sts2.OBS_SIZE, np.float32), np.zeros(sts2.ACTIONS, np.uint8)
+    eo = SEC["enemies"][0]
+    for i, sc in enumerate(ev):
+        need_enc = sc["encounter"] in by_enc and len(by_enc[sc["encounter"]]) < n_death
+        if len(X) >= 2 * n and len(Y) >= 2 * n and not need_enc:
+            if all(len(v) >= n_death for v in by_enc.values()):
+                break
+            continue
+        sim = sts2.Sim(json.dumps(sc), seed * 100000 + i)
+        for _ in range(50):
+            if sim.stage() == "over":
+                break
+            if sim.stage() == "play":
+                sim.observe(ob, mk)
+                if need_enc and len(by_enc[sc["encounter"]]) < n_death and enemy_idx(sim, mon_of[sc["encounter"]]):
+                    by_enc[sc["encounter"]].append(sim.copy())
+                d = decode(ob[None])
+                en = ob[eo:eo + E * EF].reshape(E, EF)
+                alive = (en[:, 0] > 0.5) & (en[:, 6] > 0.5)
+                ok = alive.sum() == 1 and alive[0] and en[0, 3] <= 400 and not (d["eid"] >= 0).any() and not (d["pid"] >= 0).any()
+                if ok:
+                    if len(X) < 2 * n:
+                        X.append(sim.copy())
+                    if len(Y) < 2 * n and mk[C["OFF_PLAY"]:C["OFF_DISCARD"]].sum() == 0:
+                        Y.append(sim.copy())
+            with torch.no_grad():
+                lg = net(torch.from_numpy(ob[None]), torch.from_numpy(mk[None]), value=False)[0]
+            if not sim.step(int(lg.argmax(1).item())):
+                break
+    r = np.random.default_rng(seed)
+    X = [X[i] for i in sorted(r.choice(len(X), min(n, len(X)), replace=False))] if X else []
+    Y = [Y[i] for i in sorted(r.choice(len(Y), min(n, len(Y)), replace=False))] if Y else []
+    return X, Y, by_enc
+
+
 def sens_state(a):
     """value response to power edits made on the simulator state (the observation, v3 derived features included, is recomputed): the sign gate"""
     import model as M
     net = M.load(a.ckpt).cpu()
-    paths = sorted(glob.glob(a.parts))
+    paths = sorted(glob.glob(a.parts)) if a.parts else []
     res, rows = {}, {}
 
     def run(states, name, edits):
@@ -184,7 +226,12 @@ def sens_state(a):
         return pw_
 
     hp = lambda s: json.loads(s.snapshot())["enemies"][0]["hp"]  # noqa: E731
-    X = sim_states(paths, a.n, False)
+    if a.eval:
+        X, Y, by_enc = eval_rollout_states(a.eval, net, a.n, a.n_death)
+    else:
+        X = sim_states(paths, a.n, False)
+        Y = sim_states(paths, a.n, True, seed=1)
+        by_enc = None
     run(X, "baseline", [])
     run(X, "player intangible 1", [("player", "INTANGIBLE_POWER", 1)])
     run(X, "enemy intangible 1", [("enemy", "INTANGIBLE_POWER", 1)])
@@ -197,7 +244,7 @@ def sens_state(a):
     run(X, "player plating 5", [("player", "PLATING_POWER", 5)])
     gate = []
     for enc, monster, label, lo, hi in DEATH_ROWS:
-        S = enc_states(paths, enc, monster, a.n_death)
+        S = by_enc[enc] if by_enc is not None else enc_states(paths, enc, monster, a.n_death)
         if not S:
             gate.append(dict(check=label, delta=None, se=None, passed=False, rows=0))
             continue
@@ -219,7 +266,6 @@ def sens_state(a):
         mean, se = float(dlt.mean()), float(dlt.std() / np.sqrt(len(dlt)))
         ok = mean > 0 if op == ">" else mean < 0 if op == "<" else mean >= 0
         gate.append(dict(check=label, delta=round(mean, 4), se=round(se, 4), passed=bool(ok)))
-    Y = sim_states(paths, a.n, True, seed=1)
     if Y:
         run(Y, "end-turn-only: baseline", [])
         d9 = run(Y, "end-turn-only: enemy doom hp-1", [("enemy", "DOOM_POWER", lambda s: max(1, hp(s) - 1))])
@@ -239,7 +285,8 @@ def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
     g = sp.add_parser("gate", help="value-response sign gate on simulator-state edits (promotion acceptance for observation-v3 checkpoints)")
-    g.add_argument("--parts", required=True)
+    g.add_argument("--parts", default=None)
+    g.add_argument("--eval", default=None, help="scenario JSON to sample play states from via greedy rollouts (alternative to --parts)")
     g.add_argument("--ckpt", required=True)
     g.add_argument("--n", type=int, default=2000)
     g.add_argument("--n-death", type=int, default=300, help="states per death-effect row")

@@ -332,7 +332,7 @@ def train(a):
             it += 1
             print(f"ep {ep} chunk {it}/{n_chunks} rows {len(r[0])} policy {st[0] / nb:.4f} outcome {st[1] / nb:.4f} lr {lr:.2e} ({time.time() - t0:.0f}s)", flush=True)
         print(f"holdout after epoch {ep}: policy %.4f outcome %.4f" % evaluate(), flush=True)
-        ck = torch.load(a.init, map_location="cpu")
+        ck = torch.load(a.init, map_location="cpu", weights_only=False)
         torch.save({"net": net.state_dict(), "args": ck.get("args", {}), "exit": vars(a) | {"epoch": ep}}, a.out)
     print(f"-> {a.out}", flush=True)
 
