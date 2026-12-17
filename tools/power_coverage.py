@@ -162,43 +162,70 @@ GATE = [("player Intangible 1 raises p_win", "player intangible 1", ">", "baseli
         ("player Plating 5 raises p_win", "player plating 5", ">", "baseline")]
 
 
-def eval_rollout_states(eval_path, net, n, n_death, seed=0):
-    """Collect clean single-enemy play states, end-turn-only states, and held-death encounter states via greedy policy rollouts."""
+def eval_rollout_states(eval_path, net, n, n_death, seed=0, batch_size=64):
+    """Collect clean single-enemy play states, end-turn-only states, and held-death encounter states via batched greedy policy rollouts."""
     import torch
     dev = next(net.parameters()).device
     ev = json.load(open(eval_path))
     X, Y = [], []
     by_enc = {enc: [] for enc, _, _, _, _ in DEATH_ROWS}
     mon_of = {enc: mon for enc, mon, _, _, _ in DEATH_ROWS}
-    ob, mk = np.zeros(sts2.OBS_SIZE, np.float32), np.zeros(sts2.ACTIONS, np.uint8)
     eo = SEC["enemies"][0]
-    for i, sc in enumerate(ev):
-        need_enc = sc["encounter"] in by_enc and len(by_enc[sc["encounter"]]) < n_death
-        if len(X) >= 2 * n and len(Y) >= 2 * n and not need_enc:
-            if all(len(v) >= n_death for v in by_enc.values()):
-                break
-            continue
-        sim = sts2.Sim(json.dumps(sc), seed * 100000 + i)
+
+    pending = list(range(len(ev)))
+    pos = 0
+    while pos < len(pending):
+        if len(X) >= 2 * n and len(Y) >= 2 * n and all(len(v) >= n_death for v in by_enc.values()):
+            break
+        chunk = []
+        while pos < len(pending) and len(chunk) < batch_size:
+            i = pending[pos]
+            pos += 1
+            sc = ev[i]
+            need_enc = sc["encounter"] in by_enc and len(by_enc[sc["encounter"]]) < n_death
+            if len(X) >= 2 * n and len(Y) >= 2 * n and not need_enc:
+                continue
+            chunk.append((i, sc, sts2.Sim(json.dumps(sc), seed * 100000 + i)))
+        if not chunk:
+            break
+        B = len(chunk)
+        obs = np.zeros((B, sts2.OBS_SIZE), np.float32)
+        mks = np.zeros((B, sts2.ACTIONS), np.uint8)
+        alive_sim = np.ones(B, bool)
         for _ in range(50):
-            if sim.stage() == "over":
+            act_idx = [k for k in range(B) if alive_sim[k]]
+            if not act_idx:
                 break
-            if sim.stage() == "play":
-                sim.observe(ob, mk)
-                if need_enc and len(by_enc[sc["encounter"]]) < n_death and enemy_idx(sim, mon_of[sc["encounter"]]):
-                    by_enc[sc["encounter"]].append(sim.copy())
-                d = decode(ob[None])
-                en = ob[eo:eo + E * EF].reshape(E, EF)
-                alive = (en[:, 0] > 0.5) & (en[:, 6] > 0.5)
-                ok = alive.sum() == 1 and alive[0] and en[0, 3] <= 400 and not (d["eid"] >= 0).any() and not (d["pid"] >= 0).any()
-                if ok:
-                    if len(X) < 2 * n:
-                        X.append(sim.copy())
-                    if len(Y) < 2 * n and mk[C["OFF_PLAY"]:C["OFF_DISCARD"]].sum() == 0:
-                        Y.append(sim.copy())
+            step_idx = []
+            for k in act_idx:
+                i, sc, sim = chunk[k]
+                st = sim.stage()
+                if st == "over":
+                    alive_sim[k] = False
+                    continue
+                sim.observe(obs[k], mks[k])
+                if st == "play":
+                    enc = sc["encounter"]
+                    if enc in by_enc and len(by_enc[enc]) < n_death and enemy_idx(sim, mon_of[enc]):
+                        by_enc[enc].append(sim.copy())
+                    d = decode(obs[k:k + 1])
+                    en = obs[k, eo:eo + E * EF].reshape(E, EF)
+                    al = (en[:, 0] > 0.5) & (en[:, 6] > 0.5)
+                    ok = al.sum() == 1 and al[0] and en[0, 3] <= 400 and not (d["eid"] >= 0).any() and not (d["pid"] >= 0).any()
+                    if ok:
+                        if len(X) < 2 * n:
+                            X.append(sim.copy())
+                        if len(Y) < 2 * n and mks[k, C["OFF_PLAY"]:C["OFF_DISCARD"]].sum() == 0:
+                            Y.append(sim.copy())
+                step_idx.append(k)
+            if not step_idx:
+                break
             with torch.no_grad():
-                lg = net(torch.from_numpy(ob[None]).to(dev), torch.from_numpy(mk[None]).to(dev), value=False)[0]
-            if not sim.step(int(lg.argmax(1).item())):
-                break
+                lg = net(torch.from_numpy(obs[step_idx]).to(dev), torch.from_numpy(mks[step_idx]).to(dev), value=False)[0]
+                acts = lg.argmax(1).cpu().numpy()
+            for k, act in zip(step_idx, acts):
+                if not chunk[k][2].step(int(act)):
+                    alive_sim[k] = False
     r = np.random.default_rng(seed)
     X = [X[i] for i in sorted(r.choice(len(X), min(n, len(X)), replace=False))] if X else []
     Y = [Y[i] for i in sorted(r.choice(len(Y), min(n, len(Y)), replace=False))] if Y else []
