@@ -389,16 +389,16 @@ class MapDAGEncoder(nn.Module):
         self.dag_upd = mlp(3 * d_m + 3, 2 * d_m, d_m)
         self.row0_upd = mlp(3 * d_m, 2 * d_m, d_m)
         self.out_proj = nn.Linear(d_m, d)
+        self.register_buffer("_rows_idx", torch.arange(MAX_MAP_ROWS, dtype=torch.long), persistent=False)
+        self.register_buffer("_cols_idx", torch.arange(MAP_COLS, dtype=torch.long), persistent=False)
 
     def forward(self, map_room: torch.Tensor, map_edges: torch.Tensor, map_cur: torch.Tensor,
                 ctx: torch.Tensor | None = None) -> torch.Tensor:
         # map_room: (B, 16, 7), map_edges: (B, 16, 7, 3), map_cur: (B, 2), ctx: (B, d) -> returns (B, 16, 7, d)
-        dev = map_room.device
-        rows_idx = torch.arange(MAX_MAP_ROWS, device=dev)
         # Relative distance from current row so embeddings generalize across floors
-        rel_r = (rows_idx[None, :] - map_cur[:, 0:1]).clamp(0, MAX_MAP_ROWS - 1)  # (B, 16)
-        cols_idx = torch.arange(MAP_COLS, device=dev)
+        rel_r = (self._rows_idx[None, :] - map_cur[:, 0:1]).clamp(0, MAX_MAP_ROWS - 1)  # (B, 16)
         act = (map_room > 0)
+        act_f = act.float().unsqueeze(-1)
         room_h = self.room_emb(map_room)
         if self.map_ctx and ctx is not None:
             scale = 1.0 + 0.5 * torch.tanh(self.ctx_gate(ctx))[:, None, None, :]
@@ -407,8 +407,16 @@ class MapDAGEncoder(nn.Module):
         h0 = (
             room_h
             + self.row_emb(rel_r).unsqueeze(2)
-            + self.col_emb(cols_idx)[None, None, :, :]
-        ) * act.float().unsqueeze(-1)
+            + self.col_emb(self._cols_idx)[None, None, :, :]
+        ) * act_f
+
+        # Hoist per-row masks/weights once outside the 15-row sweep to cut eager op launches by ~3x
+        edges_f = map_edges.float()
+        edges_fu = edges_f.unsqueeze(-1)
+        not_edges_u = (~map_edges).unsqueeze(-1)
+        deg_all = edges_fu.sum(dim=3)
+        has_k_all = (deg_all > 0).float()
+        inv_deg_all = 1.0 / deg_all.clamp(min=1.0)
 
         rows_h: list[torch.Tensor | None] = [None] * MAX_MAP_ROWS
         rows_h[MAX_MAP_ROWS - 1] = h0[:, MAX_MAP_ROWS - 1]
@@ -417,14 +425,10 @@ class MapDAGEncoder(nn.Module):
             assert nxt is not None
             nxt_pad = F.pad(nxt, (0, 0, 1, 1))
             kids = torch.stack([nxt_pad[:, :-2], nxt_pad[:, 1:-1], nxt_pad[:, 2:]], dim=2)  # (B, 7, 3, d_m)
-            er = map_edges[:, r]  # (B, 7, 3) bool
-            er_f = er.float().unsqueeze(-1)
-            deg = er_f.sum(dim=2)
-            has_k = (deg > 0).float()
-            max_c = kids.masked_fill(~er.unsqueeze(-1), -1e4).max(dim=2).values * has_k
-            mean_c = (kids * er_f).sum(dim=2) / deg.clamp(min=1.0)
+            max_c = kids.masked_fill(not_edges_u[:, r], -1e4).max(dim=2).values * has_k_all[:, r]
+            mean_c = (kids * edges_fu[:, r]).sum(dim=2) * inv_deg_all[:, r]
             br = h0[:, r]
-            rows_h[r] = (br + self.dag_upd(torch.cat([br, max_c, mean_c, er.float()], dim=-1))) * act[:, r].float().unsqueeze(-1)
+            rows_h[r] = (br + self.dag_upd(torch.cat([br, max_c, mean_c, edges_f[:, r]], dim=-1))) * act_f[:, r]
 
         # Row 0 (Ancient) connects to all active row-1 starts
         r1 = rows_h[1]
