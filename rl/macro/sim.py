@@ -2375,18 +2375,34 @@ class RealCombatBackend:
     """Exact sts2sim combat backend for true A10 run evaluation & Dyna outer-loop trajectory collection."""
 
     def __init__(self, net, device=None, use_search: bool = False, M: int = 3, K: int = 8, cover: bool = False,
-                 exact_turn: bool = False, batch: int = 256, record: bool = False):
+                 exact_turn: bool = False, batch: int = 256, record: bool = False,
+                 adaptive_search: bool = False, deep_K: int = 32):
         from model import DEV, EntityTransformer
         self.net = net.eval()
         self.device = device or DEV
         self.use_search = use_search
         self.M, self.K, self.cover, self.exact_turn = M, K, cover, exact_turn
+        self.adaptive_search = bool(adaptive_search)
+        self.deep_K = int(deep_K)
         self.batch = batch
         self.record = record
         self.is_eg = isinstance(net, EntityTransformer) and net.entity_goals
         self.recorded_scenarios: list[dict] = []
-        self._fs = None
-        self._fs_key = None
+        self._fs_cache: dict[tuple, Any] = {}
+
+    def _get_fs(self, no_w: bool, M: int, K: int, cover: bool, exact_turn: bool):
+        from fastsearch import FastSearch
+        key = (no_w, M, K, cover, exact_turn)
+        fs = self._fs_cache.get(key)
+        if fs is None:
+            fs = FastSearch(
+                self.net, M=M, K=K, cover=cover, exact_turn=exact_turn, hp_cap=True,
+                roots=256, groups=1, amp=(self.device.type == "cuda"),
+                pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
+                gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0),
+            )
+            self._fs_cache[key] = fs
+        return fs
 
     def resolve_batch(self, envs: list[MacroRunEnv], goals_list: dict[str, np.ndarray] | None = None, rng: np.random.Generator | None = None):
         import torch
@@ -2412,24 +2428,32 @@ class RealCombatBackend:
                 self.recorded_scenarios.append(rec)
         n = len(scens)
         if self.use_search:
-            from fastsearch import FastSearch
             from .shadow import goals_to_worth
             worth = goals_to_worth(sub_goals, sub_envs) if sub_goals is not None else None
             # Never double-charge resource costs when worth table already carries exact macro shadow prices!
             no_w = worth is None
-            fs_key = (no_w, self.M, self.K, self.cover, self.exact_turn)
-            if self._fs is None or self._fs_key != fs_key:
-                self._fs = FastSearch(
-                    self.net, M=self.M, K=self.K, cover=self.cover, exact_turn=self.exact_turn, hp_cap=True,
-                    roots=256, groups=1, amp=(self.device.type == "cuda"),
-                    pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
-                    gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0),
-                )
-                self._fs_key = fs_key
-            fs = self._fs
             seeds = np.array([e.pending_combat["seed"] for e in sub_envs], np.uint64)
-            res = fs.run(scens, np.arange(n, dtype=np.uint32), seeds, worth=worth, goals=sub_goals if self.is_eg else None)
-            det = fs.details
+            res = np.zeros((n, 9), np.float32)
+            det = np.zeros((n, sts2.DETAILS_COLS), np.float32)
+            if self.adaptive_search and not self.cover:
+                deep_i = [i for i, e in enumerate(sub_envs)
+                          if e.pending_combat["kind"] in ("boss", "elite") or (e.hp / max(1.0, float(e.max_hp)) < 0.55)]
+                fast_i = [i for i in range(n) if i not in set(deep_i)]
+                parts = []
+                if fast_i:
+                    parts.append((fast_i, self._get_fs(no_w, self.M, self.K, False, self.exact_turn)))
+                if deep_i:
+                    parts.append((deep_i, self._get_fs(no_w, self.M, self.deep_K, True, True)))
+            else:
+                parts = [(list(range(n)), self._get_fs(no_w, self.M, self.K, self.cover, self.exact_turn))]
+            for idxs, fs in parts:
+                p_sc = [scens[i] for i in idxs]
+                p_sd = seeds[idxs]
+                p_w = [worth[i] for i in idxs] if worth is not None else None
+                p_g = ({k: v[idxs] for k, v in sub_goals.items()} if (self.is_eg and sub_goals is not None) else None)
+                p_res = fs.run(p_sc, np.arange(len(idxs), dtype=np.uint32), p_sd, worth=p_w, goals=p_g)
+                res[idxs] = p_res
+                det[idxs] = fs.details
             n_sr = len(SETUP_RELICS)
             off_pot = 16 + n_sr
             off_lost = off_pot + MAX_POTIONS

@@ -355,6 +355,8 @@ def main():
     ap.add_argument("--K", type=int, default=8)
     ap.add_argument("--cover", action="store_true")
     ap.add_argument("--exact-turn", action="store_true")
+    ap.add_argument("--adaptive-search", action="store_true", help="escalate Boss/Elite/low-HP fights to cover+deep_K+exact_turn")
+    ap.add_argument("--deep-K", type=int, default=32)
     ap.add_argument("--save-combats", default=None)
     ap.add_argument("--collect-bc", default=None)
     a = ap.parse_args()
@@ -368,6 +370,7 @@ def main():
         backend = RealCombatBackend(
             cnet, device=DEV, use_search=a.use_search, M=a.M, K=a.K,
             cover=a.cover, exact_turn=a.exact_turn, record=bool(a.save_combats),
+            adaptive_search=a.adaptive_search, deep_K=a.deep_K,
         )
 
     rng = np.random.default_rng(a.seed)
