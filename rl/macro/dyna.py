@@ -116,7 +116,10 @@ def eval_all_chars(macro_net, combat_net, runs_per_char: int = 20, seed: int = 5
                 break
             acts = _choose_macro_batch(macro_net, [envs[i] for i in dec_idx], lookahead_w=macro_lookahead)
             for pos, i in enumerate(dec_idx):
-                envs[i].step(int(acts[pos]))
+                act_i = int(acts[pos])
+                if _inner >= 20 and envs[i].options and envs[i].options[0].kind == "SKIP":
+                    act_i = 0
+                envs[i].step(act_i)
                 if envs[i].done:
                     done[i] = True
                     if not envs[i].won:

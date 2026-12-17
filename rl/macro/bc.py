@@ -97,7 +97,7 @@ def main():
     sw = (sw / sw.mean()).astype(np.float32)
 
     perm_all = rng.permutation(N)
-    n_val = max(256, min(4096, N // 10))
+    n_val = max(1, min(4096, N // 10))
     val_idx, tr_idx = perm_all[:n_val], perm_all[n_val:]
 
     if a.init:

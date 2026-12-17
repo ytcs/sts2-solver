@@ -288,10 +288,13 @@ class LookaheadMacro:
                 map_envs.append(e)
                 continue
             active_env_pos.add(idx)
-            # Deduplicate identical cards on DECK_PICK screens so we don't evaluate 5 Strikes 5 times
+            # Deduplicate identical cards on DECK_PICK screens; skip SKIP on DECK_PICK when real choices exist
+            # (prevents SHOP -> REMOVE -> DECK_PICK -> SKIP -> SHOP ping-pong infinite loops!)
             seen_deck_opt: set[tuple] = set()
             for i, opt in enumerate(e.options):
                 if e.screen == "DECK_PICK":
+                    if opt.kind == "SKIP" and len(e.options) > 1:
+                        continue
                     key = (opt.kind, opt.card_id, opt.upgrade)
                     if key in seen_deck_opt:
                         continue
@@ -301,10 +304,12 @@ class LookaheadMacro:
                 ce.rng = random.Random((e.floor * 1009 + i * 37 + len(e.deck) * 13) ^ 0x5A5A5A5A)
                 ce.step(i)
                 if ce.stage == "decision" and ce.screen == "DECK_PICK" and len(ce.options) > 0:
-                    # Expand over up to 8 unique card targets for true Smith/Remove/Duplicate/Enchant value!
+                    # Expand over up to 8 unique non-SKIP card targets for true Smith/Remove/Duplicate/Enchant value!
                     seen_sub: set[tuple] = set()
                     expanded = 0
                     for j, sub_o in enumerate(ce.options):
+                        if sub_o.kind == "SKIP" and len(ce.options) > 1:
+                            continue
                         skey = (sub_o.kind, sub_o.card_id, sub_o.upgrade)
                         if skey in seen_sub:
                             continue
@@ -393,7 +398,11 @@ def main():
                     bc_act_list.append(np.array([acts[p] for p in multi], np.int64))
                     bc_env_idx.append(np.array([dec_idx[p] for p in multi], np.int32))
             for pos, i in enumerate(dec_idx):
-                envs[i].step(int(acts[pos]))
+                act_i = int(acts[pos])
+                # Safety fuse against any multi-step screen ping-pong
+                if _inner >= 20 and envs[i].options and envs[i].options[0].kind == "SKIP":
+                    act_i = 0
+                envs[i].step(act_i)
                 if envs[i].done:
                     done[i] = True
                     if not envs[i].won:
