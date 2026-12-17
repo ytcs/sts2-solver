@@ -47,7 +47,7 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
     done_mask = np.zeros(n_runs, bool)
     wins, acts, floors, chars = [], [], [], []
     a2_clears, a3b1_clears, decks, basics, upgs = [], [], [], [], []
-    heals, smiths = 0, 0
+    heals, smiths, shop_rems, card_takes, card_skips = 0, 0, 0, 0, 0
     t0 = time.time()
     for _ in range(400):
         if done_mask.all():
@@ -63,12 +63,20 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
         for i in active:
             e = vec.envs[i]
             ai = int(actions[i])
-            if e.screen == "REST" and 0 <= ai < len(e.options):
+            if 0 <= ai < len(e.options):
                 k = e.options[ai].kind
-                if k == "HEAL":
-                    heals += 1
-                elif k == "UPGRADE":
-                    smiths += 1
+                if e.screen == "REST":
+                    if k == "HEAL":
+                        heals += 1
+                    elif k == "UPGRADE":
+                        smiths += 1
+                elif e.screen == "SHOP" and k == "REMOVE":
+                    shop_rems += 1
+                elif e.screen == "CARD_REWARD":
+                    if k == "CARD":
+                        card_takes += 1
+                    elif k == "SKIP":
+                        card_skips += 1
             e.step(ai)
             if e.done:
                 done_mask[i] = True
@@ -127,6 +135,9 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
         upgs=float(np.mean(upgs)) if upgs else 0.0,
         heals=heals,
         smiths=smiths,
+        shop_rems=shop_rems,
+        card_takes=card_takes,
+        card_skips=card_skips,
         by_char=by_char,
         by_char_floor=by_char_fl,
     )
@@ -619,7 +630,7 @@ def train(a):
             bc = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
             print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
                   f"a2={ev['a2_clear']:.2f} a3b1={ev['a3b1_clear']:.2f} deck={ev['deck']:.1f}(b{ev['basics']:.1f}/u{ev['upgs']:.1f}) "
-                  f"h/s={ev['heals']}/{ev['smiths']} | {bc}", flush=True)
+                  f"h/s={ev['heals']}/{ev['smiths']} rem={ev['shop_rems']} sk={ev['card_skips']}/{ev['card_takes']+ev['card_skips']} | {bc}", flush=True)
 
         if a.save_every > 0 and (upd % a.save_every == 0 or upd == a.updates):
             save_macro(a.out, net, net_args, total_steps)
