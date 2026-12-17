@@ -36,11 +36,12 @@ def decode(obs):
 
 def p_win(net, obs, bs=4096):
     import torch
+    dev = next(net.parameters()).device
     out = []
     with torch.no_grad():
         for i in range(0, len(obs), bs):
-            ol = net.heads_out(torch.from_numpy(np.ascontiguousarray(obs[i:i + bs])))
-            out.append(1.0 - torch.softmax(ol.float(), 1)[:, 0].numpy())
+            ol = net.heads_out(torch.from_numpy(np.ascontiguousarray(obs[i:i + bs])).to(dev))
+            out.append((1.0 - torch.softmax(ol.float(), 1)[:, 0]).cpu().numpy())
     return np.concatenate(out) if out else np.zeros(0)
 
 
@@ -164,6 +165,7 @@ GATE = [("player Intangible 1 raises p_win", "player intangible 1", ">", "baseli
 def eval_rollout_states(eval_path, net, n, n_death, seed=0):
     """Collect clean single-enemy play states, end-turn-only states, and held-death encounter states via greedy policy rollouts."""
     import torch
+    dev = next(net.parameters()).device
     ev = json.load(open(eval_path))
     X, Y = [], []
     by_enc = {enc: [] for enc, _, _, _, _ in DEATH_ROWS}
@@ -194,7 +196,7 @@ def eval_rollout_states(eval_path, net, n, n_death, seed=0):
                     if len(Y) < 2 * n and mk[C["OFF_PLAY"]:C["OFF_DISCARD"]].sum() == 0:
                         Y.append(sim.copy())
             with torch.no_grad():
-                lg = net(torch.from_numpy(ob[None]), torch.from_numpy(mk[None]), value=False)[0]
+                lg = net(torch.from_numpy(ob[None]).to(dev), torch.from_numpy(mk[None]).to(dev), value=False)[0]
             if not sim.step(int(lg.argmax(1).item())):
                 break
     r = np.random.default_rng(seed)
@@ -206,7 +208,7 @@ def eval_rollout_states(eval_path, net, n, n_death, seed=0):
 def sens_state(a):
     """value response to power edits made on the simulator state (the observation, v3 derived features included, is recomputed): the sign gate"""
     import model as M
-    net = M.load(a.ckpt).cpu()
+    net = M.load(a.ckpt)
     paths = sorted(glob.glob(a.parts)) if a.parts else []
     res, rows = {}, {}
 
