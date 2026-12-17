@@ -13,14 +13,17 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
+import random
 import sys
 import time
 from collections import Counter
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 sys.path.insert(0, ROOT)
@@ -32,9 +35,62 @@ from rl.macro.sim import CHARACTERS, MacroRunEnv, RealCombatBackend  # noqa: E40
 
 
 @torch.no_grad()
+def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float = 0.0) -> list[int]:
+    """Choose macro action for `envs`: pure `pi_macro` when `lookahead_w <= 0`, or zero-leak
+    1-step `log pi_macro(a|s) + lookahead_w * logit(V_macro(s_next))` hybrid lookahead."""
+    b_np = encode_run_batch(envs)
+    with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=(DEV.type == "cuda")):
+        lg, _ = macro_net(to_device(b_np, dev=DEV), policy=True)
+    lg_f = lg.float()
+    if lookahead_w <= 0.0:
+        return lg_f.argmax(1).cpu().numpy().astype(np.int32).tolist()
+
+    logp = F.log_softmax(lg_f, dim=-1).cpu().numpy()
+    acts = lg_f.argmax(1).cpu().numpy().astype(np.int32).tolist()
+    cands: list[MacroRunEnv] = []
+    owners: list[tuple[int, int]] = []
+    for pos, e in enumerate(envs):
+        if len(e.options) <= 1 or e.screen == "MAP":
+            continue
+        for i in range(len(e.options)):
+            ce = copy.deepcopy(e)
+            # Strict zero-leak: fresh independent dummy RNG never peeks e.rng!
+            ce.rng = random.Random((e.floor * 1009 + i * 37 + len(e.deck) * 13) ^ 0x5A5A5A5A)
+            ce.step(i)
+            cands.append(ce)
+            owners.append((pos, i))
+    if not cands:
+        return acts
+
+    # Batched screen-invariant V_macro(s_next)
+    v_logits = np.empty(len(cands), np.float32)
+    for s0 in range(0, len(cands), 512):
+        sub = cands[s0:s0 + 512]
+        bt = to_device(encode_run_batch(sub), dev=DEV)
+        with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=(DEV.type == "cuda")):
+            _, vl = macro_net(bt, policy=False, state_only=True)
+        v_logits[s0:s0 + len(sub)] = vl.float().cpu().numpy()
+
+    best: dict[int, tuple[float, int]] = {}
+    for idx_c, (pos, opt_i) in enumerate(owners):
+        ce = cands[idx_c]
+        if ce.stage == "done":
+            v = 10.0 if ce.won else -10.0
+        else:
+            v = float(v_logits[idx_c])
+        sc = float(logp[pos, opt_i]) + lookahead_w * v
+        if pos not in best or sc > best[pos][0]:
+            best[pos] = (sc, opt_i)
+    for pos, (_, opt_i) in best.items():
+        acts[pos] = opt_i
+    return acts
+
+
+@torch.no_grad()
 def eval_all_chars(macro_net, combat_net, runs_per_char: int = 20, seed: int = 50000,
                    use_shadow: bool = True, use_search: bool = False, M: int = 3, K: int = 8,
-                   cover: bool = False, exact_turn: bool = False, record: bool = False):
+                   cover: bool = False, exact_turn: bool = False, record: bool = False,
+                   macro_lookahead: float = 0.0):
     backend = RealCombatBackend(
         combat_net, device=DEV, use_search=use_search, M=M, K=K, cover=cover, exact_turn=exact_turn, record=record,
     )
@@ -58,10 +114,7 @@ def eval_all_chars(macro_net, combat_net, runs_per_char: int = 20, seed: int = 5
             dec_idx = [i for i in range(n) if not done[i] and envs[i].stage != "combat"]
             if not dec_idx:
                 break
-            b_np = encode_run_batch([envs[i] for i in dec_idx])
-            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=(DEV.type == "cuda")):
-                lg, _ = macro_net(to_device(b_np, dev=DEV), policy=True)
-            acts = lg.argmax(1).cpu().numpy().astype(np.int32)
+            acts = _choose_macro_batch(macro_net, [envs[i] for i in dec_idx], lookahead_w=macro_lookahead)
             for pos, i in enumerate(dec_idx):
                 envs[i].step(int(acts[pos]))
                 if envs[i].done:
@@ -114,6 +167,7 @@ def main():
     ap.add_argument("--K", type=int, default=8)
     ap.add_argument("--cover", action="store_true")
     ap.add_argument("--exact-turn", action="store_true")
+    ap.add_argument("--macro-lookahead", type=float, default=0.0, help="weight on zero-leak 1-step V_macro(s_next) lookahead")
     ap.add_argument("--save-combats", default=None)
     a = ap.parse_args()
 
@@ -123,6 +177,7 @@ def main():
         mnet, cnet, runs_per_char=a.runs_per_char, seed=a.seed,
         use_shadow=a.use_shadow, use_search=a.use_search, M=a.M, K=a.K,
         cover=a.cover, exact_turn=a.exact_turn, record=bool(a.save_combats),
+        macro_lookahead=a.macro_lookahead,
     )
     print(f"=== REAL A10 FULL-RUN BENCHMARK (n={res['n']} = {a.runs_per_char}/char, {res['dt']:.1f}s, "
           f"shadow={a.use_shadow}, search={a.use_search}) ===", flush=True)
