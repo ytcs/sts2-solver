@@ -51,8 +51,8 @@ from .sim import (  # noqa: E402
 )
 
 CHAR_IDX = {c: i for i, c in enumerate(CHARACTERS)}
-MAX_DECK_UNIQ = 36
-MAX_RELIC_TOK = 24
+MAX_DECK_UNIQ = 48
+MAX_RELIC_TOK = 40
 MAX_REM_ELITES = 3
 GLOBAL_DIM = 27
 
@@ -70,6 +70,7 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
     deck_upg = np.zeros((B, MAX_DECK_UNIQ), np.int64)
     deck_enc = np.zeros((B, MAX_DECK_UNIQ), np.int64)
     deck_cnt = np.zeros((B, MAX_DECK_UNIQ), np.float32)
+    deck_grow = np.zeros((B, MAX_DECK_UNIQ), np.float32)
     rel_id = np.zeros((B, MAX_RELIC_TOK), np.int64)
     rel_val = np.zeros((B, MAX_RELIC_TOK), np.float32)
     pot_id = np.zeros((B, MAX_POTIONS), np.int64)
@@ -156,22 +157,37 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
             e.hp, e.max_hp, e.gold, e.potions = hp, max_hp, gold, pots
             elig_events[b] = e.eligible_event_mask()
             e.hp, e.max_hp, e.gold, e.potions = old_s
-        # Compressed deck tokens
-        cnt = Counter((c.cid, c.upgrade, c.enchant) for c in e.deck)
+        # Compressed deck tokens (preserve permanent card growth counters too)
+        cnt = Counter((c.cid, c.upgrade, c.enchant, c.growth) for c in e.deck)
         items = list(cnt.items())
         if extra_upg and items:
-            for idx_i, ((cid, up, en), k) in enumerate(items):
-                if up == 0:
-                    items[idx_i] = ((cid, 1, en), k)
-                    break
-        for j, ((cid, up, en), k) in enumerate(items[:MAX_DECK_UNIQ]):
+            # Prefer upgrading a non-starter unupgraded card (more representative than STRIKE)
+            target_i = next((i for i, ((cid, up, _, _), _) in enumerate(items) if up == 0 and not cid.startswith(("STRIKE_", "DEFEND_", "ASCENDERS_BANE"))), None)
+            if target_i is None:
+                target_i = next((i for i, ((_, up, _, _), _) in enumerate(items) if up == 0), None)
+            if target_i is not None:
+                (cid, up, en, gr), k = items[target_i]
+                items[target_i] = ((cid, 1, en, gr), k)
+        if ov and ov.get("drop_card") and len(items) > 1:
+            # Counterfactual losing a non-basic deck card (for cards_lost shadow price)
+            di = next((i for i, ((cid, _, _, _), _) in enumerate(items) if not cid.startswith(("STRIKE_", "DEFEND_", "ASCENDERS_BANE"))), 0)
+            (cid, up, en, gr), k = items[di]
+            if k > 1:
+                items[di] = ((cid, up, en, gr), k - 1)
+            else:
+                items.pop(di)
+        for j, ((cid, up, en, gr), k) in enumerate(items[:MAX_DECK_UNIQ]):
             deck_cid[b, j] = CARD_ID.get(cid, 0) + 1
             deck_upg[b, j] = min(3, max(0, up))
             deck_enc[b, j] = (ENCH_ID.get(en, 0) + 1) if en else 0
             deck_cnt[b, j] = np.log1p(k) / 2.0
+            deck_grow[b, j] = np.log1p(max(0, gr)) / 3.0
         for j, r in enumerate(e.relics[:MAX_RELIC_TOK]):
             rel_id[b, j] = RELIC_ID.get(r, 0) + 1
-            rel_val[b, j] = float(rprops.get(r, 0)) / 10.0
+            if r == "WUPPY" and e.wuppy_max_hp > 0:
+                rel_val[b, j] = float(e.wuppy_hp) / float(e.wuppy_max_hp)
+            else:
+                rel_val[b, j] = float(rprops.get(r, 0)) / 10.0
         for j, p in enumerate(pots[:MAX_POTIONS]):
             pot_id[b, j] = POTION_ID.get(p, 0) + 1
         if ov is None and e.stage == "decision":
@@ -192,7 +208,7 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
     return dict(
         char_id=char_id, act_id=act_id, glob=glob, boss_id=boss_id,
         rem_elite_id=rem_elite_id, elig_events=elig_events,
-        deck_cid=deck_cid, deck_upg=deck_upg, deck_enc=deck_enc, deck_cnt=deck_cnt,
+        deck_cid=deck_cid, deck_upg=deck_upg, deck_enc=deck_enc, deck_cnt=deck_cnt, deck_grow=deck_grow,
         rel_id=rel_id, rel_val=rel_val, pot_id=pot_id,
         map_room=map_room, map_edges=map_edges, map_cur=map_cur,
         map_tok_rc=map_tok_rc, map_tok_mask=map_tok_mask,
@@ -284,7 +300,7 @@ class MacroNet(nn.Module):
 
         self.glob_enc = mlp(GLOBAL_DIM + 16 + 8, d, d)
         self.boss_enc = mlp(e, d, d)
-        self.deck_enc = mlp(e + 8 + 8 + 1, d, d)
+        self.deck_enc = mlp(e + 8 + 8 + 2, d, d)
         self.rel_enc = mlp(e + 1, d, d)
         self.pot_enc = mlp(e, d, d)
         self.map_enc = MapDAGEncoder(d)
@@ -326,6 +342,7 @@ class MacroNet(nn.Module):
             self.upg_emb(batch["deck_upg"]),
             self.enc_emb(batch["deck_enc"]),
             batch["deck_cnt"].unsqueeze(-1),
+            batch["deck_grow"].unsqueeze(-1),
         ], -1)) + tw[3]
 
         r_p = batch["rel_id"] > 0

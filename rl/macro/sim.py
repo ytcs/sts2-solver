@@ -1,10 +1,13 @@
-"""Fast A10 Slay the Spire 2 surrogate run simulator for Stage 6 Macro RL / Dyna loop.
+"""Exact A10 Slay the Spire 2 (v0.115.0) surrogate run simulator for Stage 6 Macro RL / Dyna loop.
 
-Implements deterministic STS2 non-combat rules (docs/research/game_code.md C1-C10) across all 6 characters
-with a pluggable CombatBackend:
-  - PredictorBackend: 1 batched GPU forward pass per combat (~1,000+ runs/s) sampling from calibrated Stage 4/5 nets.
-  - RealCombatBackend: exact sts2sim combat rollouts (pure policy or FastSearch) for Dyna outer-loop & true A10 eval.
-  - HeuristicBackend: zero-dependency fast mock combat resolver for unit tests.
+Implements faithful STS2 non-combat rules (decomp v0.115.0, docs/research/game_code.md C1-C10) across all 6 characters:
+  - StandardActMap (15/14/13 rooms + Ancient + Boss, 7 paths, sibling uniqueness), SpoilsActMap, GoldenPathActMap
+  - RelicGrabBag (front/back pulls, shop exclusion, shared treasure pool, floor>=41 purge, Circlet fallback)
+  - Full A10 Double Boss rewards (Boss #1 gold + potion + 3-Rare card reward -> Boss #2), Fairy in a Bottle, exact shop pricing
+  - All 8 Ancients (exact slot/exclusion rules) + ~65 AfterObtained & ~45 ongoing macro relics (rl/macro/relics.py)
+  - All 8 singleplayer Rest Site options (Dig/Lift/Cook/Kindle/Clone/Hatch/Evolve/Restore) + Miniature Tent
+  - Full 17-condition multi-step Event engine + exact CrystalSphere solver (rl/macro/minigame.py) + 4 Quest cards + Guilty
+  - Pluggable CombatBackend: PredictorBackend (1 GPU pass/fight), RealCombatBackend (sts2sim / FastSearch), HeuristicBackend.
 """
 from __future__ import annotations
 
@@ -23,16 +26,31 @@ sys.path.insert(0, os.path.join(ROOT, "rl"))
 import sts2  # noqa: E402
 import heads as H  # noqa: E402
 import pools as P  # noqa: E402
+from .relics import (  # noqa: E402
+    ARCHAIC_TRANSFORMS,
+    COMBAT_RELIC_PROPS,
+    DISALLOWED_IN_SHOPS,
+    ENCOUNTER_TAGS,
+    ETERNAL_CARDS,
+    EVENT_PET_RELICS,
+    FAKE_SHOP_RELICS,
+    LATE_ACT3_PURGED_RELICS,
+    PERSISTENT_CARD_GROWTH,
+    REMOVABLE_CURSES,
+    STARTER_UPGRADES,
+    generate_ancient_options,
+    on_obtain_relic,
+)
 
 CAT = json.load(open(os.path.join(ROOT, "data", "catalog.json")))
 ANCIENTS = json.load(open(os.path.join(ROOT, "data", "ancients.json")))
 EVENTS_RAW = json.load(open(os.path.join(ROOT, "data", "events.json")))["events"]
 EVENT_IDS = [e["id"] for e in EVENTS_RAW]
 EVENT_ID = {eid: i for i, eid in enumerate(EVENT_IDS)}
+EVENT_BY_ID = {e["id"]: e for e in EVENTS_RAW}
 N_EVENTS = len(EVENT_IDS)
 ACT_NAMES = ("Overgrowth", "Underdocks", "Hive", "Glory")
 ACT_IDX = {a: i for i, a in enumerate(ACT_NAMES)}
-EVENT_PET_RELICS = frozenset({"BYRDPIP", "PAELS_LEGION", "WUPPY"})
 
 NAMES = sts2.names()
 CARD_ID = {n: i for i, n in enumerate(NAMES["card"])}
@@ -44,23 +62,23 @@ SETUP_RELICS = list(sts2.SETUP_RELICS)
 SETUP_RELIC_NAME = [NAMES["relic"][rid] for rid, _ in SETUP_RELICS]
 SETUP_RELIC_PERIOD = {NAMES["relic"][rid]: per for rid, per in SETUP_RELICS}
 
-# Character starting state (A10: Ascender's Bane added, start at 80% max HP per C9)
+# Character starting state (A10: Ascender's Bane added, start at int(0.8 * max_hp) per A2 WearyTraveler)
 STARTERS = {
     "IRONCLAD": (["STRIKE_IRONCLAD"] * 5 + ["DEFEND_IRONCLAD"] * 4 + ["BASH", "ASCENDERS_BANE"], "BURNING_BLOOD", 80, 3, 0),
     "SILENT": (["STRIKE_SILENT"] * 5 + ["DEFEND_SILENT"] * 5 + ["NEUTRALIZE", "SURVIVOR", "ASCENDERS_BANE"], "RING_OF_THE_SNAKE", 70, 3, 0),
     "DEFECT": (["STRIKE_DEFECT"] * 4 + ["DEFEND_DEFECT"] * 4 + ["ZAP", "DUALCAST", "ASCENDERS_BANE"], "CRACKED_CORE", 75, 3, 3),
-    "NECROBINDER": (["STRIKE_NECROBINDER"] * 4 + ["DEFEND_NECROBINDER"] * 4 + ["BODYGUARD", "UNLEASH", "ASCENDERS_BANE"], "BOUND_PHYLACTERY", 66, 3, 0),
     "REGENT": (["STRIKE_REGENT"] * 4 + ["DEFEND_REGENT"] * 4 + ["FALLING_STAR", "VENERATE", "ASCENDERS_BANE"], "DIVINE_RIGHT", 75, 3, 0),
+    "NECROBINDER": (["STRIKE_NECROBINDER"] * 4 + ["DEFEND_NECROBINDER"] * 4 + ["BODYGUARD", "UNLEASH", "ASCENDERS_BANE"], "BOUND_PHYLACTERY", 66, 3, 0),
     "FOOL": (["STRIKE_FOOL"] * 5 + ["DEFEND_FOOL"] * 4 + ["FOOLISH_SHOT", "ASCENDERS_BANE"], "SONG_BOW", 77, 3, 0),
 }
 CHARACTERS = list(STARTERS.keys())
 
-# Exact A10 constants from docs/research/game_code.md C2-C10
+# Exact A10 game constants (C1-C10)
 RARITIES = ("Common", "Uncommon", "Rare")
-CARD_ODDS = {"hallway": (0.0149, 0.37), "elite": (0.05, 0.40), "shop": (0.045, 0.37), "boss": (1.0, 0.0)}
+CARD_ODDS = {"hallway": (0.0149, 0.37), "elite": (0.05, 0.40), "shop": (0.045, 0.37), "boss": (1.0, 0.0), "event": (0.0149, 0.37)}
 OFFSET_START, OFFSET_STEP, OFFSET_CAP = -0.05, 0.005, 0.40
 UPGRADE_PER_ACT = 0.125
-GOLD_RANGE = {"hallway": (10, 20), "elite": (35, 45), "boss": (100, 100), "treasure": (42, 52)}
+GOLD_RANGE_A10 = {"hallway": (7, 15), "elite": (26, 33), "boss": (75, 75), "treasure_raw": (42, 52)}
 POVERTY = 0.75
 RELIC_ODDS = (0.50, 0.33, 0.17)
 CARD_PRICE = {"Common": 50, "Uncommon": 75, "Rare": 150}
@@ -73,48 +91,59 @@ ROOM_TYPES = ("M", "E", "R", "S", "T", "?", "A", "B")
 ROOM_IDX = {k: i for i, k in enumerate(ROOM_TYPES)}
 
 # Screen & Option vocab
-SCREENS = ("MAP", "CARD_REWARD", "REST", "SHOP", "ANCIENT", "EVENT", "POTION_SWAP")
+SCREENS = ("MAP", "CARD_REWARD", "REST", "SHOP", "ANCIENT", "EVENT", "POTION_SWAP", "DECK_PICK")
 SCREEN_IDX = {k: i for i, k in enumerate(SCREENS)}
-OPT_KINDS = ("SKIP", "MAP", "CARD", "RELIC", "POTION", "REMOVE", "UPGRADE", "HEAL", "EVENT")
+OPT_KINDS = ("SKIP", "MAP", "CARD", "RELIC", "POTION", "REMOVE", "UPGRADE", "HEAL", "EVENT", "REST_SPECIAL", "REROLL", "SACRIFICE")
 OPT_IDX = {k: i for i, k in enumerate(OPT_KINDS)}
-MAX_OPTIONS = 16
+MAX_OPTIONS = 32
 MAX_POTIONS = 9
-MAX_MAP_ROWS = 16
+MAX_MAP_ROWS = 17  # rows 0..15 (Act 1 has 15 rooms + row 0 Ancient = 16 rows)
 MAP_COLS = 7
 MAX_MAP_TOK = 64
 
 # Build validated content pools (only simulator-known, non-multiplayer cards/relics/potions)
-CARD_META = {}
+CARD_META: dict[str, dict] = {}
 CARD_POOLS: dict[tuple[str, str, str | None], list[str]] = {}
+ANCIENT_CLASS_CARDS: dict[str, list[str]] = {}
 for pool_name, rows in CAT["cards"].items():
     for r in rows:
         cid = r["id"]
         if cid not in CARD_ID or r.get("multiplayer_only"):
             continue
         CARD_META[cid] = r
-        CARD_POOLS.setdefault((pool_name, r["rarity"], None), []).append(cid)
-        CARD_POOLS.setdefault((pool_name, r["rarity"], r.get("type")), []).append(cid)
+        rar = r.get("rarity", "Common")
+        if rar == "Ancient":
+            ANCIENT_CLASS_CARDS.setdefault(pool_name, []).append(cid)
+        CARD_POOLS.setdefault((pool_name, rar, None), []).append(cid)
+        CARD_POOLS.setdefault((pool_name, rar, r.get("type")), []).append(cid)
 
 RELIC_POOLS: dict[tuple[str, str], list[str]] = {}
+RELIC_RARITY_OF: dict[str, str] = {}
 for pool_name, rows in CAT["relics"].items():
     for r in rows:
         rid = r["id"]
         if rid not in RELIC_ID:
             continue
-        RELIC_POOLS.setdefault((pool_name, r["rarity"]), []).append(rid)
+        rar = r.get("rarity", "Common")
+        RELIC_RARITY_OF[rid] = rar
+        RELIC_POOLS.setdefault((pool_name, rar), []).append(rid)
 
+# Include Automatic potions (FAIRY_IN_A_BOTTLE!) alongside CombatOnly & AnyTime
 POTION_POOLS: dict[tuple[str, str], list[str]] = {}
+POTION_RARITY_OF: dict[str, str] = {}
 for pool_name, rows in CAT["potions"].items():
     for r in rows:
         pid = r["id"]
-        if pid not in POTION_ID or r.get("usage") not in ("CombatOnly", "AnyTime"):
+        if pid not in POTION_ID or r.get("usage") not in ("CombatOnly", "AnyTime", "Automatic"):
             continue
-        POTION_POOLS.setdefault((pool_name, r["rarity"]), []).append(pid)
+        rar = r.get("rarity", "Common")
+        POTION_RARITY_OF[pid] = rar
+        POTION_POOLS.setdefault((pool_name, rar), []).append(pid)
 
-# Filter events to those with >=1 valid option
-EVENTS_BY_ACT: dict[str, list[dict]] = {a: [] for a in ("Overgrowth", "Underdocks", "Hive", "Glory")}
+# Filter events to allowed=True with >=1 valid option (WarHistorianRepy has allowed=False -> LanternKey only!)
+EVENTS_BY_ACT: dict[str, list[dict]] = {a: [] for a in ACT_NAMES}
 for ev in EVENTS_RAW:
-    if not ev.get("options"):
+    if not ev.get("options") or not ev.get("allowed", True):
         continue
     acts = ev.get("acts") or []
     targets = list(EVENTS_BY_ACT.keys()) if "shared" in acts else [a for a in acts if a in EVENTS_BY_ACT]
@@ -122,99 +151,8 @@ for ev in EVENTS_RAW:
         EVENTS_BY_ACT[a].append(ev)
 
 
-def _relic_prop_name(rid: str) -> str | None:
-    return {
-        "PEN_NIB": "AttacksPlayed",
-        "NUNCHAKU": "AttacksPlayed",
-        "TUNING_FORK": "SkillsPlayed",
-        "IRON_CLUB": "CardsPlayed",
-        "JOSS_PAPER": "CardsExhausted",
-        "GALACTIC_DUST": "StarsSpent",
-        "HAPPY_FLOWER": "TurnsSeen",
-        "FAKE_HAPPY_FLOWER": "TurnsSeen",
-        "PENDULUM": "TurnsSeen",
-        "POLLINOUS_CORE": "TurnsSeen",
-        "LIZARD_TAIL": "WasUsed",
-    }.get(rid)
-
-
-def gen_act_map(rng: random.Random, act_name: str):
-    """Generate a 7-column STS2 Act DAG matching game_code.md C1 constraints + subtree lookahead stats."""
-    info = P.ACTS[act_name]
-    rows = info["rooms"]  # 15 / 14 / 13
-    cols = 7
-    # Build 6 random paths from row 1..rows-1 without crossing edges
-    edges: list[dict[int, set[int]]] = [{c: set() for c in range(cols)} for _ in range(rows)]
-    active: list[set[int]] = [set() for _ in range(rows)]
-    starts = rng.sample(range(cols), 4) + [rng.randrange(cols) for _ in range(2)]
-    for s in starts:
-        c = s
-        active[1].add(c)
-        for r in range(1, rows - 1):
-            cands = [nc for nc in (c - 1, c, c + 1) if 0 <= nc < cols]
-            # Avoid crossing edges
-            ok = []
-            for nc in cands:
-                if nc == c - 1 and c in edges[r].get(c - 1, ()):
-                    continue
-                if nc == c + 1 and c in edges[r].get(c + 1, ()):
-                    continue
-                ok.append(nc)
-            nc = rng.choice(ok or [c])
-            edges[r][c].add(nc)
-            active[r + 1].add(nc)
-            c = nc
-    # Row 0 = Ancient connecting to all active row-1 starts
-    active[0].add(3)
-    edges[0][3] = set(active[1])
-    # Assign room types
-    rtype: dict[tuple[int, int], str] = {(0, 3): "A"}
-    t_row = rows - 6  # Treasure row per C1
-    for c in active[1]:
-        rtype[(1, c)] = "M"
-    for c in active[t_row]:
-        rtype[(t_row, c)] = "T"
-    for c in active[rows - 1]:
-        rtype[(rows - 1, c)] = "R"
-    # Build parent lookup for spacing constraints
-    parents: dict[tuple[int, int], list[tuple[int, int]]] = {}
-    for r in range(rows - 1):
-        for c in active[r]:
-            for nc in edges[r][c]:
-                parents.setdefault((r + 1, nc), []).append((r, c))
-    # Remaining interior nodes
-    interior = [(r, c) for r in range(2, rows - 1) if r != t_row for c in sorted(active[r])]
-    rng.shuffle(interior)
-    n_rest = rng.randint(5, 6) if act_name == "Glory" else 6
-    n_shop = 3
-    n_elite = 8  # A10
-    n_unk = max(8, min(14, int(round(rng.gauss(12, 1))) - (1 if act_name in ("Hive", "Glory") else 0)))
-    queue = ["R"] * n_rest + ["S"] * n_shop + ["E"] * n_elite + ["?"] * n_unk
-
-    def valid_type(r: int, c: int, t: str) -> bool:
-        if t == "R" and (r < 5 or r >= rows - 3):
-            return False
-        if t == "E" and r < 6:
-            return False
-        if t in ("E", "R", "S", "T"):
-            for pr, pc in parents.get((r, c), ()):
-                if rtype.get((pr, pc)) == t:
-                    return False
-            for nc in edges[r][c]:
-                if rtype.get((r + 1, nc)) == t:
-                    return False
-        return True
-
-    for r, c in interior:
-        assigned = "M"
-        for qi, t in enumerate(queue):
-            if valid_type(r, c, t):
-                assigned = queue.pop(qi)
-                break
-        rtype[(r, c)] = assigned
-
-    # Precompute subtree stats per node: max reachable (E, R, S, ?, M) and distance to boss
-    # sub[(r, c)] = (max_E, max_R, max_S, max_U, max_M, min_E, dist_boss)
+def _finalize_map(rows: int, edges: list[dict[int, set[int]]], active: list[set[int]], rtype: dict[tuple[int, int], str]):
+    """Compute subtree lookahead stats + fixed-grid lossless Act DAG tensors for MacroNet."""
     sub: dict[tuple[int, int], tuple[float, ...]] = {}
     for r in range(rows - 1, -1, -1):
         for c in active[r]:
@@ -228,11 +166,12 @@ def gen_act_map(rng: random.Random, act_name: str):
                 mx = [add[i] + max(x[i] for x in ks) for i in range(5)]
                 mn_e = add[0] + min(x[5] for x in ks)
                 sub[(r, c)] = (*mx, mn_e, float(rows - r))
-    # Precompute fixed-grid lossless Act DAG tensors + per-node reachable masks for MacroNet's MapDAGEncoder
+
     grid_room = np.zeros((MAX_MAP_ROWS, MAP_COLS), np.int64)
     grid_edges = np.zeros((MAX_MAP_ROWS, MAP_COLS, 3), np.bool_)
     for (r, c), rt in rtype.items():
-        grid_room[r, c] = ROOM_IDX[rt] + 1
+        if r < MAX_MAP_ROWS and c < MAP_COLS:
+            grid_room[r, c] = ROOM_IDX[rt] + 1
     for r in range(1, rows - 1):
         for c in active[r]:
             for nc in edges[r][c]:
@@ -255,19 +194,165 @@ def gen_act_map(rng: random.Random, act_name: str):
     )
 
 
+def gen_act_map(rng: random.Random, act_name: str, spoils: bool = False):
+    """Generate a 7-column STS2 Act DAG matching StandardActMap.cs (rooms+1 rows, 7 paths, sibling uniqueness)."""
+    info = P.ACTS[act_name]
+    rows = info["rooms"] + 1  # Row 0 = Ancient, Rows 1..rooms = 15/14/13 rooms (Boss enters after row rooms)
+    cols = MAP_COLS
+    edges: list[dict[int, set[int]]] = [{c: set() for c in range(cols)} for _ in range(rows)]
+    active: list[set[int]] = [set() for _ in range(rows)]
+    t_row = rows - 7  # StandardActMap.cs: _mapLength - 7 = row 9 / 8 / 7
+
+    # 7 paths (StandardActMap.cs:17,213-225), path 2 differs from path 1
+    s0 = rng.randrange(cols)
+    s1 = rng.choice([c for c in range(cols) if c != s0])
+    starts = [s0, s1] + [rng.randrange(cols) for _ in range(5)]
+    for s in starts:
+        c = s
+        active[1].add(c)
+        for r in range(1, rows - 1):
+            if spoils and r + 1 == t_row:
+                # SpoilsActMap: hourglass converging on center Treasure (3, t_row)
+                nc = 3 if abs(3 - c) <= 1 else (c + 1 if c < 3 else c - 1)
+                c_next = nc
+            else:
+                step = rng.choice((-1, 0, 1))
+                c_next = max(0, min(cols - 1, c + step))
+                # Avoid crossing edges
+                if c_next == c - 1 and c in edges[r].get(c - 1, ()):
+                    c_next = c
+                elif c_next == c + 1 and c in edges[r].get(c + 1, ()):
+                    c_next = c
+            edges[r][c].add(c_next)
+            active[r + 1].add(c_next)
+            c = c_next
+
+    if spoils:
+        # Enforce single center Treasure node at (t_row, 3)
+        active[t_row] = {3}
+        edges[t_row][3] = set()
+        for c in active[t_row - 1]:
+            edges[t_row - 1][c] = {3}
+        for c in active[t_row + 1]:
+            if abs(c - 3) <= 1:
+                edges[t_row][3].add(c)
+        if not edges[t_row][3]:
+            active[t_row + 1].add(3)
+            edges[t_row][3].add(3)
+            edges[t_row + 1][3].add(next(iter(active[t_row + 2]), 3))
+
+    active[0].add(3)
+    edges[0][3] = set(active[1])
+
+    rtype: dict[tuple[int, int], str] = {(0, 3): "A"}
+    for c in active[1]:
+        rtype[(1, c)] = "M"
+    for c in active[t_row]:
+        rtype[(t_row, c)] = "T"
+    for c in active[rows - 1]:
+        rtype[(rows - 1, c)] = "R"
+
+    parents: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for r in range(rows - 1):
+        for c in active[r]:
+            for nc in edges[r][c]:
+                parents.setdefault((r + 1, nc), []).append((r, c))
+
+    interior = [(r, c) for r in range(2, rows - 1) if r != t_row for c in sorted(active[r])]
+    rng.shuffle(interior)
+    # Exact Rest & Unknown distributions (Overgrowth/Underdocks/Hive/Glory)
+    if act_name in ("Overgrowth", "Underdocks"):
+        n_rest = max(6, min(7, int(round(rng.gauss(7.0, 1.0)))))
+        n_unk = max(10, min(14, int(round(rng.gauss(12.0, 1.0)))))
+    elif act_name == "Hive":
+        n_rest = max(6, min(7, int(round(rng.gauss(6.0, 1.0)))))
+        n_unk = max(9, min(13, int(round(rng.gauss(11.0, 1.0)))))
+    else:
+        n_rest = rng.randint(5, 6)
+        n_unk = max(9, min(13, int(round(rng.gauss(11.0, 1.0)))))
+    n_shop = 3
+    n_elite = 8  # A1 SwarmingElites
+    queue = ["R"] * n_rest + ["S"] * n_shop + ["E"] * n_elite + ["?"] * n_unk
+
+    def valid_type(r: int, c: int, t: str, check_siblings: bool = True) -> bool:
+        if t == "R" and (r < 5 or r >= rows - 3):
+            return False
+        if t == "E" and r < 6:
+            return False
+        if t in ("E", "R", "S", "T"):
+            for pr, pc in parents.get((r, c), ()):
+                if rtype.get((pr, pc)) == t:
+                    return False
+            for nc in edges[r][c]:
+                if rtype.get((r + 1, nc)) == t:
+                    return False
+        # Sibling room-type uniqueness (StandardActMap.cs:486-500)
+        if check_siblings and t in ("R", "M", "?", "E", "S"):
+            for pr, pc in parents.get((r, c), ()):
+                for sib_c in edges[pr][pc]:
+                    if sib_c != c and rtype.get((r, sib_c)) == t:
+                        return False
+        return True
+
+    # Multi-pass priority assignment (StandardActMap.cs:370-389)
+    unassigned = list(interior)
+    for pass_i in range(3):
+        still = []
+        for r, c in unassigned:
+            assigned = None
+            for qi, t in enumerate(queue):
+                if valid_type(r, c, t, check_siblings=(pass_i < 2)):
+                    assigned = queue.pop(qi)
+                    break
+            if assigned is not None:
+                rtype[(r, c)] = assigned
+            else:
+                still.append((r, c))
+        unassigned = still
+        if not queue or not unassigned:
+            break
+    for r, c in unassigned:
+        rtype[(r, c)] = "M"
+
+    return _finalize_map(rows, edges, active, rtype)
+
+
+def gen_golden_path_map():
+    """Exact 16-floor linear GoldenPathActMap for Golden Compass relic."""
+    seq = ("A", "M", "?", "M", "R", "M", "R", "?", "T", "?", "T", "?", "S", "E", "R", "E", "R")
+    rows = min(len(seq), MAX_MAP_ROWS)
+    edges = [{c: set() for c in range(MAP_COLS)} for _ in range(rows)]
+    active = [{3} for _ in range(rows)]
+    rtype = {}
+    for r in range(rows):
+        rtype[(r, 3)] = seq[r]
+        if r < rows - 1:
+            edges[r][3].add(3)
+    return _finalize_map(rows, edges, active, rtype)
+
+
 @dataclass
 class DeckCard:
     cid: str
     upgrade: int = 0
     enchant: str | None = None
     enchant_amt: int = 0
+    growth: int = 0  # Persistent counter for Genetic Algorithm / The Scythe / Show Off
+    guilty_combats: int = 0  # Guilty curse counter (auto-removes after 5 combats)
 
     def to_scenario(self):
-        if not self.upgrade and not self.enchant:
+        props: dict[str, Any] = {}
+        if self.growth > 0 and self.cid in PERSISTENT_CARD_GROWTH:
+            props[PERSISTENT_CARD_GROWTH[self.cid]] = int(self.growth)
+        if not self.upgrade and not self.enchant and not props:
             return self.cid
-        d: dict[str, Any] = {"id": self.cid, "upgrade": self.upgrade}
+        d: dict[str, Any] = {"id": self.cid}
+        if self.upgrade:
+            d["upgrade"] = self.upgrade
         if self.enchant:
             d["enchantment"] = {"id": self.enchant, "amount": max(1, self.enchant_amt)}
+        if props:
+            d["props"] = props
         return d
 
 
@@ -281,7 +366,65 @@ class RunOption:
     potion_id: int = 0
     event_id: int = 0
     price: int = 0
-    nums: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)  # 6 normalized numeric descriptors
+    nums: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+class RelicGrabBag:
+    """Exact STS2 per-rarity shuffled deque grab bags (Player + Shared) with front/back pulls & floor>=41 purge."""
+
+    def __init__(self, rng: random.Random, character: str):
+        self.rng = rng
+        self.player_bags: dict[str, list[str]] = {}
+        self.shared_bags: dict[str, list[str]] = {}
+        for rar in ("Common", "Uncommon", "Rare", "Shop"):
+            sh = list(RELIC_POOLS.get(("SHARED", rar), []))
+            ch = list(RELIC_POOLS.get((character, rar), []))
+            pl = list(dict.fromkeys(sh + ch))
+            rng.shuffle(sh)
+            rng.shuffle(pl)
+            self.shared_bags[rar] = sh
+            self.player_bags[rar] = pl
+        self.purged_late = False
+
+    def purge_late_act3(self):
+        if self.purged_late:
+            return
+        self.purged_late = True
+        for bags in (self.player_bags, self.shared_bags):
+            for rar in bags:
+                bags[rar] = [r for r in bags[rar] if r not in LATE_ACT3_PURGED_RELICS]
+
+    def remove(self, rid: str):
+        for bags in (self.player_bags, self.shared_bags):
+            for rar in bags:
+                if rid in bags[rar]:
+                    bags[rar].remove(rid)
+
+    def pull(self, rarity: str | None = None, from_back: bool = False, shared_only: bool = False,
+             shop_filter: bool = False, owned: set[str] | None = None) -> str:
+        owned = owned or set()
+        if rarity is None:
+            u = self.rng.random()
+            rarity = "Common" if u < RELIC_ODDS[0] else ("Uncommon" if u < RELIC_ODDS[0] + RELIC_ODDS[1] else "Rare")
+        cascade = {
+            "Shop": ("Shop", "Common", "Uncommon", "Rare"),
+            "Common": ("Common", "Uncommon", "Rare"),
+            "Uncommon": ("Uncommon", "Rare", "Common"),
+            "Rare": ("Rare", "Uncommon", "Common"),
+        }.get(rarity, ("Common", "Uncommon", "Rare"))
+        bags = self.shared_bags if shared_only else self.player_bags
+        for rar in cascade:
+            b = bags[rar]
+            idxs = range(len(b) - 1, -1, -1) if from_back else range(len(b))
+            for i in idxs:
+                r = b[i]
+                if r in owned:
+                    continue
+                if shop_filter and r in DISALLOWED_IN_SHOPS:
+                    continue
+                self.remove(r)
+                return r
+        return "CIRCLET" if "CIRCLET" in RELIC_ID else ""
 
 
 class MacroRunEnv:
@@ -302,11 +445,11 @@ class MacroRunEnv:
         self.relic_props: dict[str, int] = {}
         self.potions: list[str] = []
         self.max_hp = max_hp
-        self.hp = max(1, int(round(max_hp * HEAL_ANCIENT)))  # A2+ starts at 80% max HP
+        self.hp = max(1, int(max_hp * HEAL_ANCIENT))  # A2 WearyTraveler truncates toward 0
         self.gold = 99
         self.max_energy = energy
         self.base_orb_slots = orbs
-        self.max_potion_slots = 2  # A10
+        self.max_potion_slots = 2  # A4 TightBelt
         self.rarity_offset = OFFSET_START
         self.potion_chance = POTION_BASE
         self.removals = 0
@@ -314,7 +457,7 @@ class MacroRunEnv:
         self.floor = 0
         self.darv_seen = False
         self.visited_events: set[str] = set()
-        self.boss_phase = 0  # 0 = boss 1, 1 = Act 2 second boss
+        self.boss_phase = 0
         self.done = False
         self.won = False
         self.stage = "decision"  # "decision" | "combat" | "done"
@@ -324,6 +467,31 @@ class MacroRunEnv:
         self.post_combat_queue: list[tuple[str, Any]] = []
         self.combat_seed_ctr = 0
         self.combats_fought = 0
+        self.grab_bag = RelicGrabBag(self.rng, self.character)
+        self.grab_bag.remove(starter_relic)
+        # Special cross-combat / quest / relic state
+        self.wuppy_hp = 0
+        self.wuppy_max_hp = 0
+        self.dowsing_rooms = 0
+        self.spoils_act = -1
+        self.golden_compass_act = -1
+        self.fur_coat_nodes: set[tuple[int, int]] = set()
+        self.wax_relics: list[str] = []
+        self.paels_tooth_cards: list[DeckCard] = []
+        self.silver_crucible_chests = 0
+        self.lava_lamp_clean = False
+        self._rest_taken: set[str] = set()
+        self._card_reward_rerolled = False
+        self._card_reward_src = "hallway"
+        self._after_boss_advance = False
+        self._last_hallway: str | None = None
+        self._last_elite: str | None = None
+        self._conveyor_grabs = 0
+        self._conveyor_last: str | None = None
+        self._abyssal_dmg = 3
+        self._slippery_dmg = 3
+        self._slippery_card_idx = -1
+        self._fake_shop_items: list[str] = []
         self.act_order = [self.rng.choice(["Overgrowth", "Underdocks"]), "Hive", "Glory"]
         self._start_act(0)
         return self
@@ -331,18 +499,20 @@ class MacroRunEnv:
     def _start_act(self, act: int):
         self.act = act
         self.act_name = self.act_order[act]
-        self.map = gen_act_map(self.rng, self.act_name)
+        use_spoils = (self.spoils_act == act and any(c.cid == "SPOILS_MAP" for c in self.deck))
+        self.map = gen_act_map(self.rng, self.act_name, spoils=use_spoils)
+        self.fur_coat_nodes.clear()
         self.row, self.col = 0, 3
         self.unknown_odds = {"M": 0.10, "T": 0.02, "S": 0.03}
         self.last_room = "A"
         self.weak_left = P.ACTS[self.act_name]["weak_fights"]
         self.used_encounters: set[str] = set()
-        # Sample act boss(es) at act start (A10 Glory has 2 distinct bosses!)
+        self._last_hallway = None
+        self._last_elite = None
         bpool = list(P.pool(self.act_name, "boss"))
         self.rng.shuffle(bpool)
         self.bosses = bpool[:2] if act == 2 else bpool[:1]
         self.boss_phase = 0
-        # Choose ancient for this act (C8)
         if act == 0:
             self.ancient = "NEOW"
         elif act == 1:
@@ -356,90 +526,41 @@ class MacroRunEnv:
             self.ancient = self.rng.choices(names, w)[0]
         self._open_ancient()
 
-    # ---- Helpers for card/relic/potion draws ----
-    def _roll_card_rarity(self, source: str) -> str:
-        rare, unc = CARD_ODDS[source]
-        u = self.rng.random()
-        eff_rare = rare + (self.rarity_offset if source != "boss" else 0.0)
-        r = "Rare" if u < eff_rare else ("Uncommon" if u < eff_rare + unc else "Common")
-        if source in ("hallway", "elite", "boss"):
-            self.rarity_offset = OFFSET_START if r == "Rare" else min(OFFSET_CAP, self.rarity_offset + OFFSET_STEP)
-        return r
+    # ---- Basic state helpers ----
+    def _die(self):
+        self.hp = 0
+        self.done = True
+        self.won = False
+        self.stage = "done"
 
-    def _egg_upgrade(self, cid: str) -> bool:
-        ty = CARD_META.get(cid, {}).get("type")
-        return (
-            (ty == "Attack" and "MOLTEN_EGG" in self.relics)
-            or (ty == "Skill" and "TOXIC_EGG" in self.relics)
-            or (ty == "Power" and "FROZEN_EGG" in self.relics)
-        )
+    def _is_removable(self, c: DeckCard) -> bool:
+        return c.cid not in ETERNAL_CARDS
 
-    def _draw_cards(self, source: str, n: int = 3, pool_name: str | None = None, fixed_rarity: str | None = None) -> list[tuple[str, int]]:
-        pname = pool_name or self.character
-        out, seen = [], set()
-        for _ in range(n):
-            r = fixed_rarity if fixed_rarity in RARITIES else self._roll_card_rarity(source)
-            for rr in RARITIES[RARITIES.index(r):] + RARITIES[:RARITIES.index(r)]:
-                cands = [c for c in CARD_POOLS.get((pname, rr, None), ()) if c not in seen]
-                if cands:
-                    cid = self.rng.choice(cands)
-                    seen.add(cid)
-                    max_up = CARD_META.get(cid, {}).get("max_upgrade", 0)
-                    up = 0
-                    if max_up > 0:
-                        if self._egg_upgrade(cid) or (rr != "Rare" and source != "shop" and self.rng.random() < self.act * UPGRADE_PER_ACT):
-                            up = 1
-                    out.append((cid, up))
-                    break
-        return out
+    def _removable_count(self) -> int:
+        return sum(1 for c in self.deck if self._is_removable(c))
 
-    def remaining_elites(self) -> list[str]:
-        """Exact list of Act elites still eligible before bag reset (no repeat until all 3 seen)."""
-        pool = list(P.pool(self.act_name, "elite"))
-        fresh = [e for e in pool if e not in self.used_encounters]
-        return fresh if fresh else pool
+    def _is_upgradable(self, c: DeckCard) -> bool:
+        return c.upgrade < CARD_META.get(c.cid, {}).get("max_upgrade", 0)
 
-    def eligible_event_mask(self) -> np.ndarray:
-        """Binary mask `(N_EVENTS,)` of currently eligible unvisited events in this Act given current run state."""
-        m = np.zeros(N_EVENTS, dtype=np.float32)
-        for ev in EVENTS_BY_ACT[self.act_name]:
-            if self._event_allowed(ev):
-                m[EVENT_ID[ev["id"]]] = 1.0
-        return m
+    def _has_event_pet(self) -> bool:
+        return any(r in EVENT_PET_RELICS for r in self.relics) or any(c.cid == "BYRDONIS_EGG" for c in self.deck)
 
-    def _draw_relic(self, rarity: str | None = None) -> str | None:
-        if rarity is None:
-            u = self.rng.random()
-            rarity = "Common" if u < RELIC_ODDS[0] else ("Uncommon" if u < RELIC_ODDS[0] + RELIC_ODDS[1] else "Rare")
-        owned = set(self.relics)
-        cands = [r for r in RELIC_POOLS.get((self.character, rarity), []) + RELIC_POOLS.get(("SHARED", rarity), []) if r not in owned]
-        if not cands:
-            cands = [r for rr in RARITIES for r in RELIC_POOLS.get(("SHARED", rr), []) if r not in owned]
-        return self.rng.choice(cands) if cands else None
+    def _is_tradable_relic(self, r: str) -> bool:
+        if r in EVENT_PET_RELICS:
+            return False
+        rar = RELIC_RARITY_OF.get(r, "")
+        return rar in ("Common", "Uncommon", "Rare", "Shop")
 
-    def _draw_potion(self, rarity: str | None = None) -> str | None:
-        if rarity is None:
-            u = self.rng.random()
-            rar = next(r for cut, r in POTION_RARITY if u <= cut)
-        else:
-            rar = rarity
-        cands = POTION_POOLS.get((self.character, rar), []) + POTION_POOLS.get(("SHARED", rar), [])
-        return self.rng.choice(cands) if cands else None
-
-    def _add_relic(self, rid: str | None):
-        if not rid or rid in self.relics or rid not in RELIC_ID:
+    def _gain_gold(self, amount: int):
+        if amount <= 0:
             return
-        self.relics.append(rid)
-        if rid == "POTION_BELT":
-            self.max_potion_slots = min(MAX_POTIONS, self.max_potion_slots + 2)
-        elif rid == "STRAWBERRY":
-            self._gain_max_hp(7)
-        elif rid == "PEAR":
-            self._gain_max_hp(10)
-        elif rid == "MANGO":
-            self._gain_max_hp(14)
-        elif rid == "OLD_COIN":
-            self.gold += 300
+        if "ECTOPLASM" in self.relics:
+            return
+        if "BOWLER_HAT" in self.relics:
+            amount = int(round(amount * 1.25))
+        self.gold += amount
+        if "DRAGON_FRUIT" in self.relics:
+            self._gain_max_hp(1)
 
     def _gain_max_hp(self, delta: int):
         if delta > 0:
@@ -449,24 +570,208 @@ class MacroRunEnv:
             self.max_hp = max(1, self.max_hp + delta)
             self.hp = min(self.hp, self.max_hp)
 
-    def _add_card(self, cid: str, upgrade: int = 0):
+    def _egg_upgrade(self, cid: str) -> bool:
+        ty = CARD_META.get(cid, {}).get("type")
+        return (
+            (ty == "Attack" and "MOLTEN_EGG" in self.relics)
+            or (ty == "Skill" and "TOXIC_EGG" in self.relics)
+            or (ty == "Power" and "FROZEN_EGG" in self.relics)
+        )
+
+    def _add_card(self, cid: str, upgrade: int = 0, enchant: str | None = None, enchant_amt: int = 0, cloned: bool = False):
         if cid not in CARD_ID:
             return
         up = max(upgrade, 1 if (CARD_META.get(cid, {}).get("max_upgrade", 0) > 0 and self._egg_upgrade(cid)) else 0)
-        self.deck.append(DeckCard(cid, up))
+        en, ea = enchant, enchant_amt
+        if en is None and "FRESNEL_LENS" in self.relics and cid not in ETERNAL_CARDS:
+            en, ea = "NIMBLE", 2
+        self.deck.append(DeckCard(cid, up, en, ea))
+        if cid == "SPOILS_MAP" and self.act == 0:
+            self.spoils_act = 1
+        # Reactive deck-add relic triggers
+        if "LUCKY_FYSH" in self.relics:
+            self._gain_gold(15)
+        if "BOOK_OF_FIVE_RINGS" in self.relics:
+            cnt = self.relic_props.get("BOOK_OF_FIVE_RINGS", 0) + 1
+            self.relic_props["BOOK_OF_FIVE_RINGS"] = cnt
+            if cnt % 5 == 0:
+                self.hp = min(self.max_hp, self.hp + 20)
+        if "DARKSTONE_PERIAPT" in self.relics and CARD_META.get(cid, {}).get("rarity") == "Curse":
+            self._gain_max_hp(6)
+        if "BING_BONG" in self.relics and not cloned:
+            self._add_card(cid, up, en, ea, cloned=True)
+
+    def _add_random_curse(self):
+        cands = [c for c in REMOVABLE_CURSES if c in CARD_ID and c != "GUILTY"]
+        if cands:
+            self._add_card(self.rng.choice(cands))
+
+    def _add_ancient_class_card(self, upgraded: bool = True):
+        cands = ANCIENT_CLASS_CARDS.get(self.character, [])
+        if cands:
+            cid = self.rng.choice(cands)
+            up = 1 if (upgraded and CARD_META.get(cid, {}).get("max_upgrade", 0) > 0) else 0
+            self._add_card(cid, up)
+
+    def _upgrade_random_cards(self, n: int, card_type: str | None = None):
+        for _ in range(n):
+            ups = [c for c in self.deck if self._is_upgradable(c) and (card_type is None or CARD_META.get(c.cid, {}).get("type") == card_type)]
+            if not ups:
+                break
+            self.rng.choice(ups).upgrade += 1
+
+    def _upgrade_first_matching(self, pred):
+        for c in self.deck:
+            if pred(c) and self._is_upgradable(c):
+                c.upgrade += 1
+                return
+
+    def _transform_card_at(self, idx: int, upgrade: bool = False, fixed_cid: str | None = None):
+        if idx < 0 or idx >= len(self.deck):
+            return
+        old = self.deck[idx]
+        if not self._is_removable(old):
+            return
+        if fixed_cid and fixed_cid in CARD_ID:
+            up = max(old.upgrade, 1 if upgrade else 0)
+            self.deck[idx] = DeckCard(fixed_cid, min(up, CARD_META.get(fixed_cid, {}).get("max_upgrade", 0)), old.enchant, old.enchant_amt)
+            return
+        # CardFactory.cs:171-213: uniform across Common/Uncommon/Rare excluding original card (no rarity_offset mutation!)
+        pool = [c for rar in RARITIES for c in CARD_POOLS.get((self.character, rar, None), ()) if c != old.cid]
+        if pool:
+            cid = self.rng.choice(pool)
+            up = 1 if ((upgrade or self._egg_upgrade(cid)) and CARD_META.get(cid, {}).get("max_upgrade", 0) > 0) else 0
+            self.deck[idx] = DeckCard(cid, up)
+
+    def _transform_first_matching(self, pred, upgrade: bool = False):
+        for i, c in enumerate(self.deck):
+            if pred(c) and self._is_removable(c):
+                self._transform_card_at(i, upgrade=upgrade)
+                return
+
+    def _enchant_random_cards(self, n: int, ench: str, amt: int = 1, card_type: str | None = None):
+        if ench not in ENCH_ID:
+            return
+        cands = [c for c in self.deck if c.enchant is None and self._is_removable(c) and (card_type is None or CARD_META.get(c.cid, {}).get("type") == card_type)]
+        self.rng.shuffle(cands)
+        for c in cands[:n]:
+            c.enchant, c.enchant_amt = ench, amt
+
+    def _apply_golden_compass(self):
+        self.golden_compass_act = self.act
+        self.map = gen_golden_path_map()
+        self.row, self.col = 0, 3
+
+    def _apply_fur_coat(self):
+        # Mark up to 8 Monster/Elite nodes in current Act as 1-HP fights
+        nodes = [(r, c) for (r, c), rt in self.map["rtype"].items() if r > self.row and rt in ("M", "E")]
+        self.rng.shuffle(nodes)
+        self.fur_coat_nodes = set(nodes[:8])
+
+    # ---- Card / Relic / Potion Draws ----
+    def _roll_card_rarity(self, source: str) -> str:
+        rare, unc = CARD_ODDS.get(source, CARD_ODDS["event"])
+        u = self.rng.random()
+        use_off = source in ("hallway", "elite", "shop")
+        eff_rare = rare + (self.rarity_offset if use_off else 0.0)
+        r = "Rare" if u < eff_rare else ("Uncommon" if u < eff_rare + unc else "Common")
+        if source in ("hallway", "elite", "boss"):
+            self.rarity_offset = OFFSET_START if r == "Rare" else min(OFFSET_CAP, self.rarity_offset + OFFSET_STEP)
+        return r
+
+    def _draw_cards(self, source: str, n: int = 3, pool_name: str | None = None, fixed_rarity: str | None = None,
+                    card_type: str | None = None, no_upgrade: bool = False, force_upgrade: bool = False,
+                    is_card_reward: bool = False) -> list[tuple[str, int]]:
+        # Resolve lowercase event pool names & Prismatic Gem / Dingy Rug unions
+        if pool_name in (None, "character"):
+            pnames = list(CHARACTERS) if (is_card_reward and "PRISMATIC_GEM" in self.relics) else [self.character]
+            if is_card_reward and "DINGY_RUG" in self.relics:
+                pnames.append("COLORLESS")
+        elif pool_name == "colorless":
+            pnames = ["COLORLESS"]
+        elif pool_name == "Foreign":
+            pnames = [c for c in CHARACTERS if c != self.character]
+        else:
+            pnames = [pool_name.upper()]
+
+        out, seen = [], set()
+        for _ in range(n):
+            r = fixed_rarity if fixed_rarity in RARITIES else self._roll_card_rarity(source)
+            for rr in RARITIES[RARITIES.index(r):] + RARITIES[:RARITIES.index(r)]:
+                cands = [c for pn in pnames for c in CARD_POOLS.get((pn, rr, card_type), ()) if c not in seen]
+                if not cands and card_type is not None:
+                    cands = [c for pn in pnames for c in CARD_POOLS.get((pn, rr, None), ()) if c not in seen]
+                if cands:
+                    cid = self.rng.choice(cands)
+                    seen.add(cid)
+                    max_up = CARD_META.get(cid, {}).get("max_upgrade", 0)
+                    up = 0
+                    if max_up > 0 and not no_upgrade:
+                        if force_upgrade or self._egg_upgrade(cid) or (
+                            rr != "Rare" and source not in ("shop", "event") and self.rng.random() < self.act * UPGRADE_PER_ACT
+                        ):
+                            up = 1
+                    out.append((cid, up))
+                    break
+        return out
+
+    def _draw_relic(self, rarity: str | None = None, from_back: bool = False, shared_only: bool = False, shop_filter: bool = False) -> str | None:
+        if self.floor >= 41:
+            self.grab_bag.purge_late_act3()
+        r = self.grab_bag.pull(rarity=rarity, from_back=from_back, shared_only=shared_only, shop_filter=shop_filter, owned=set(self.relics))
+        return r or None
+
+    def _draw_potion(self, rarity: str | None = None, exclude: set[str] | None = None) -> str | None:
+        if rarity is None:
+            u = self.rng.random()
+            rar = next(r for cut, r in POTION_RARITY if u <= cut)
+        else:
+            rar = rarity
+        excl = exclude or set()
+        cands = [p for p in POTION_POOLS.get((self.character, rar), []) + POTION_POOLS.get(("SHARED", rar), []) if p not in excl]
+        if not cands:
+            cands = POTION_POOLS.get((self.character, rar), []) + POTION_POOLS.get(("SHARED", rar), [])
+        return self.rng.choice(cands) if cands else None
+
+    def _add_relic(self, rid: str | None):
+        if not rid or rid not in RELIC_ID:
+            return
+        if rid != "CIRCLET" and rid in self.relics:
+            return
+        self.relics.append(rid)
+        self.grab_bag.remove(rid)
+        on_obtain_relic(self, rid)
 
     def _add_potion_or_queue(self, pid: str | None):
-        if not pid or pid not in POTION_ID:
+        if not pid or pid not in POTION_ID or "SOZU" in self.relics:
             return
         if len(self.potions) < self.max_potion_slots:
             self.potions.append(pid)
         else:
             self.post_combat_queue.append(("POTION_SWAP", pid))
 
+    def remaining_elites(self) -> list[str]:
+        """Exact list of Act elites still eligible before bag reset (no repeat until all 3 seen, no back-to-back)."""
+        pool = list(P.pool(self.act_name, "elite"))
+        fresh = [e for e in pool if e not in self.used_encounters]
+        if fresh:
+            return fresh
+        return [e for e in pool if e != self._last_elite] or pool
+
+    def eligible_event_mask(self) -> np.ndarray:
+        """Binary mask `(N_EVENTS,)` of currently eligible unvisited events in this Act given current run state."""
+        m = np.zeros(N_EVENTS, dtype=np.float32)
+        if self.act == 2 and any(c.cid == "LANTERN_KEY" for c in self.deck) and "WarHistorianRepy" not in self.visited_events:
+            m[EVENT_ID["WarHistorianRepy"]] = 1.0
+            return m
+        for ev in EVENTS_BY_ACT[self.act_name]:
+            if self._event_allowed(ev):
+                m[EVENT_ID[ev["id"]]] = 1.0
+        return m
+
     # ---- Screen builders ----
     def _open_ancient(self):
-        pool = [r for r in ANCIENTS["ancients"][self.ancient]["relics"] if r in RELIC_ID and r not in self.relics]
-        picks = self.rng.sample(pool, min(3, len(pool))) if pool else []
+        picks = generate_ancient_options(self, RELIC_ID, ANCIENTS)
         if not picks:
             self._open_map()
             return
@@ -475,109 +780,299 @@ class MacroRunEnv:
         self.options = [RunOption("RELIC", payload=r, relic_id=RELIC_ID[r] + 1) for r in picks]
 
     def _open_map(self):
+        if self.done:
+            return
         if self.row == self.map["rows"] - 1:
-            # Enter Act Boss
             self._enter_combat("boss", self.bosses[self.boss_phase])
             return
+        nr = self.row + 1
         kids = sorted(self.map["edges"][self.row][self.col])
+        # Winged Boots: allow jumping to ANY active node on next row while TimesUsed < 3
+        winged = ("WINGED_BOOTS" in self.relics and self.relic_props.get("WINGED_BOOTS", 0) < 3)
+        all_next = sorted(self.map["active"][nr]) if winged else kids
+        kid_set = set(kids)
         self.screen = "MAP"
         self.stage = "decision"
         self.options = []
-        for nc in kids:
-            nr = self.row + 1
+        for nc in all_next[:MAX_OPTIONS]:
             rt = self.map["rtype"][(nr, nc)]
             sub = self.map["sub"][(nr, nc)]
+            is_jump = 1.0 if (nc not in kid_set) else 0.0
             self.options.append(RunOption(
-                "MAP", payload=(nr, nc),
+                "MAP", payload=(nr, nc, bool(is_jump)),
                 nums=(ROOM_IDX[rt] / 7.0, sub[0] / 8.0, sub[1] / 6.0, sub[2] / 3.0, sub[3] / 10.0, sub[6] / 15.0),
             ))
 
-    def _open_card_reward(self, source: str):
-        if source in RARITIES:
-            cards = self._draw_cards("hallway", 3, fixed_rarity=source)
+    def _open_card_reward(self, source: str, is_reroll: bool = False):
+        self._card_reward_src = source
+        if not is_reroll:
+            self._card_reward_rerolled = False
+        force_up = False
+        if not is_reroll:
+            if "SILVER_CRUCIBLE" in self.relics and self.relic_props.get("SILVER_CRUCIBLE", 0) < 3:
+                self.relic_props["SILVER_CRUCIBLE"] = self.relic_props.get("SILVER_CRUCIBLE", 0) + 1
+                force_up = True
+            if self.lava_lamp_clean and source in ("hallway", "elite", "boss"):
+                force_up = True
+
+        # Parse special reward sources
+        if source == "Colorless2":
+            cards = self._draw_cards("event", 2, pool_name="colorless", is_card_reward=True, force_upgrade=force_up)
+        elif source == "Foreign":
+            cards = self._draw_cards("event", 3, pool_name="Foreign", is_card_reward=True, force_upgrade=force_up)
+        elif source.startswith("Foreign:"):
+            cards = self._draw_cards("event", 3, pool_name="Foreign", fixed_rarity=source.split(":")[1], is_card_reward=True, force_upgrade=force_up)
+        elif source in RARITIES:
+            cards = self._draw_cards("event", 3, fixed_rarity=source, is_card_reward=True, force_upgrade=force_up)
         else:
-            cards = self._draw_cards(source, 3)
+            cards = self._draw_cards(source, 3, is_card_reward=True, force_upgrade=force_up)
+            # Lasting Candy: every 2nd combat reward adds a 4th Power card!
+            if not is_reroll and source in ("hallway", "elite", "boss") and "LASTING_CANDY" in self.relics:
+                lc = self.relic_props.get("LASTING_CANDY", 0) + 1
+                self.relic_props["LASTING_CANDY"] = lc
+                if lc % 2 == 1:
+                    extra_p = self._draw_cards(source, 1, card_type="Power", is_card_reward=True, force_upgrade=force_up)
+                    cards.extend(extra_p)
+
+        # Enchantment modifiers on card rewards (Glitter, Silken Tress, Wing Charm, Fresnel Lens)
+        glam_all = ("GLITTER" in self.relics)
+        if not is_reroll and "SILKEN_TRESS" in self.relics and self.relic_props.get("SILKEN_TRESS", 1) == 0:
+            self.relic_props["SILKEN_TRESS"] = 1
+            glam_all = True
+        swift_idx = self.rng.randrange(len(cards)) if (cards and "WING_CHARM" in self.relics) else -1
+
         self.screen = "CARD_REWARD"
         self.stage = "decision"
-        self.options = [RunOption("SKIP")] + [
-            RunOption("CARD", payload=(cid, up), card_id=CARD_ID[cid] + 1, upgrade=up) for cid, up in cards
-        ]
+        opts = [RunOption("SKIP")]
+        for ci, (cid, up) in enumerate(cards):
+            en, ea = None, 0
+            if glam_all:
+                en, ea = "GLAM", 1
+            elif ci == swift_idx:
+                en, ea = "SWIFT", 1
+            elif "FRESNEL_LENS" in self.relics:
+                en, ea = "NIMBLE", 2
+            opts.append(RunOption("CARD", payload=(cid, up, en, ea), card_id=CARD_ID[cid] + 1, upgrade=up))
+        if "DRIFTWOOD" in self.relics and not self._card_reward_rerolled:
+            opts.append(RunOption("REROLL", payload=source))
+        if "PAELS_WING" in self.relics:
+            opts.append(RunOption("SACRIFICE", payload=source))
+        self.options = opts[:MAX_OPTIONS]
 
-    def _open_rest(self):
+    def _open_deck_pick(self, mode: str, cost: int = 0, return_screen: str = "queue"):
+        """Selectable card-choice screen over deck (remove / upgrade / transform / transform_upgrade / duplicate / to_maul)."""
+        cands: list[tuple[int, DeckCard]] = []
+        seen_key: set[tuple] = set()
+        for idx, c in enumerate(self.deck):
+            if mode in ("remove", "transform", "transform_upgrade", "to_maul") and not self._is_removable(c):
+                continue
+            if mode == "upgrade" and not self._is_upgradable(c):
+                continue
+            key = (c.cid, c.upgrade, c.enchant, c.growth)
+            if key in seen_key:
+                continue
+            seen_key.add(key)
+            cands.append((idx, c))
+        if not cands:
+            if return_screen == "shop":
+                self._refresh_shop_options()
+            elif return_screen == "rest":
+                self._finish_rest_option("COOK")
+            else:
+                self._drain_queue_or_map()
+            return
+        self.screen = "DECK_PICK"
+        self.stage = "decision"
+        # Prioritize removable curses first, then non-basic or basic cleanly so all fit in MAX_OPTIONS=32
+        cands.sort(key=lambda ic: (0 if ic[1].cid in REMOVABLE_CURSES else (1 if ic[1].cid.startswith(("STRIKE_", "DEFEND_")) else 2)))
+        opt_kind = "REMOVE" if mode == "remove" else ("UPGRADE" if mode == "upgrade" else "CARD")
+        opts = []
+        if return_screen == "shop":
+            opts.append(RunOption("SKIP", payload=(mode, -1, 0, return_screen)))
+        for idx, c in cands[:MAX_OPTIONS - len(opts)]:
+            opts.append(RunOption(
+                opt_kind, payload=(mode, idx, cost, return_screen),
+                card_id=CARD_ID[c.cid] + 1, upgrade=c.upgrade, price=cost,
+                nums=(cost / 300.0, 0, 0, 0, 0, 0),
+            ))
+        self.options = opts
+
+    def _open_rest(self, fresh_entry: bool = True):
+        if fresh_entry:
+            self._rest_taken = set()
+            if "ETERNAL_FEATHER" in self.relics:
+                self.hp = min(self.max_hp, self.hp + 3 * (len(self.deck) // 5))
+            if "VENERABLE_TEA_SET" in self.relics:
+                self.relic_props["VENERABLE_TEA_SET"] = 1
+            if "FAKE_VENERABLE_TEA_SET" in self.relics:
+                self.relic_props["FAKE_VENERABLE_TEA_SET"] = 1
         self.screen = "REST"
         self.stage = "decision"
-        heal_amt = max(1, int(round(self.max_hp * HEAL_REST)))
-        self.options = [RunOption("HEAL", payload=heal_amt, nums=(heal_amt / max(1, self.max_hp), self.hp / max(1, self.max_hp), 0, 0, 0, 0))]
-        seen = set()
-        for idx, c in enumerate(self.deck):
-            if c.upgrade < CARD_META.get(c.cid, {}).get("max_upgrade", 0) and (c.cid, c.upgrade) not in seen:
-                seen.add((c.cid, c.upgrade))
-                self.options.append(RunOption("UPGRADE", payload=idx, card_id=CARD_ID[c.cid] + 1, upgrade=c.upgrade))
-                if len(self.options) >= MAX_OPTIONS:
+        opts: list[RunOption] = []
+        if "MINIATURE_TENT" in self.relics and self._rest_taken:
+            opts.append(RunOption("SKIP", payload="LEAVE_REST"))
+        if "HEAL" not in self._rest_taken:
+            heal_amt = max(1, int(self.max_hp * HEAL_REST)) + (15 if "REGAL_PILLOW" in self.relics else 0)
+            opts.append(RunOption("HEAL", payload=heal_amt, nums=(heal_amt / max(1, self.max_hp), self.hp / max(1, self.max_hp), 0, 0, 0, 0)))
+        # All 8 singleplayer special Rest Site options!
+        if "SHOVEL" in self.relics and "DIG" not in self._rest_taken:
+            opts.append(RunOption("REST_SPECIAL", payload="DIG", relic_id=RELIC_ID["SHOVEL"] + 1, nums=(1, 0, 0, 0, 0, 0)))
+        if "GIRYA" in self.relics and self.relic_props.get("GIRYA", 0) < 3 and "LIFT" not in self._rest_taken:
+            opts.append(RunOption("REST_SPECIAL", payload="LIFT", relic_id=RELIC_ID["GIRYA"] + 1, nums=(0, 1, self.relic_props.get("GIRYA", 0) / 3.0, 0, 0, 0)))
+        if "MEAT_CLEAVER" in self.relics and self._removable_count() >= 2 and "COOK" not in self._rest_taken:
+            opts.append(RunOption("REST_SPECIAL", payload="COOK", relic_id=RELIC_ID["MEAT_CLEAVER"] + 1, nums=(0, 0, 1, 0, 0, 0)))
+        if "PUMPKIN_CANDLE" in self.relics and "KINDLE" not in self._rest_taken:
+            opts.append(RunOption("REST_SPECIAL", payload="KINDLE", relic_id=RELIC_ID["PUMPKIN_CANDLE"] + 1, nums=(0, 0, 0, 1, 0, 0)))
+        if any(c.enchant == "CLONE" for c in self.deck) and "CLONE" not in self._rest_taken:
+            opts.append(RunOption("REST_SPECIAL", payload="CLONE", nums=(0, 0, 0, 0, 1, 0)))
+        if any(c.cid == "BYRDONIS_EGG" for c in self.deck) and "HATCH" not in self._rest_taken:
+            opts.append(RunOption("REST_SPECIAL", payload="HATCH", card_id=CARD_ID["BYRDONIS_EGG"] + 1, nums=(0, 0, 0, 0, 0, 1)))
+        if "BYRDPIP" in self.relics and self.relic_props.get("BYRDPIP", 0) >= 6 and "EVOLVE" not in self._rest_taken:
+            opts.append(RunOption("REST_SPECIAL", payload="EVOLVE", relic_id=RELIC_ID["BYRDPIP"] + 1, nums=(1, 1, 0, 0, 0, 0)))
+        if "WUPPY" in self.relics and self.wuppy_hp < self.wuppy_max_hp and "RESTORE" not in self._rest_taken:
+            opts.append(RunOption("REST_SPECIAL", payload="RESTORE", relic_id=RELIC_ID["WUPPY"] + 1, nums=(0, 1, 1, 0, 0, 0)))
+
+        # SMITH (all unique upgradable cards, prioritizing non-basic cards so Act 2/3 additions are never truncated!)
+        if "SMITH" not in self._rest_taken:
+            seen_u = set()
+            up_cands = []
+            for idx, c in enumerate(self.deck):
+                if self._is_upgradable(c) and (c.cid, c.upgrade) not in seen_u:
+                    seen_u.add((c.cid, c.upgrade))
+                    up_cands.append((idx, c))
+            up_cands.sort(key=lambda ic: (1 if ic[1].cid.startswith(("STRIKE_", "DEFEND_")) else 0))
+            for idx, c in up_cands:
+                if len(opts) >= MAX_OPTIONS:
                     break
+                opts.append(RunOption("UPGRADE", payload=idx, card_id=CARD_ID[c.cid] + 1, upgrade=c.upgrade))
+        if not opts:
+            self._drain_queue_or_map()
+            return
+        self.options = opts
+
+    def _finish_rest_option(self, tag: str):
+        self._rest_taken.add(tag)
+        if "MINIATURE_TENT" in self.relics and not self.post_combat_queue:
+            self._open_rest(fresh_entry=False)
+        else:
+            self._drain_queue_or_map()
+
+    def _shop_mult(self) -> float:
+        m = 1.0
+        if "MEMBERSHIP_CARD" in self.relics:
+            m *= 0.50
+        if "THE_COURIER" in self.relics:
+            m *= 0.80
+        return m
+
+    def _make_shop_card(self, ctype: str | None, colorless: bool, seen: set[str], sale: bool = False) -> tuple[str, str, int] | None:
+        if colorless:
+            rr = ctype or "Uncommon"
+            cands = [c for c in CARD_POOLS.get(("COLORLESS", rr, None), ()) if c not in seen]
+            if not cands:
+                return None
+            cid = self.rng.choice(cands)
+            seen.add(cid)
+            base = int(round(CARD_PRICE[rr] * 1.15 * self.rng.uniform(0.95, 1.05)))
+        else:
+            rr = self._roll_card_rarity("shop")
+            cands = [c for c in CARD_POOLS.get((self.character, rr, ctype), ()) if c not in seen]
+            if not cands:
+                cands = [c for c in CARD_POOLS.get((self.character, rr, None), ()) if c not in seen]
+            if not cands:
+                return None
+            cid = self.rng.choice(cands)
+            seen.add(cid)
+            base = int(round(CARD_PRICE[rr] * self.rng.uniform(0.95, 1.05)))
+            if sale:
+                base //= 2
+        return ("CARD", cid, base)
 
     def _open_shop(self):
-        # Generate shop inventory once per visit (C3)
-        items = []
-        sale = self.rng.randrange(5)
-        for i, ty in enumerate(("Attack", "Attack", "Skill", "Skill", "Power")):
-            r = self._roll_card_rarity("shop")
-            for rr in RARITIES[RARITIES.index(r):] + RARITIES[:RARITIES.index(r)]:
-                cands = CARD_POOLS.get((self.character, rr, ty), ())
-                if cands:
-                    cid = self.rng.choice(cands)
-                    pr = int(CARD_PRICE[rr] * self.rng.uniform(0.95, 1.05) * (0.5 if i == sale else 1.0))
-                    items.append(("CARD", cid, pr))
-                    break
+        if "MEAL_TICKET" in self.relics:
+            self.hp = min(self.max_hp, self.hp + 15)
+        items: list[tuple[str, str, int, Any]] = []
+        seen_c: set[str] = set()
+        sale_slot = self.rng.randrange(5)
+        for slot_i, ct in enumerate(("Attack", "Attack", "Skill", "Skill", "Power")):
+            it = self._make_shop_card(ct, False, seen_c, sale=(slot_i == sale_slot))
+            if it:
+                items.append((it[0], it[1], it[2], ("char", ct)))
         for rr in ("Uncommon", "Rare"):
-            cands = CARD_POOLS.get(("COLORLESS", rr, None), ())
-            if cands:
-                cid = self.rng.choice(cands)
-                pr = int(CARD_PRICE[rr] * 1.15 * self.rng.uniform(0.95, 1.05))
-                items.append(("CARD", cid, pr))
+            it = self._make_shop_card(rr, True, seen_c)
+            if it:
+                items.append((it[0], it[1], it[2], ("colorless", rr)))
+        # 3 distinct relics from back of grab bag, exact rarity pricing!
         for i in range(3):
-            rr = "Shop" if i == 2 else None
-            rid = self._draw_relic(rr)
+            rr_req = "Shop" if i == 2 else None
+            rid = self._draw_relic(rr_req, from_back=True, shop_filter=True)
             if rid:
-                pr = int(RELIC_PRICE.get(rr or "Uncommon", 225) * self.rng.uniform(0.85, 1.15))
-                items.append(("RELIC", rid, pr))
+                rar = RELIC_RARITY_OF.get(rid, "Common")
+                pr = int(round(RELIC_PRICE.get(rar, 200) * self.rng.uniform(0.85, 1.15)))
+                items.append(("RELIC", rid, pr, rr_req))
+        # 3 distinct potions, exact rarity pricing!
+        seen_p: set[str] = set()
         for _ in range(3):
-            pid = self._draw_potion()
+            pid = self._draw_potion(exclude=seen_p)
             if pid:
-                pr = int(POTION_PRICE["Uncommon"] * self.rng.uniform(0.95, 1.05))
-                items.append(("POTION", pid, pr))
+                seen_p.add(pid)
+                rar = POTION_RARITY_OF.get(pid, "Common")
+                pr = int(round(POTION_PRICE.get(rar, 75) * self.rng.uniform(0.95, 1.05)))
+                items.append(("POTION", pid, pr, None))
+
+        # Lord's Parasol: auto-buys EVERYTHING for 0 gold (does not disable Maw Bank!)
+        if "LORDS_PARASOL" in self.relics:
+            for kind, eid, _pr, _meta in items:
+                if kind == "CARD":
+                    self._add_card(eid, 0)
+                elif kind == "RELIC":
+                    self._add_relic(eid)
+                elif kind == "POTION":
+                    self._add_potion_or_queue(eid)
+            self.removals += 1
+            if self._removable_count() > 0:
+                self._open_deck_pick("remove", cost=0, return_screen="queue")
+            else:
+                self._drain_queue_or_map()
+            return
+
         self._shop_items = items
+        self._shop_seen_cards = seen_c
         self._shop_removed = False
         self._refresh_shop_options()
 
     def _refresh_shop_options(self):
         self.screen = "SHOP"
         self.stage = "decision"
-        opts = [RunOption("SKIP")]  # LEAVE shop
-        for idx, (kind, eid, pr) in enumerate(self._shop_items):
+        mult = self._shop_mult()
+        opts = [RunOption("SKIP")]
+        for idx, (kind, eid, base_pr, _meta) in enumerate(self._shop_items):
+            pr = max(1, int(round(base_pr * mult)))
             if pr > self.gold:
                 continue
-            if kind == "POTION" and len(self.potions) >= self.max_potion_slots:
+            if kind == "POTION" and ("SOZU" in self.relics or len(self.potions) >= self.max_potion_slots):
                 continue
             if kind == "CARD":
-                opts.append(RunOption("CARD", payload=("shop", idx, eid, pr), card_id=CARD_ID[eid] + 1, price=pr, nums=(pr / 300.0, 0, 0, 0, 0, 0)))
+                up = 1 if (CARD_META.get(eid, {}).get("max_upgrade", 0) > 0 and self._egg_upgrade(eid)) else 0
+                opts.append(RunOption("CARD", payload=("shop", idx, eid, pr), card_id=CARD_ID[eid] + 1, upgrade=up, price=pr, nums=(pr / 300.0, 0, 0, 0, 0, 0)))
             elif kind == "RELIC":
                 opts.append(RunOption("RELIC", payload=("shop", idx, eid, pr), relic_id=RELIC_ID[eid] + 1, price=pr, nums=(pr / 300.0, 0, 0, 0, 0, 0)))
             elif kind == "POTION":
                 opts.append(RunOption("POTION", payload=("shop", idx, eid, pr), potion_id=POTION_ID[eid] + 1, price=pr, nums=(pr / 300.0, 0, 0, 0, 0, 0)))
             if len(opts) >= MAX_OPTIONS - 1:
                 break
-        rem_cost = 100 + 50 * self.removals
-        if not self._shop_removed and self.gold >= rem_cost and len(self.deck) > 1:
-            # Offer removing the lowest-value starter/curse card (or best removal target)
-            rem_idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith(("STRIKE_", "DEFEND_")) and c.upgrade == 0), 0)
-            c = self.deck[rem_idx]
-            opts.append(RunOption("REMOVE", payload=("shop_rem", rem_idx, rem_cost), card_id=CARD_ID[c.cid] + 1, price=rem_cost, nums=(rem_cost / 300.0, 0, 0, 0, 0, 0)))
+        rem_cost = max(1, int(round((100 + 50 * self.removals) * mult)))
+        if not self._shop_removed and self.gold >= rem_cost and self._removable_count() > 0:
+            opts.append(RunOption("REMOVE", payload=("shop_rem", rem_cost), price=rem_cost, nums=(rem_cost / 300.0, 1.0, 0, 0, 0, 0)))
         self.options = opts[:MAX_OPTIONS]
 
+    # ---- Events ----
     def _event_allowed(self, ev: dict) -> bool:
         if ev["id"] in self.visited_events:
             return False
+        # FakeMerchant special condition: Act >= 1 and (Gold >= 100 or has FOUL_POTION)
+        if ev["id"] == "FakeMerchant":
+            return self.act >= 1 and (self.gold >= 100 or "FOUL_POTION" in self.potions)
         cond = ev.get("condition") or {}
         if "min_act" in cond and self.act < cond["min_act"]:
             return False
@@ -604,26 +1099,34 @@ class MacroRunEnv:
         if cond.get("has_basic"):
             if not any(c.cid.startswith(("STRIKE_", "DEFEND_")) for c in self.deck):
                 return False
-        if "min_removable" in cond:
-            rem = sum(1 for c in self.deck if CARD_META.get(c.cid, {}).get("rarity") not in ("Quest", "Curse") and c.cid != "ASCENDERS_BANE")
-            if rem < cond["min_removable"]:
-                return False
-        if "min_transformable" in cond:
-            tr = sum(1 for c in self.deck if CARD_META.get(c.cid, {}).get("rarity") not in ("Quest", "Curse") and c.cid != "ASCENDERS_BANE")
-            if tr < cond["min_transformable"]:
-                return False
+        if "min_removable" in cond and self._removable_count() < cond["min_removable"]:
+            return False
+        if "min_transformable" in cond and self._removable_count() < cond["min_transformable"]:
+            return False
         if "min_tradable_relics" in cond:
-            trad = sum(1 for r in self.relics[1:] if r not in EVENT_PET_RELICS)
-            if trad < cond["min_tradable_relics"]:
+            if sum(1 for r in self.relics if self._is_tradable_relic(r)) < cond["min_tradable_relics"]:
                 return False
         if cond.get("deck_enchantable"):
-            if not any(c.enchant is None for c in self.deck):
+            if not any(c.enchant is None and self._is_removable(c) for c in self.deck):
                 return False
-        if cond.get("no_event_pet"):
-            if any(r in EVENT_PET_RELICS for r in self.relics):
+        if cond.get("no_event_pet") and self._has_event_pet():
+            return False
+        if "not_ancient" in cond and self.ancient == str(cond["not_ancient"]).upper():
+            return False
+        return True
+
+    def _event_option_affordable(self, o: dict) -> bool:
+        if o.get("locked"):
+            return False
+        for ef in (o.get("effects") or []):
+            if "gold" in ef:
+                v = ef["gold"]
+                cost = -(v[0] if isinstance(v, list) else int(v))
+                if cost > 0 and self.gold < cost:
+                    return False
+            if "potion_remove" in ef and len(self.potions) < (ef["potion_remove"] if isinstance(ef["potion_remove"], int) else 1):
                 return False
-        if "not_ancient" in cond:
-            if self.ancient == str(cond["not_ancient"]).upper():
+            if "relic_remove" in ef and not any(self._is_tradable_relic(r) for r in self.relics):
                 return False
         return True
 
@@ -632,7 +1135,13 @@ class MacroRunEnv:
         self.screen = "EVENT"
         self.stage = "decision"
         self.options = []
-        for o in raw_opts[:MAX_OPTIONS]:
+        valid_raw = [o for o in raw_opts if self._event_option_affordable(o)]
+        if not valid_raw:
+            valid_raw = [o for o in raw_opts if not o.get("locked")]
+        if not valid_raw:
+            self._drain_queue_or_map()
+            return
+        for o in valid_raw[:MAX_OPTIONS]:
             efs = o.get("effects") or []
             g_d, hp_d, mhp_d, has_rel, has_card, has_fight = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
             cid_tok, rid_tok = 0, 0
@@ -657,51 +1166,167 @@ class MacroRunEnv:
                     has_card = 1.0
                     if isinstance(ef["card_add"], str) and ef["card_add"] in CARD_ID and not cid_tok:
                         cid_tok = CARD_ID[ef["card_add"]] + 1
-                if "card_add_random" in ef or "card_add_one_of" in ef or "card_upgrade" in ef or "card_upgrade_random" in ef:
+                if "card_add_random" in ef or "card_add_one_of" in ef or "card_upgrade" in ef or "card_upgrade_random" in ef or "card_enchant" in ef:
                     has_card = 1.0
                 if "fight" in ef:
                     has_fight = 1.0
             self.options.append(RunOption(
-                "EVENT", payload=(ev_id, efs), card_id=cid_tok, relic_id=rid_tok, event_id=eid,
+                "EVENT", payload=(ev_id, o.get("key", ""), efs), card_id=cid_tok, relic_id=rid_tok, event_id=eid,
                 nums=(g_d / 100.0, hp_d / 40.0, mhp_d / 15.0, has_rel, has_card, has_fight),
             ))
 
     def _open_event(self):
-        cands = [e for e in EVENTS_BY_ACT[self.act_name] if self._event_allowed(e)]
-        if not cands:
-            self._open_map()
-            return
-        ev = self.rng.choice(cands)
+        # LanternKey forces WarHistorianRepy in Act 3!
+        if self.act == 2 and any(c.cid == "LANTERN_KEY" for c in self.deck) and "WarHistorianRepy" not in self.visited_events:
+            ev = EVENT_BY_ID["WarHistorianRepy"]
+        else:
+            cands = [e for e in EVENTS_BY_ACT[self.act_name] if self._event_allowed(e)]
+            if not cands:
+                self._open_map()
+                return
+            ev = self.rng.choice(cands)
         self.visited_events.add(ev["id"])
-        # Special factored minigame: CrystalSphere (exact mathematical 11x11 Bayes/geometric solver!)
-        if ev["id"] == "CrystalSphere":
+        ev_id = ev["id"]
+        eid = EVENT_ID[ev_id] + 1
+
+        # ---- Special Events with Custom Rules / Minigames / Loops ----
+        if ev_id == "CrystalSphere":
             cost = 50 + self.rng.randint(1, 49)
-            eid = EVENT_ID["CrystalSphere"] + 1
-            debt_cid = CARD_ID.get("DEBT", 0) + 1 if "DEBT" in CARD_ID else 0
+            debt_cid = CARD_ID.get("DEBT", 0) + 1
             self.screen = "EVENT"
             self.stage = "decision"
             opts = []
             if self.gold >= cost:
-                opts.append(RunOption(
-                    "EVENT", payload=("CrystalSphere", [{"crystal_sphere": ("gold", cost, 3, False)}]),
-                    event_id=eid, price=cost, nums=(-cost / 100.0, 0.0, 0.0, 0.0, 1.0, 0.0),
-                ))
-                opts.append(RunOption(
-                    "EVENT", payload=("CrystalSphere", [{"crystal_sphere": ("gold", cost, 3, True)}]),
-                    event_id=eid, price=cost, nums=(-cost / 100.0, 0.0, 0.0, 0.0, 0.5, 0.0),
-                ))
-            # PaymentPlan: add Debt curse, 6 clicks (exact 2-probe theorem guarantees 100% Relic in greedy mode!)
-            opts.append(RunOption(
-                "EVENT", payload=("CrystalSphere", [{"crystal_sphere": ("debt", 0, 6, False)}]),
-                card_id=debt_cid, event_id=eid, nums=(0.0, 0.0, 0.0, 1.0, 1.0, 0.0),
-            ))
-            opts.append(RunOption(
-                "EVENT", payload=("CrystalSphere", [{"crystal_sphere": ("debt", 0, 6, True)}]),
-                card_id=debt_cid, event_id=eid, nums=(0.0, 0.0, 0.0, 0.9, 0.5, 0.0),
-            ))
+                opts.append(RunOption("EVENT", payload=("CrystalSphere", "UF_GREEDY", [{"crystal_sphere": ("gold", cost, 3, False)}]), event_id=eid, price=cost, nums=(-cost / 100.0, 0, 0, 0, 1.0, 0)))
+                opts.append(RunOption("EVENT", payload=("CrystalSphere", "UF_SAFE", [{"crystal_sphere": ("gold", cost, 3, True)}]), event_id=eid, price=cost, nums=(-cost / 100.0, 0, 0, 0, 0.5, 0)))
+            opts.append(RunOption("EVENT", payload=("CrystalSphere", "PP_GREEDY", [{"crystal_sphere": ("debt", 0, 6, False)}]), card_id=debt_cid, event_id=eid, nums=(0, 0, 0, 1.0, 1.0, 0)))
+            opts.append(RunOption("EVENT", payload=("CrystalSphere", "PP_SAFE", [{"crystal_sphere": ("debt", 0, 6, True)}]), card_id=debt_cid, event_id=eid, nums=(0, 0, 0, 0.9, 0.5, 0)))
             self.options = opts
             return
-        self._build_event_options(ev["id"], ev["options"])
+
+        if ev_id == "EndlessConveyor":
+            self._conveyor_grabs = 0
+            self._conveyor_last = None
+            self._open_conveyor_step()
+            return
+
+        if ev_id == "FakeMerchant":
+            pool = [r for r in FAKE_SHOP_RELICS if r not in self.relics and r in RELIC_ID]
+            self._fake_shop_items = self.rng.sample(pool, min(6, len(pool)))
+            self._open_fake_merchant()
+            return
+
+        if ev_id == "AbyssalBaths":
+            self._abyssal_dmg = 3
+            self._open_abyssal_step()
+            return
+
+        if ev_id == "SlipperyBridge":
+            self._slippery_dmg = 3
+            self._open_slippery_step()
+            return
+
+        if ev_id == "ColorfulPhilosophers":
+            others = [c for c in CHARACTERS if c != self.character]
+            picks = self.rng.sample(others, min(3, len(others)))
+            self.screen = "EVENT"
+            self.stage = "decision"
+            self.options = [
+                RunOption("EVENT", payload=("ColorfulPhilosophers", ch, [{"colorful_pool": ch}]), event_id=eid, nums=(0, 0, 0, 0, 1.0, 0))
+                for ch in picks
+            ]
+            return
+
+        if ev_id == "WuppyInTrouble":
+            dmg = max(1, int(self.hp * 0.05))
+            self.screen = "EVENT"
+            self.stage = "decision"
+            self.options = [
+                RunOption("EVENT", payload=("WuppyInTrouble", "HELP", [{"card_add": "INJURY"}, {"wuppy_gain": 60}]), card_id=CARD_ID["INJURY"] + 1, relic_id=RELIC_ID["WUPPY"] + 1, event_id=eid, nums=(0, 0, 0, 1.0, 1.0, 0)),
+                RunOption("EVENT", payload=("WuppyInTrouble", "CAUTIOUS", [{"hp": -dmg}, {"wuppy_gain": 30}]), relic_id=RELIC_ID["WUPPY"] + 1, event_id=eid, nums=(0, -dmg / 40.0, 0, 1.0, 0, 0)),
+                RunOption("EVENT", payload=("WuppyInTrouble", "IGNORE", [{"potion_random": 1}]), event_id=eid, nums=(0, 0, 0, 0, 0, 0)),
+            ]
+            return
+
+        if ev_id == "WarHistorianRepy":
+            keys = sum(1 for c in self.deck if c.cid == "LANTERN_KEY")
+            opts = [
+                RunOption("EVENT", payload=("WarHistorianRepy", "UNLOCK_CAGE", [{"remove_cid": "LANTERN_KEY"}, {"relic": "HISTORY_COURSE"}]), relic_id=RELIC_ID.get("HISTORY_COURSE", 0) + 1, event_id=eid, nums=(0, 0, 0, 1.0, 0, 0)),
+                RunOption("EVENT", payload=("WarHistorianRepy", "UNLOCK_CHEST", [{"remove_cid": "LANTERN_KEY"}, {"relic_random": 2}, {"potion_random": 2}]), event_id=eid, nums=(0, 0, 0, 1.0, 0, 0)),
+            ]
+            if keys >= 2:
+                opts.append(RunOption("EVENT", payload=("WarHistorianRepy", "BOTH", [{"remove_cid": "LANTERN_KEY"}, {"remove_cid": "LANTERN_KEY"}, {"relic": "HISTORY_COURSE"}, {"relic_random": 2}, {"potion_random": 2}]), event_id=eid, nums=(0, 0, 0, 1.0, 0, 0)))
+            self.screen = "EVENT"
+            self.stage = "decision"
+            self.options = opts
+            return
+
+        self._build_event_options(ev_id, ev["options"])
+
+    def _open_conveyor_step(self):
+        eid = EVENT_ID["EndlessConveyor"] + 1
+        self.screen = "EVENT"
+        self.stage = "decision"
+        opts = [RunOption("EVENT", payload=("EndlessConveyor", "LEAVE", []), event_id=eid)]
+        if self._conveyor_grabs == 0:
+            opts.append(RunOption("EVENT", payload=("EndlessConveyor", "OBSERVE", [{"card_upgrade_random": 1}]), event_id=eid, nums=(0, 0, 0, 0, 1.0, 0)))
+        if self.gold >= 40:
+            if (self._conveyor_grabs + 1) % 5 == 0:
+                dish = "SEAPUNK_SALAD"
+            else:
+                pool = [("CAVIAR", 6), ("SPICY_SNAPPY", 3), ("JELLY_LIVER", 3), ("FRIED_EEL", 3)]
+                if self.hp < self.max_hp:
+                    pool.append(("CLAM_ROLL", 6))
+                if len(self.potions) < self.max_potion_slots:
+                    pool.append(("SUSPICIOUS_CONDIMENT", 3))
+                if self._conveyor_grabs > 0:
+                    pool.append(("GOLDEN_FYSH", 1))
+                pool = [(d, w) for d, w in pool if d != self._conveyor_last] or pool
+                names, weights = zip(*pool)
+                dish = self.rng.choices(names, weights)[0]
+            opts.append(RunOption("EVENT", payload=("EndlessConveyor", "GRAB", [{"conveyor_dish": dish}]), event_id=eid, price=40, nums=(-0.4, 0, 0, 0, 0, 0)))
+        self.options = opts
+
+    def _open_fake_merchant(self):
+        eid = EVENT_ID["FakeMerchant"] + 1
+        self.screen = "EVENT"
+        self.stage = "decision"
+        opts = [RunOption("EVENT", payload=("FakeMerchant", "LEAVE", []), event_id=eid)]
+        for r in self._fake_shop_items:
+            if self.gold >= 50:
+                opts.append(RunOption("EVENT", payload=("FakeMerchant", "BUY", [{"fake_buy": r}]), relic_id=RELIC_ID[r] + 1, event_id=eid, price=50, nums=(-0.5, 0, 0, 1.0, 0, 0)))
+        if "FOUL_POTION" in self.potions:
+            opts.append(RunOption("EVENT", payload=("FakeMerchant", "THROW_FOUL", [{"fake_fight": True}]), potion_id=POTION_ID["FOUL_POTION"] + 1, event_id=eid, nums=(3.0, 0, 0, 1.0, 0, 1.0)))
+        self.options = opts
+
+    def _open_abyssal_step(self):
+        eid = EVENT_ID["AbyssalBaths"] + 1
+        self.screen = "EVENT"
+        self.stage = "decision"
+        dmg = self._abyssal_dmg
+        self.options = [
+            RunOption("EVENT", payload=("AbyssalBaths", "LEAVE", []), event_id=eid),
+            RunOption("EVENT", payload=("AbyssalBaths", "LINGER", [{"abyssal_linger": dmg}]), event_id=eid, nums=(0, -dmg / 40.0, 2.0 / 15.0, 0, 0, 0)),
+        ]
+
+    def _open_slippery_step(self):
+        eid = EVENT_ID["SlipperyBridge"] + 1
+        non_basic = [i for i, c in enumerate(self.deck) if self._is_removable(c) and not c.cid.startswith(("STRIKE_", "DEFEND_"))]
+        if not non_basic:
+            non_basic = [i for i, c in enumerate(self.deck) if self._is_removable(c)]
+        if not non_basic:
+            self._drain_queue_or_map()
+            return
+        idx = self.rng.choice(non_basic)
+        self._slippery_card_idx = idx
+        c = self.deck[idx]
+        dmg = self._slippery_dmg
+        self.screen = "EVENT"
+        self.stage = "decision"
+        self.options = [
+            RunOption("EVENT", payload=("SlipperyBridge", "OVERCOME", [{"remove_idx": idx}]), card_id=CARD_ID[c.cid] + 1, event_id=eid, nums=(0, 0, 0, 0, -1.0, 0)),
+            RunOption("EVENT", payload=("SlipperyBridge", "HOLD_ON", [{"slippery_hold": dmg}]), event_id=eid, nums=(0, -dmg / 40.0, 0, 0, 0, 0)),
+        ]
 
     def _run_crystal_sphere(self, mode: str, cost: int, clicks: int, avoid_curse_strict: bool):
         from .minigame import CrystalSphereGame, solve_crystal_sphere
@@ -725,43 +1350,140 @@ class MacroRunEnv:
             elif it.kind == "CARD_RARE":
                 self.post_combat_queue.append(("CARD_REWARD", "Rare"))
             elif it.kind == "GOLD_10":
-                self.gold += 10
+                self._gain_gold(10)
             elif it.kind == "GOLD_30":
-                self.gold += 30
+                self._gain_gold(30)
             elif it.kind == "CURSE_DOUBT":
                 self._add_card("DOUBT")
 
     def _apply_event_effects(self, payload) -> bool:
-        """Apply event effects; returns True if a nested sub-choice screen was opened."""
-        ev_id, effects = payload if isinstance(payload, tuple) else ("", payload)
+        """Apply event effects; returns True if a follow-up sub-screen was opened."""
+        ev_id, opt_key, effects = payload
+        # Trial: REJECT -> DOUBLE_DOWN abandons the run (instant loss!)
+        if ev_id == "Trial" and opt_key == "DOUBLE_DOWN":
+            self._die()
+            return False
+
         for ef in effects:
             if "crystal_sphere" in ef:
                 self._run_crystal_sphere(*ef["crystal_sphere"])
                 continue
+            if "conveyor_dish" in ef:
+                self.gold = max(0, self.gold - 40)
+                dish = ef["conveyor_dish"]
+                self._conveyor_grabs += 1
+                self._conveyor_last = dish
+                if dish == "CAVIAR":
+                    self._gain_max_hp(4)
+                elif dish == "CLAM_ROLL":
+                    self.hp = min(self.max_hp, self.hp + 10)
+                elif dish == "SPICY_SNAPPY":
+                    self._upgrade_random_cards(1)
+                elif dish == "JELLY_LIVER":
+                    self._transform_first_matching(lambda c: self._is_removable(c))
+                elif dish == "FRIED_EEL":
+                    cs = self._draw_cards("event", 1, pool_name="colorless")
+                    if cs:
+                        self._add_card(*cs[0])
+                elif dish == "SUSPICIOUS_CONDIMENT":
+                    self._add_potion_or_queue(self._draw_potion())
+                elif dish == "GOLDEN_FYSH":
+                    self._gain_gold(75)
+                elif dish == "SEAPUNK_SALAD":
+                    self._add_card("FEEDING_FRENZY" if "FEEDING_FRENZY" in CARD_ID else "INJURY")
+                self._open_conveyor_step()
+                return True
+            if "fake_buy" in ef:
+                self.gold = max(0, self.gold - 50)
+                r = ef["fake_buy"]
+                if r in self._fake_shop_items:
+                    self._fake_shop_items.remove(r)
+                self._add_relic(r)
+                self._open_fake_merchant()
+                return True
+            if "fake_fight" in ef:
+                if "FOUL_POTION" in self.potions:
+                    self.potions.remove("FOUL_POTION")
+                extra = [{"gold": 300}, {"relic": "FAKE_MERCHANTS_RUG"}] + [{"relic": r} for r in list(self._fake_shop_items)]
+                self._enter_combat("event", "FAKE_MERCHANT_EVENT_ENCOUNTER", event_rewards="none", event_extra=extra)
+                return False
+            if "abyssal_linger" in ef:
+                self._gain_max_hp(2)
+                self.hp -= int(ef["abyssal_linger"])
+                if self.hp <= 0:
+                    self._die()
+                    return False
+                self._abyssal_dmg += 1
+                self._open_abyssal_step()
+                return True
+            if "slippery_hold" in ef:
+                self.hp -= int(ef["slippery_hold"])
+                if self.hp <= 0:
+                    self._die()
+                    return False
+                self._slippery_dmg += 1
+                self._open_slippery_step()
+                return True
+            if "remove_idx" in ef:
+                idx = int(ef["remove_idx"])
+                if 0 <= idx < len(self.deck):
+                    self.deck.pop(idx)
+                continue
+            if "remove_cid" in ef:
+                cid = ef["remove_cid"]
+                for i, c in enumerate(self.deck):
+                    if c.cid == cid:
+                        self.deck.pop(i)
+                        break
+                continue
+            if "colorful_pool" in ef:
+                ch = ef["colorful_pool"]
+                for rar in RARITIES:
+                    self.post_combat_queue.append(("CARD_REWARD", f"{ch}:{rar}" if False else rar))
+                continue
+            if "wuppy_gain" in ef:
+                mhp = int(ef["wuppy_gain"])
+                self.wuppy_max_hp = mhp
+                self.wuppy_hp = mhp
+                self._add_relic("WUPPY")
+                continue
             if "chance" in ef:
                 branch = ef.get("then") or [] if self.rng.random() < float(ef["chance"]) else (ef.get("else") or [])
-                if branch and self._apply_event_effects((ev_id, branch)):
+                if branch and self._apply_event_effects((ev_id, opt_key, branch)):
                     return True
                 if self.stage != "decision":
                     return False
                 continue
             if "choice" in ef and ef["choice"]:
-                self._build_event_options(ev_id, ef["choice"])
+                sub_opts = list(ef["choice"])
+                if "offered" in ef and int(ef["offered"]) < len(sub_opts):
+                    sub_opts = self.rng.sample(sub_opts, int(ef["offered"]))
+                self._build_event_options(ev_id, sub_opts)
                 return True
             if "gold" in ef:
                 v = ef["gold"]
                 d = self.rng.randint(v[0], v[1]) if isinstance(v, list) else int(v)
-                self.gold = max(0, self.gold + d)
+                if d >= 0:
+                    self._gain_gold(d)
+                else:
+                    self.gold = max(0, self.gold + d)
             if "gold_set" in ef:
                 self.gold = max(0, int(ef["gold_set"]))
             if "max_hp" in ef:
-                self._gain_max_hp(int(ef["max_hp"]))
+                d = int(ef["max_hp"])
+                if d < 0 and self.max_hp + d <= 0:
+                    self._die()
+                    return False
+                self._gain_max_hp(d)
+            if "max_hp_set" in ef:
+                self.max_hp = max(1, int(ef["max_hp_set"]))
+                self.hp = min(self.hp, self.max_hp)
             if "hp" in ef:
                 v = ef["hp"]
                 d = self.rng.randint(v[0], v[1]) if isinstance(v, list) else int(v)
                 self.hp = min(self.max_hp, self.hp + d)
             if "hp_frac" in ef:
-                self.hp = min(self.max_hp, self.hp + int(round(float(ef["hp_frac"]) * self.max_hp)))
+                self.hp = min(self.max_hp, self.hp + int(float(ef["hp_frac"]) * self.max_hp))
             if "relic" in ef:
                 self._add_relic(ef["relic"])
             if "relic_one_of" in ef and ef["relic_one_of"]:
@@ -770,57 +1492,119 @@ class MacroRunEnv:
                     self._add_relic(self.rng.choice(cands))
             if "relic_random" in ef:
                 spec = ef["relic_random"]
+                n_r = int(spec) if isinstance(spec, int) else int(spec.get("n", 1)) if isinstance(spec, dict) else 1
                 rar = spec.get("rarity") if isinstance(spec, dict) else None
-                self._add_relic(self._draw_relic(rar))
-            if "relic_remove" in ef and len(self.relics) > 1:
-                rem = [i for i, r in enumerate(self.relics) if i > 0 and r not in EVENT_PET_RELICS]
-                if rem:
-                    self.relics.pop(self.rng.choice(rem))
+                for _ in range(n_r):
+                    self._add_relic(self._draw_relic(rar))
+            if "relic_remove" in ef:
+                trad = [i for i, r in enumerate(self.relics) if self._is_tradable_relic(r)]
+                if trad:
+                    self.relics.pop(self.rng.choice(trad))
+            if "potion" in ef:
+                spec = ef["potion"]
+                if isinstance(spec, str):
+                    self._add_potion_or_queue(spec)
+                elif isinstance(spec, dict):
+                    for _ in range(int(spec.get("n", 1))):
+                        self._add_potion_or_queue(spec.get("id"))
             if "potion_random" in ef:
-                self._add_potion_or_queue(self._draw_potion())
+                spec = ef["potion_random"]
+                n_p = int(spec) if isinstance(spec, int) else int(spec.get("n", 1)) if isinstance(spec, dict) else 1
+                rar = spec.get("rarity") if isinstance(spec, dict) else None
+                for _ in range(n_p):
+                    self._add_potion_or_queue(self._draw_potion(rar))
             if "potion_remove" in ef and self.potions:
-                self.potions.pop(self.rng.randrange(len(self.potions)))
+                n_pr = int(ef["potion_remove"]) if isinstance(ef["potion_remove"], int) else 1
+                for _ in range(min(n_pr, len(self.potions))):
+                    self.potions.pop(self.rng.randrange(len(self.potions)))
             if "card_add" in ef:
                 c = ef["card_add"]
                 if isinstance(c, str):
                     self._add_card(c)
+                elif isinstance(c, dict):
+                    for _ in range(int(c.get("n", 1))):
+                        self._add_card(c.get("id", ""), int(c.get("upgrade", 0)))
             if "card_add_one_of" in ef and ef["card_add_one_of"]:
                 cands = [c for c in ef["card_add_one_of"] if c in CARD_ID]
                 if cands:
                     self._add_card(self.rng.choice(cands))
             if "card_add_random" in ef:
                 spec = ef["card_add_random"]
-                pool_n = spec.get("pool") if isinstance(spec, dict) else None
-                rar = spec.get("rarity") if isinstance(spec, dict) else None
-                cards = self._draw_cards("hallway", 1, pool_name=pool_n, fixed_rarity=rar)
-                if cards:
-                    self._add_card(*cards[0])
-            if "card_remove" in ef and len(self.deck) > 1:
-                rem_idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith(("STRIKE_", "DEFEND_"))), 0)
-                self.deck.pop(rem_idx)
+                if isinstance(spec, dict):
+                    pool_n = spec.get("pool")
+                    rar = spec.get("rarity") if spec.get("rarity") in RARITIES else None
+                    ctype = spec.get("type")
+                    pick = int(spec.get("pick", spec.get("n", 1)))
+                    fup = bool(spec.get("upgraded", False))
+                    cards = self._draw_cards("event", pick, pool_name=pool_n, fixed_rarity=rar, card_type=ctype, force_upgrade=fup)
+                else:
+                    n_c = int(spec) if isinstance(spec, int) else 1
+                    cards = self._draw_cards("event", n_c)
+                for cid, up in cards:
+                    self._add_card(cid, up)
+            if "card_remove" in ef:
+                spec = ef["card_remove"]
+                n_rm = int(spec) if isinstance(spec, int) else int(spec.get("n", 1)) if isinstance(spec, dict) else 1
+                match = spec.get("match") if isinstance(spec, dict) else None
+                for _ in range(n_rm):
+                    if match == "STRIKE":
+                        idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith("STRIKE_")), -1)
+                    elif match == "DEFEND":
+                        idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith("DEFEND_")), -1)
+                    elif match:
+                        idx = next((i for i, c in enumerate(self.deck) if c.cid == match), -1)
+                    else:
+                        idx = next((i for i, c in enumerate(self.deck) if c.cid in REMOVABLE_CURSES), -1)
+                        if idx < 0:
+                            idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith(("STRIKE_", "DEFEND_"))), -1)
+                        if idx < 0:
+                            idx = next((i for i, c in enumerate(self.deck) if self._is_removable(c)), -1)
+                    if idx >= 0:
+                        self.deck.pop(idx)
             if "card_upgrade_random" in ef or "card_upgrade" in ef:
-                ups = [c for c in self.deck if c.upgrade < CARD_META.get(c.cid, {}).get("max_upgrade", 0)]
-                if ups:
-                    self.rng.choice(ups).upgrade += 1
+                spec = ef.get("card_upgrade_random", ef.get("card_upgrade"))
+                if spec == "all" or (isinstance(spec, dict) and spec.get("all")):
+                    for c in self.deck:
+                        if self._is_upgradable(c):
+                            c.upgrade += 1
+                else:
+                    n_u = int(spec) if isinstance(spec, int) else int(spec.get("n", 1)) if isinstance(spec, dict) else 1
+                    self._upgrade_random_cards(n_u)
             if "card_downgrade_random" in ef:
-                dns = [c for c in self.deck if c.upgrade > 0]
-                if dns:
-                    self.rng.choice(dns).upgrade -= 1
+                spec = ef["card_downgrade_random"]
+                n_d = int(spec) if isinstance(spec, int) else int(spec.get("n", 1)) if isinstance(spec, dict) else 1
+                for _ in range(n_d):
+                    dns = [c for c in self.deck if c.upgrade > 0]
+                    if dns:
+                        self.rng.choice(dns).upgrade -= 1
             if "card_transform" in ef and self.deck:
-                idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith(("STRIKE_", "DEFEND_"))), 0)
-                cards = self._draw_cards("hallway", 1)
-                if cards:
-                    self.deck[idx] = DeckCard(*cards[0])
+                spec = ef["card_transform"]
+                n_t = int(spec) if isinstance(spec, int) else int(spec.get("n", 1)) if isinstance(spec, dict) else 1
+                to_cid = spec.get("to") if isinstance(spec, dict) else None
+                for _ in range(n_t):
+                    idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith(("STRIKE_", "DEFEND_")) and self._is_removable(c)), -1)
+                    if idx < 0:
+                        idx = next((i for i, c in enumerate(self.deck) if self._is_removable(c)), -1)
+                    if idx >= 0:
+                        self._transform_card_at(idx, fixed_cid=to_cid)
+            if "card_enchant" in ef:
+                spec = ef["card_enchant"]
+                if isinstance(spec, dict):
+                    en = str(spec.get("id", "")).upper()
+                    amt = int(spec.get("amount", 1))
+                    n_e = int(spec.get("n", 1))
+                    ct = spec.get("type")
+                    self._enchant_random_cards(n_e, en, amt, card_type=ct)
+            if "card_duplicate_all" in ef:
+                for c in list(self.deck):
+                    self.deck.append(DeckCard(c.cid, c.upgrade, c.enchant, c.enchant_amt, c.growth))
             if "fight" in ef:
                 enc = ef["fight"]
                 if isinstance(enc, str) and enc in ENC_ID:
-                    self._enter_combat("hallway", enc)
+                    self._enter_combat("event", enc, event_rewards=ef.get("rewards", "hallway"), event_extra=ef.get("extra"))
                     return False
         if self.hp <= 0:
-            self.hp = 0
-            self.done = True
-            self.won = False
-            self.stage = "done"
+            self._die()
         return False
 
     def _open_potion_swap(self, pid: str):
@@ -842,7 +1626,26 @@ class MacroRunEnv:
             if kind == "POTION_SWAP":
                 self._open_potion_swap(arg)
                 return
+            if kind == "DECK_PICK":
+                mode, cost = arg
+                self._open_deck_pick(mode, cost=cost, return_screen="queue")
+                return
+        if self._after_boss_advance:
+            self._after_boss_advance = False
+            # Act transition heal: trunc(0.8 * missing HP) per A2 WearyTraveler
+            self.hp = min(self.max_hp, self.hp + int((self.max_hp - self.hp) * HEAL_ANCIENT))
+            self._start_act(self.act + 1)
+            return
         self._open_map()
+
+    def _shares_tags(self, enc_a: str | None, enc_b: str) -> bool:
+        if not enc_a:
+            return False
+        if enc_a == enc_b:
+            return True
+        ta = ENCOUNTER_TAGS.get(enc_a)
+        tb = ENCOUNTER_TAGS.get(enc_b)
+        return bool(ta and tb and set(ta).intersection(tb))
 
     def _pick_encounter(self, kind: str) -> str:
         if kind == "hallway":
@@ -851,26 +1654,46 @@ class MacroRunEnv:
                 p = P.pool(self.act_name, "weak")
             else:
                 p = P.pool(self.act_name, "regular")
+            prev = self._last_hallway
         else:
             p = P.pool(self.act_name, kind)
-        fresh = [e for e in p if e not in self.used_encounters]
+            prev = self._last_elite if kind == "elite" else None
+
+        fresh = [e for e in p if e not in self.used_encounters and not self._shares_tags(prev, e)]
+        if not fresh:
+            fresh = [e for e in p if e not in self.used_encounters]
         if not fresh:
             self.used_encounters -= set(p)
-            fresh = list(p)
+            fresh = [e for e in p if not self._shares_tags(prev, e)] or list(p)
         enc = self.rng.choice(fresh)
         self.used_encounters.add(enc)
+        if kind == "hallway":
+            self._last_hallway = enc
+        elif kind == "elite":
+            self._last_elite = enc
         return enc
 
-    def _enter_combat(self, kind: str, encounter: str):
+    def _enter_combat(self, kind: str, encounter: str, event_rewards: str = "hallway", event_extra: list[dict] | None = None):
         self.combat_seed_ctr += 1
+        # Boss pre-combat healing (Pantograph + Bath Robes; Pantograph fires on BOTH Act 3 bosses!)
+        if kind == "boss":
+            if "PANTOGRAPH" in self.relics:
+                self.hp = min(self.max_hp, self.hp + 25)
+            if "BATH_ROBES" in self.relics and self.relic_props.get("BATH_ROBES", 0) == 0:
+                self.hp = self.max_hp
+                self.relic_props["BATH_ROBES"] = 1
+
         rels = []
         for r in self.relics:
-            pname = _relic_prop_name(r)
-            if pname and r in self.relic_props:
-                val = bool(self.relic_props[r]) if SETUP_RELIC_PERIOD.get(r, 1) == 0 else int(self.relic_props[r])
+            if r == "WUPPY" and self.wuppy_max_hp > 0:
+                rels.append({"id": "WUPPY", "props": {"CurrentHp": max(0, int(self.wuppy_hp)), "MaxHp": int(self.wuppy_max_hp)}})
+            elif r in COMBAT_RELIC_PROPS and r in self.relic_props:
+                pname, is_b = COMBAT_RELIC_PROPS[r]
+                val = bool(self.relic_props[r]) if is_b else int(self.relic_props[r])
                 rels.append({"id": r, "props": {pname: val}})
             else:
                 rels.append(r)
+
         sc = {
             "name": f"mac_a{self.act}_f{self.floor}_{self.combat_seed_ctr}",
             "ascension": 10,
@@ -885,176 +1708,441 @@ class MacroRunEnv:
             "seed": f"mac-{self.combat_seed_ctr}-{self.rng.randrange(1 << 30)}",
             "total_floor": int(self.floor),
             "act": int(self.act),
-            "deck": [c.to_scenario() for c in self.deck],
-            "relics": rels,
+            "deck": [c.to_scenario() for c in self.deck[:80]],
+            "relics": rels[:40],
             "potions": [{"id": p, "slot": i} for i, p in enumerate(self.potions)],
         }
-        self.pending_combat = dict(kind=kind, scenario=sc, seed=self.rng.randrange(1 << 31))
+        fur_coat_hit = (self.row, self.col) in self.fur_coat_nodes
+        self.pending_combat = dict(
+            kind=kind, encounter=encounter, scenario=sc, seed=self.rng.randrange(1 << 31),
+            event_rewards=event_rewards, event_extra=event_extra, hp_start=self.hp, fur_coat=fur_coat_hit,
+        )
         self.stage = "combat"
 
-    def apply_combat_result(self, won: bool, hp_end: int, pots_kept_mask: int, max_hp_delta: int = 0,
-                            gold_delta: int = 0, pots_gained: int = 0, deck_gain: int = 0,
-                            extra_rewards: int = 0, relic_end_vals: np.ndarray | None = None):
-        """Apply realized or sampled combat outcome and advance to post-combat rewards / next act."""
-        assert self.pending_combat is not None
-        kind = self.pending_combat["kind"]
-        self.pending_combat = None
-        self.combats_fought += 1
-        if not won:
-            self.hp = 0
-            self.done = True
-            self.won = False
-            self.stage = "done"
+    def _roll_potion_reward(self, room_kind: str):
+        if "SOZU" in self.relics:
             return
-        self.max_hp = max(1, self.max_hp + int(max_hp_delta))
-        self.hp = max(1, min(self.max_hp, int(hp_end)))
-        self.gold = max(0, self.gold + int(gold_delta))
-        # Update potions from kept bitmask
-        kept = [p for i, p in enumerate(self.potions) if (int(pots_kept_mask) >> i) & 1]
-        self.potions = kept
-        for _ in range(max(0, int(pots_gained))):
-            if len(self.potions) < self.max_potion_slots:
-                p = self._draw_potion()
-                if p:
-                    self.potions.append(p)
-        # Update persistent setup-relic counters/flags
-        if relic_end_vals is not None:
-            for r_i, rname in enumerate(SETUP_RELIC_NAME):
-                v = int(round(float(relic_end_vals[r_i])))
-                if v >= 0 and rname in self.relics:
-                    self.relic_props[rname] = v
-        # Permanent deck upgrades (Scythe / Lesson Learned / etc.)
-        for _ in range(max(0, int(deck_gain))):
-            ups = [c for c in self.deck if c.upgrade < CARD_META.get(c.cid, {}).get("max_upgrade", 0)]
-            if ups:
-                self.rng.choice(ups).upgrade += 1
-        # Encounter rewards (C2, C4, C10)
-        lo, hi = GOLD_RANGE[kind]
-        self.gold += int(self.rng.randint(lo, hi) * POVERTY)
-        if kind == "boss":
-            if self.act == 2:
-                if self.boss_phase == 0 and len(self.bosses) >= 2:
-                    # A10 double boss: immediately fight Boss #2 with no heal!
-                    self.boss_phase = 1
-                    self._enter_combat("boss", self.bosses[1])
-                    return
-                # Beat Act 3 double boss -> RUN VICTORY!
-                self.done = True
-                self.won = True
-                self.stage = "done"
-                return
-            # Act 0/1 boss victory -> boss card reward, then advance act (with 80% missing-HP heal)
-            self.post_combat_queue.append(("CARD_REWARD", "boss"))
-            self._after_boss_advance = True
-            self._drain_queue_or_map()
+        if "WHITE_BEAST_STATUE" in self.relics:
+            self._add_potion_or_queue(self._draw_potion())
             return
-        self._after_boss_advance = False
-        if kind == "elite":
-            self._add_relic(self._draw_relic())
-        # Potion drop roll (C4)
-        p_chance = self.potion_chance + (POTION_ELITE if kind == "elite" else 0.0)
+        p_chance = self.potion_chance + (POTION_ELITE if room_kind == "elite" else 0.0)
         if self.rng.random() < p_chance:
             self.potion_chance -= POTION_STEP
             self._add_potion_or_queue(self._draw_potion())
         else:
             self.potion_chance += POTION_STEP
-        self.post_combat_queue.append(("CARD_REWARD", kind))
+
+    def apply_combat_result(self, won: bool, hp_end: int, pots_kept_mask: int, max_hp_delta: int = 0,
+                            gold_delta: int = 0, pots_gained: int = 0, deck_gain: int = 0,
+                            extra_rewards: int = 0, relic_end_vals: np.ndarray | None = None,
+                            timed_out: bool = False, cards_lost: int = 0):
+        """Apply realized or sampled combat outcome and advance to post-combat rewards / next act."""
+        assert self.pending_combat is not None
+        pc = self.pending_combat
+        kind = pc["kind"]
+        hp_start = pc["hp_start"]
+        self.pending_combat = None
+        self.combats_fought += 1
+
+        if not won and not timed_out:
+            self._die()
+            return
+
+        self.max_hp = max(1, self.max_hp + int(max_hp_delta))
+        self.hp = max(1, min(self.max_hp, int(hp_end)))
+        self.lava_lamp_clean = ("LAVA_LAMP" in self.relics and self.hp >= hp_start)
+        if gold_delta >= 0:
+            self._gain_gold(int(gold_delta))
+        else:
+            self.gold = max(0, self.gold + int(gold_delta))
+
+        # Update potions from kept bitmask
+        kept = [p for i, p in enumerate(self.potions) if (int(pots_kept_mask) >> i) & 1]
+        self.potions = kept
+        for _ in range(max(0, int(pots_gained))):
+            if len(self.potions) < self.max_potion_slots and "SOZU" not in self.relics:
+                p = self._draw_potion()
+                if p:
+                    self.potions.append(p)
+
+        # Update persistent setup-relic counters/flags
+        if relic_end_vals is not None:
+            for r_i, rname in enumerate(SETUP_RELIC_NAME):
+                v = int(round(float(relic_end_vals[r_i])))
+                if v >= 0 and rname in self.relics:
+                    if rname == "LIZARD_TAIL" and self.relic_props.get("LIZARD_TAIL", 0) == 1:
+                        continue  # Used Lizard Tail can never resurrect!
+                    self.relic_props[rname] = v
+
+        # Stolen/lost cards (Thieving Hopper escape)
+        for _ in range(max(0, int(cards_lost))):
+            rems = [i for i, c in enumerate(self.deck) if self._is_removable(c)]
+            if rems:
+                self.deck.pop(self.rng.choice(rems))
+
+        # Permanent card growth vs deck upgrades (avoid turning Scythe +5 into 5 upgrades!)
+        dg = max(0, int(deck_gain))
+        if dg > 0:
+            grow_cards = [c for c in self.deck if c.cid in PERSISTENT_CARD_GROWTH]
+            if grow_cards:
+                grow_cards[0].growth += dg
+            else:
+                self._upgrade_random_cards(min(dg, 2))
+
+        # ---- Post-combat persistent relic & curse hooks ----
+        # Countdown relics
+        for rk in ("PUMPKIN_CANDLE", "EMBER_TEA", "BONE_TEA", "TEA_OF_DISCOURTESY"):
+            if rk in self.relics and self.relic_props.get(rk, 0) > 0:
+                self.relic_props[rk] = max(0, self.relic_props[rk] - 1)
+        if "VENERABLE_TEA_SET" in self.relics:
+            self.relic_props["VENERABLE_TEA_SET"] = 0
+        if "FAKE_VENERABLE_TEA_SET" in self.relics:
+            self.relic_props["FAKE_VENERABLE_TEA_SET"] = 0
+        if "CHOSEN_CHEESE" in self.relics:
+            self._gain_max_hp(1)
+        if "PAELS_TOOTH" in self.relics and self.paels_tooth_cards:
+            c = self.paels_tooth_cards.pop(self.rng.randrange(len(self.paels_tooth_cards)))
+            if self._is_upgradable(c):
+                c.upgrade += 1
+            self.deck.append(c)
+        if "TOY_BOX" in self.relics and self.wax_relics:
+            tb = self.relic_props.get("TOY_BOX", 0) + 1
+            self.relic_props["TOY_BOX"] = tb
+            if tb % 3 == 0:
+                melted = self.wax_relics.pop(0)
+                if melted in self.relics:
+                    self.relics.remove(melted)
+        if "WONGOS_MYSTERY_TICKET" in self.relics:
+            wt = self.relic_props.get("WONGOS_MYSTERY_TICKET", 0) + 1
+            self.relic_props["WONGOS_MYSTERY_TICKET"] = wt
+            if wt == 5:
+                for _ in range(3):
+                    self._add_relic(self._draw_relic())
+        if kind == "hallway" and "FISHING_ROD" in self.relics:
+            fr = self.relic_props.get("FISHING_ROD", 0) + 1
+            self.relic_props["FISHING_ROD"] = fr
+            if fr % 3 == 0:
+                self._upgrade_random_cards(1)
+        if kind == "elite" and won:
+            if "WAR_HAMMER" in self.relics:
+                self._upgrade_random_cards(4)
+            if "SWORD_OF_STONE" in self.relics:
+                es = self.relic_props.get("SWORD_OF_STONE", 0) + 1
+                self.relic_props["SWORD_OF_STONE"] = es
+                if es >= 5:
+                    idx = self.relics.index("SWORD_OF_STONE")
+                    self.relics[idx] = "SWORD_OF_JADE"
+        # Guilty curse auto-removes after 5 combats!
+        for c in list(self.deck):
+            if c.cid == "GUILTY":
+                c.guilty_combats += 1
+                if c.guilty_combats >= 5:
+                    self.deck.remove(c)
+
+        # ---- Encounter Rewards (exact A10 rules!) ----
+        if kind == "boss":
+            if self.act == 2 and self.boss_phase == 0:
+                # A10 Double Boss: Boss #1 pays FULL boss rewards (75g + potion roll + 3-Rare card reward) before Boss #2!
+                self._gain_gold(75)
+                if "AMETHYST_AUBERGINE" in self.relics:
+                    self._gain_gold(15)
+                self._roll_potion_reward("boss")
+                self.post_combat_queue.append(("CARD_REWARD", "boss"))
+                self.boss_phase = 1
+                self._drain_queue_or_map()
+                return
+            if self.act == 2 and self.boss_phase == 1:
+                self.done = True
+                self.won = True
+                self.stage = "done"
+                return
+            # Act 0 or Act 1 Boss cleared!
+            self._gain_gold(75)
+            if "AMETHYST_AUBERGINE" in self.relics:
+                self._gain_gold(15)
+            if self.act == 0 and "LAVA_ROCK" in self.relics and self.relic_props.get("LAVA_ROCK", 0) == 0:
+                self.relic_props["LAVA_ROCK"] = 1
+                for _ in range(2):
+                    self._add_relic(self._draw_relic())
+            self._roll_potion_reward("boss")
+            self.post_combat_queue.append(("CARD_REWARD", "boss"))
+            self._after_boss_advance = True
+            self._drain_queue_or_map()
+            return
+
+        # Event combat rewards (e.g. BattlewornDummy timeout = 0 reward; kill = V1/V2/V3; PunchOff; LanternKey; FakeMerchant)
+        if kind == "event":
+            if timed_out:
+                self._drain_queue_or_map()
+                return
+            if pc.get("event_extra"):
+                self._apply_event_effects(("event_extra", "", pc["event_extra"]))
+            if pc.get("event_rewards") == "none":
+                self._drain_queue_or_map()
+                return
+            reward_kind = "hallway"
+        else:
+            reward_kind = kind
+
+        # Standard hallway / elite rewards
+        lo, hi = GOLD_RANGE_A10[reward_kind]
+        self._gain_gold(self.rng.randint(lo, hi))
+        if "AMETHYST_AUBERGINE" in self.relics:
+            self._gain_gold(15)
+        if reward_kind == "elite":
+            self._add_relic(self._draw_relic())
+            if "BLACK_STAR" in self.relics:
+                self._add_relic(self._draw_relic())
+            if "WHITE_STAR" in self.relics:
+                self.post_combat_queue.append(("CARD_REWARD", "boss"))
+        elif reward_kind == "hallway" and "PRAYER_WHEEL" in self.relics:
+            self.post_combat_queue.append(("CARD_REWARD", "hallway"))
+        self._roll_potion_reward(reward_kind)
+        self.post_combat_queue.append(("CARD_REWARD", reward_kind))
         for _ in range(max(0, int(extra_rewards))):
             self.post_combat_queue.append(("CARD_REWARD", "hallway"))
         self._drain_queue_or_map()
 
-    def step(self, action_idx: int):
-        """Take one macro decision on the current screen."""
-        assert self.stage == "decision" and 0 <= action_idx < len(self.options), (self.stage, action_idx, len(self.options))
-        opt = self.options[action_idx]
+    # ---- Step macro decision ----
+    def step(self, action: int):
+        assert self.stage == "decision" and not self.done
+        action = int(action)
+        if action < 0 or action >= len(self.options):
+            action = 0
+        opt = self.options[action]
         scr = self.screen
+
         if scr == "ANCIENT":
             self._add_relic(opt.payload)
-            self._open_map()
+            self._drain_queue_or_map()
         elif scr == "MAP":
-            self.row, self.col = opt.payload
+            nr, nc, is_jump = opt.payload
+            if is_jump:
+                self.relic_props["WINGED_BOOTS"] = self.relic_props.get("WINGED_BOOTS", 0) + 1
+            self.row, self.col = nr, nc
             self.floor += 1
-            rt = self.map["rtype"][(self.row, self.col)]
+            if "MAW_BANK" in self.relics and self.relic_props.get("MAW_BANK", 0) == 0:
+                self._gain_gold(12)
+            rt = self.map["rtype"][(nr, nc)]
             if rt == "?":
-                # Unknown room roll (C5)
-                u = self.rng.random()
-                pm, pt, ps = self.unknown_odds["M"], self.unknown_odds["T"], (0.0 if self.last_room == "S" else self.unknown_odds["S"])
-                if "JUZU_BRACELET" in self.relics:
-                    pm = 0.0
-                if u < pm:
-                    rt = "M"
-                    self.unknown_odds["M"] = 0.10
-                    self.unknown_odds["T"] += 0.02
-                    self.unknown_odds["S"] += 0.03
-                elif u < pm + pt:
-                    rt = "T"
-                    self.unknown_odds["T"] = 0.02
-                    self.unknown_odds["M"] += 0.10
-                    self.unknown_odds["S"] += 0.03
-                elif u < pm + pt + ps:
-                    rt = "S"
-                    self.unknown_odds["S"] = 0.03
-                    self.unknown_odds["M"] += 0.10
-                    self.unknown_odds["T"] += 0.02
-                else:
+                if "PLANISPHERE" in self.relics:
+                    self.hp = min(self.max_hp, self.hp + 5)
+                # Dowsing quest progression
+                has_dowsing = any(c.cid == "DOWSING" for c in self.deck)
+                if has_dowsing:
+                    self.dowsing_rooms += 1
+                force_event = (
+                    (self.golden_compass_act == self.act)
+                    or (self.act == 2 and any(c.cid == "LANTERN_KEY" for c in self.deck) and "WarHistorianRepy" not in self.visited_events)
+                )
+                if force_event:
                     rt = "?"
-                    self.unknown_odds["M"] += 0.10
-                    self.unknown_odds["T"] += 0.02
-                    self.unknown_odds["S"] += 0.03
+                else:
+                    # Blacklist M if Juzu or Dowsing >= 3; blacklist S if last_room == S OR all children are S
+                    kids = self.map["edges"][nr][nc]
+                    all_kids_shop = bool(kids) and all(self.map["rtype"].get((nr + 1, kc)) == "S" for kc in kids)
+                    allow_m = ("JUZU_BRACELET" not in self.relics) and not (has_dowsing and self.dowsing_rooms >= 4)
+                    allow_s = (self.last_room != "S") and (not all_kids_shop)
+                    pm = self.unknown_odds["M"] if allow_m else 0.0
+                    pt = self.unknown_odds["T"]
+                    ps = self.unknown_odds["S"] if allow_s else 0.0
+                    u = self.rng.random()
+                    if u < pm:
+                        rt = "M"
+                        self.unknown_odds["M"] = 0.10
+                        self.unknown_odds["T"] += 0.02
+                        if allow_s:
+                            self.unknown_odds["S"] += 0.03
+                    elif u < pm + pt:
+                        rt = "T"
+                        self.unknown_odds["T"] = 0.02
+                        if allow_m:
+                            self.unknown_odds["M"] += 0.10
+                        if allow_s:
+                            self.unknown_odds["S"] += 0.03
+                    elif u < pm + pt + ps:
+                        rt = "S"
+                        self.unknown_odds["S"] = 0.03
+                        if allow_m:
+                            self.unknown_odds["M"] += 0.10
+                        self.unknown_odds["T"] += 0.02
+                    else:
+                        rt = "?"
+                        if allow_m:
+                            self.unknown_odds["M"] += 0.10
+                        self.unknown_odds["T"] += 0.02
+                        if allow_s:
+                            self.unknown_odds["S"] += 0.03
+                # Dowsing completes on 4th ? room -> transforms into ABUNDANCE!
+                if has_dowsing and self.dowsing_rooms >= 4:
+                    for c in self.deck:
+                        if c.cid == "DOWSING":
+                            c.cid = "ABUNDANCE"
+                            break
             self.last_room = rt
             if rt == "M":
                 self._enter_combat("hallway", self._pick_encounter("hallway"))
             elif rt == "E":
                 self._enter_combat("elite", self._pick_encounter("elite"))
             elif rt == "R":
-                self._open_rest()
+                self._open_rest(fresh_entry=True)
             elif rt == "S":
                 self._open_shop()
             elif rt == "T":
-                lo, hi = GOLD_RANGE["treasure"]
-                self.gold += int(self.rng.randint(lo, hi) * POVERTY)
-                self._add_relic(self._draw_relic())
-                self._open_map()
+                # SpoilsMap quest completion (+600g + remove SpoilsMap!)
+                if self.spoils_act == self.act and any(c.cid == "SPOILS_MAP" for c in self.deck):
+                    self._gain_gold(600)
+                    for i, c in enumerate(self.deck):
+                        if c.cid == "SPOILS_MAP":
+                            self.deck.pop(i)
+                            break
+                    self.spoils_act = -1
+                # Silver Crucible skips 1st Treasure chest!
+                skip_chest = False
+                if "SILVER_CRUCIBLE" in self.relics:
+                    self.silver_crucible_chests += 1
+                    if self.silver_crucible_chests == 1:
+                        skip_chest = True
+                if not skip_chest:
+                    lo, hi = GOLD_RANGE_A10["treasure_raw"]
+                    self._gain_gold(int(self.rng.randint(lo, hi) * POVERTY))
+                    self._add_relic(self._draw_relic(shared_only=True))
+                self._drain_queue_or_map()
             else:
                 self._open_event()
         elif scr == "CARD_REWARD":
-            if opt.kind == "CARD":
-                cid, up = opt.payload
-                self._add_card(cid, up)
-            if getattr(self, "_after_boss_advance", False) and not self.post_combat_queue:
-                self._after_boss_advance = False
-                # Act transition heal: 80% of missing HP (C9)
-                self.hp = min(self.max_hp, self.hp + int(round((self.max_hp - self.hp) * HEAL_ANCIENT)))
-                self._start_act(self.act + 1)
-            else:
-                self._drain_queue_or_map()
+            if opt.kind == "REROLL":
+                self._card_reward_rerolled = True
+                self._open_card_reward(self._card_reward_src, is_reroll=True)
+                return self
+            if opt.kind == "SACRIFICE":
+                pw = self.relic_props.get("PAELS_WING", 0) + 1
+                self.relic_props["PAELS_WING"] = pw
+                if pw % 2 == 0:
+                    self._add_relic(self._draw_relic())
+            elif opt.kind == "CARD":
+                cid, up, en, ea = opt.payload
+                self._add_card(cid, up, en, ea)
+            self._drain_queue_or_map()
         elif scr == "REST":
-            if opt.kind == "HEAL":
+            if opt.kind == "SKIP":
+                self._drain_queue_or_map()
+            elif opt.kind == "HEAL":
                 self.hp = min(self.max_hp, self.hp + int(opt.payload))
+                if "STONE_HUMIDIFIER" in self.relics:
+                    self._gain_max_hp(5)
+                if "DREAM_CATCHER" in self.relics:
+                    self.post_combat_queue.append(("CARD_REWARD", "hallway"))
+                if "TINY_MAILBOX" in self.relics:
+                    for _ in range(2):
+                        self._add_potion_or_queue(self._draw_potion())
+                self._finish_rest_option("HEAL")
             elif opt.kind == "UPGRADE":
                 self.deck[int(opt.payload)].upgrade += 1
-            self._open_map()
+                self._finish_rest_option("SMITH")
+            elif opt.kind == "REST_SPECIAL":
+                tag = opt.payload
+                if tag == "DIG":
+                    self._add_relic(self._draw_relic())
+                    self._finish_rest_option("DIG")
+                elif tag == "LIFT":
+                    self.relic_props["GIRYA"] = self.relic_props.get("GIRYA", 0) + 1
+                    self._finish_rest_option("LIFT")
+                elif tag == "KINDLE":
+                    self.relic_props["PUMPKIN_CANDLE"] = self.relic_props.get("PUMPKIN_CANDLE", 0) + 5
+                    self._finish_rest_option("KINDLE")
+                elif tag == "CLONE":
+                    for c in list(self.deck):
+                        if c.enchant == "CLONE":
+                            self.deck.append(DeckCard(c.cid, c.upgrade, c.enchant, c.enchant_amt, c.growth))
+                    self._finish_rest_option("CLONE")
+                elif tag == "HATCH":
+                    self._add_relic("BYRDPIP")
+                    self._finish_rest_option("HATCH")
+                elif tag == "EVOLVE":
+                    if "BYRDPIP" in self.relics:
+                        self.relics[self.relics.index("BYRDPIP")] = "BYRDINE"
+                    for c in self.deck:
+                        if c.cid == "BYRD_SWOOP":
+                            c.cid = "GOD_BYRD"
+                    self._finish_rest_option("EVOLVE")
+                elif tag == "RESTORE":
+                    self.wuppy_hp = self.wuppy_max_hp
+                    self._finish_rest_option("RESTORE")
+                elif tag == "COOK":
+                    self._gain_max_hp(5)
+                    self.post_combat_queue.insert(0, ("DECK_PICK", ("remove", 0)))
+                    self._open_deck_pick("remove", cost=0, return_screen="rest")
         elif scr == "SHOP":
             if opt.kind == "SKIP":
-                self._open_map()
+                self._drain_queue_or_map()
             elif opt.kind == "REMOVE":
-                _, rem_idx, cost = opt.payload
-                self.gold -= cost
-                self.removals += 1
-                self._shop_removed = True
-                self.deck.pop(rem_idx)
-                self._refresh_shop_options()
+                _, rem_cost = opt.payload
+                self._open_deck_pick("remove", cost=rem_cost, return_screen="shop")
             else:
                 _, idx, eid, cost = opt.payload
                 self.gold -= cost
-                self._shop_items.pop(idx)
-                if opt.kind == "CARD":
+                if cost > 0 and "MAW_BANK" in self.relics:
+                    self.relic_props["MAW_BANK"] = 1
+                kind, _eid, _bpr, meta = self._shop_items.pop(idx)
+                # Courier refills cards, relics, and potions!
+                if "THE_COURIER" in self.relics:
+                    if kind == "CARD":
+                        mode_c, ct = meta
+                        rep = self._make_shop_card(ct, mode_c == "colorless", self._shop_seen_cards, sale=False)
+                        if rep:
+                            self._shop_items.insert(idx, (rep[0], rep[1], rep[2], meta))
+                    elif kind == "RELIC":
+                        nr = self._draw_relic(None, from_back=True, shop_filter=True)
+                        if nr:
+                            rar = RELIC_RARITY_OF.get(nr, "Common")
+                            pr = int(round(RELIC_PRICE.get(rar, 200) * self.rng.uniform(0.85, 1.15)))
+                            self._shop_items.insert(idx, ("RELIC", nr, pr, None))
+                    elif kind == "POTION":
+                        np_id = self._draw_potion()
+                        if np_id:
+                            rar = POTION_RARITY_OF.get(np_id, "Common")
+                            pr = int(round(POTION_PRICE.get(rar, 75) * self.rng.uniform(0.95, 1.05)))
+                            self._shop_items.insert(idx, ("POTION", np_id, pr, None))
+                if kind == "CARD":
                     self._add_card(eid, 0)
-                elif opt.kind == "RELIC":
+                elif kind == "RELIC":
                     self._add_relic(eid)
-                elif opt.kind == "POTION":
+                elif kind == "POTION":
                     self.potions.append(eid)
+                if self.stage == "decision" and not self.post_combat_queue:
+                    self._refresh_shop_options()
+                elif self.stage == "decision":
+                    self._drain_queue_or_map()
+        elif scr == "DECK_PICK":
+            mode, idx, cost, ret = opt.payload
+            if idx >= 0 and idx < len(self.deck):
+                if cost > 0:
+                    self.gold = max(0, self.gold - cost)
+                    if "MAW_BANK" in self.relics:
+                        self.relic_props["MAW_BANK"] = 1
+                if mode == "remove":
+                    self.deck.pop(idx)
+                    if ret == "shop":
+                        self.removals += 1
+                        self._shop_removed = True
+                elif mode == "upgrade":
+                    self.deck[idx].upgrade += 1
+                elif mode == "transform":
+                    self._transform_card_at(idx, upgrade=False)
+                elif mode == "transform_upgrade":
+                    self._transform_card_at(idx, upgrade=True)
+                elif mode == "duplicate":
+                    c = self.deck[idx]
+                    self._add_card(c.cid, c.upgrade, c.enchant, c.enchant_amt)
+                elif mode == "to_maul":
+                    self._transform_card_at(idx, fixed_cid="MAUL")
+            if ret == "shop":
                 self._refresh_shop_options()
+            elif ret == "rest":
+                self._finish_rest_option("COOK")
+            else:
+                self._drain_queue_or_map()
         elif scr == "EVENT":
             opened_sub = self._apply_event_effects(opt.payload)
             if not opened_sub and self.stage == "decision":
@@ -1075,7 +2163,11 @@ class HeuristicBackend:
     def resolve_batch(self, envs: list[MacroRunEnv], goals_list=None, rng: np.random.Generator | None = None):
         rng = rng or np.random.default_rng(0)
         for env in envs:
-            kind = env.pending_combat["kind"]
+            pc = env.pending_combat
+            kind = pc["kind"]
+            if pc.get("fur_coat"):
+                env.apply_combat_result(won=True, hp_end=env.hp, pots_kept_mask=(1 << len(env.potions)) - 1)
+                continue
             p_win = 0.92 if kind == "hallway" else (0.80 if kind == "elite" else 0.72)
             won = bool(rng.random() < p_win)
             dmg = int(rng.integers(2, 16 if kind == "hallway" else 28))
@@ -1087,98 +2179,141 @@ class HeuristicBackend:
 
 
 class PredictorBackend:
-    """Fast batched surrogate combat backend using a Stage 4/5 EntityTransformer (~1,000+ runs/s on GPU)."""
+    """Fast GPU Dyna surrogate backend: 1 batched forward pass of Stage 4/5 net per combat (~1,000+ runs/s)."""
 
     def __init__(self, net, device=None, shuffles: int = 2, batch: int = 2048):
-        import torch
         from model import DEV, EntityTransformer
         self.net = net.eval()
         self.device = device or DEV
         self.shuffles = shuffles
         self.batch = batch
         self.is_eg = isinstance(net, EntityTransformer) and net.entity_goals
-        self.is_tx = isinstance(net, EntityTransformer)
-        self._seed = 1000
+
+    @staticmethod
+    def _stochastic_int(x: float, rng: np.random.Generator) -> int:
+        if x <= 0.0:
+            return 0
+        lo = int(math.floor(x))
+        return lo + (1 if rng.random() < (x - lo) else 0)
 
     def resolve_batch(self, envs: list[MacroRunEnv], goals_list: dict[str, np.ndarray] | None = None, rng: np.random.Generator | None = None):
         import torch
         if not envs:
             return
         rng = rng or np.random.default_rng(0)
-        scens = [e.pending_combat["scenario"] for e in envs]
+        # Fur Coat nodes: all enemies start at 1 HP -> instant clean win!
+        active_idx = []
+        for i, e in enumerate(envs):
+            if e.pending_combat.get("fur_coat"):
+                e.apply_combat_result(won=True, hp_end=e.hp, pots_kept_mask=(1 << len(e.potions)) - 1)
+            else:
+                active_idx.append(i)
+        if not active_idx:
+            return
+        sub_envs = [envs[i] for i in active_idx]
+        sub_goals = ({k: v[active_idx] for k, v in goals_list.items()} if goals_list is not None else None)
+        scens = [e.pending_combat["scenario"] for e in sub_envs]
+        starts = sts2.FightStarts(scens)
         n = len(scens)
-        fs = sts2.FightStarts(scens)
-        self._seed += self.shuffles
-        obs_all = np.concatenate([fs.observe(self._seed + s)[0].copy() for s in range(self.shuffles)], axis=0)
-        probs = np.empty((len(obs_all), H.NC), np.float32)
-        res_pred = np.zeros((len(obs_all), H.N_GLOBAL_W if self.is_eg else H.N_RES), np.float32)
-        pk_prob = np.full((len(obs_all), MAX_POTIONS), 0.75, np.float32)
-        sr_prob = np.zeros((len(obs_all), len(SETUP_RELICS)), np.float32)
+        seed0 = int(rng.integers(0, 1 << 30))
+        o_list = [starts.observe(seed0 + s)[0].copy() for s in range(self.shuffles)]
+        obs = np.concatenate(o_list, axis=0)
+        M = len(obs)
+
+        P_out = np.empty((M, H.NC), np.float32)
+        PK_out = np.ones((M, MAX_POTIONS), np.float32)
+        SR_out = np.zeros((M, len(SETUP_RELICS)), np.float32)
+        R_out = np.zeros((M, H.N_GLOBAL_W), np.float32)
+
+        goals_tiled = None
+        if self.is_eg:
+            if sub_goals is not None:
+                goals_tiled = {k: np.concatenate([v] * self.shuffles, axis=0) for k, v in sub_goals.items()}
+            else:
+                goals_tiled = {
+                    "hp_knots": np.broadcast_to(H.DEFAULT_HP_KNOTS, (M, H.HP_KNOTS)).copy(),
+                    "global_w": np.broadcast_to(H.DEFAULT_MACRO_GLOBAL_W, (M, H.N_GLOBAL_W)).copy(),
+                    "pot_keep": np.full((M, MAX_POTIONS), 0.06, np.float32),
+                    "relic_goals": np.zeros((M, len(SETUP_RELICS), 2), np.float32),
+                }
 
         with torch.no_grad():
-            for b in range(0, len(obs_all), self.batch):
-                ot = torch.from_numpy(obs_all[b:b + self.batch]).to(self.device)
+            for b in range(0, M, self.batch):
+                ob = torch.from_numpy(obs[b:b + self.batch]).to(self.device)
                 if self.is_eg:
-                    gt = None
-                    if goals_list is not None:
-                        idx = np.arange(b, min(b + self.batch, len(obs_all))) % n
-                        gt = {k: torch.from_numpy(v[idx]).to(self.device) for k, v in goals_list.items()}
-                    mt = torch.ones((len(ot), sts2.ACTIONS), dtype=torch.uint8, device=self.device)
-                    _lg, _v, ol, rn, pk_l, sr_l = self.net(ot, mt, goals=gt, resources=True)
-                    probs[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
-                    res_pred[b:b + self.batch] = rn.float().cpu().numpy() * H.GLOBAL_SCALE[None, :]
-                    pk_prob[b:b + self.batch] = torch.sigmoid(pk_l.float()).cpu().numpy()
-                    sr_prob[b:b + self.batch] = torch.sigmoid(sr_l.float()).cpu().numpy()
+                    gb = {k: torch.from_numpy(v[b:b + self.batch]).to(self.device) for k, v in goals_tiled.items()}
+                    ol, rn, pkl, srl, _, _ = self.net.heads_out_goals(ob, gb)
+                    P_out[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
+                    PK_out[b:b + self.batch] = torch.sigmoid(pkl.float()).cpu().numpy()
+                    SR_out[b:b + self.batch] = torch.sigmoid(srl.float()).cpu().numpy()
+                    R_out[b:b + self.batch] = (rn.float().cpu().numpy() * H.GLOBAL_SCALE[None, :])
                 else:
-                    ol = self.net.heads_out(ot)
-                    probs[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
+                    ol = self.net.heads_out(ob)
+                    P_out[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
 
-        P_avg = probs.reshape(self.shuffles, n, H.NC).mean(0)
-        R_avg = res_pred.reshape(self.shuffles, n, -1).mean(0)
-        PK_avg = pk_prob.reshape(self.shuffles, n, MAX_POTIONS).mean(0)
-        SR_avg = sr_prob.reshape(self.shuffles, n, len(SETUP_RELICS)).mean(0)
+        P_avg = P_out.reshape(self.shuffles, n, H.NC).mean(0)
+        PK_avg = PK_out.reshape(self.shuffles, n, MAX_POTIONS).mean(0)
+        SR_avg = SR_out.reshape(self.shuffles, n, len(SETUP_RELICS)).mean(0)
+        R_avg = R_out.reshape(self.shuffles, n, H.N_GLOBAL_W).mean(0)
 
-        # Sample realized outcomes from predicted distributions
-        cdf = np.cumsum(P_avg, axis=1)
-        u = rng.random(n)
-        cls = np.clip((cdf < u[:, None]).sum(1), 0, H.NC - 1)
-        for i, env in enumerate(envs):
-            won = bool(cls[i] > 0)
-            hp_end = int(round(H.CENTERS0[cls[i]])) if won else 0
-            # Sample per-slot potion survival
+        for i, env in enumerate(sub_envs):
+            probs = P_avg[i]
+            probs = probs / max(float(probs.sum()), 1e-8)
+            cls = int(rng.choice(H.NC, p=probs))
+            if cls == 0:
+                env.apply_combat_result(won=False, hp_end=0, pots_kept_mask=0)
+                continue
+            # Preserve >150 HP cleanly when player starts above bin ceiling (149.5)
+            bin_hp = float(H.CENTERS0[cls - 1])
+            if env.max_hp > 150 and cls == H.NC - 1:
+                hp_end = env.hp
+            else:
+                hp_end = max(1, min(env.max_hp, int(round(bin_hp))))
             kept_mask = 0
             for k in range(len(env.potions)):
                 if rng.random() < PK_avg[i, k]:
                     kept_mask |= (1 << k)
-            # Sample setup-relic end counters
+            # Fix setup-relic sampling: never resurrect used Lizard Tail, never double-count target on miss!
             rel_vals = np.full(len(SETUP_RELICS), -1.0, np.float32)
             for r_i, (rid, per) in enumerate(SETUP_RELICS):
                 rname = NAMES["relic"][rid]
-                if rname in env.relics:
-                    tgt = int(round(float(goals_list["relic_goals"][i, r_i, 0]))) if (goals_list is not None) else (per - 1 if per > 1 else 0)
+                if rname not in env.relics:
+                    continue
+                if rname == "LIZARD_TAIL":
+                    if env.relic_props.get("LIZARD_TAIL", 0) == 1:
+                        rel_vals[r_i] = 1.0  # Already used -> stays used!
+                    else:
+                        # Only risk consuming Lizard Tail on low-HP survival (not 80/80 clean wins)
+                        p_burn = (1.0 - float(SR_avg[i, r_i])) * (1.0 if hp_end <= max(15, int(0.6 * env.max_hp)) else 0.0)
+                        rel_vals[r_i] = 1.0 if (rng.random() < p_burn) else 0.0
+                else:
+                    tgt = int(round(float(sub_goals["relic_goals"][i, r_i, 0]))) if (sub_goals is not None) else (per - 1 if per > 1 else 0)
                     if rng.random() < SR_avg[i, r_i]:
                         rel_vals[r_i] = float(tgt)
                     else:
-                        rel_vals[r_i] = float(1 if per == 0 else int(rng.integers(0, max(per, 1))))
+                        non_tgt = [v for v in range(max(per, 1)) if v != tgt]
+                        rel_vals[r_i] = float(non_tgt[int(rng.integers(0, len(non_tgt)))]) if non_tgt else float(tgt)
             if self.is_eg:
-                pots_g = int(round(max(0.0, float(R_avg[i, 0]))))
+                pots_g = self._stochastic_int(float(R_avg[i, 0]), rng)
                 mhp_d = int(round(float(R_avg[i, 1])))
                 gold_d = int(round(float(R_avg[i, 2])))
-                deck_g = int(round(max(0.0, float(R_avg[i, 4]))))
-                extra_r = int(round(max(0.0, float(R_avg[i, 5]))))
+                c_lost = self._stochastic_int(float(R_avg[i, 3]), rng)
+                deck_g = self._stochastic_int(float(R_avg[i, 4]), rng)
+                extra_r = self._stochastic_int(float(R_avg[i, 5]), rng)
             else:
-                pots_g = mhp_d = gold_d = deck_g = extra_r = 0
+                pots_g = mhp_d = gold_d = c_lost = deck_g = extra_r = 0
             env.apply_combat_result(
-                won=won, hp_end=hp_end, pots_kept_mask=kept_mask,
+                won=True, hp_end=hp_end, pots_kept_mask=kept_mask,
                 max_hp_delta=mhp_d, gold_delta=gold_d, pots_gained=pots_g,
-                deck_gain=deck_g, extra_rewards=extra_r, relic_end_vals=rel_vals,
+                deck_gain=deck_g, extra_rewards=extra_r, relic_end_vals=rel_vals, cards_lost=c_lost,
             )
 
 
 class RealCombatBackend:
     """Exact sts2sim combat backend for true A10 run evaluation & Dyna outer-loop trajectory collection."""
 
-    def __init__(self, net, device=None, use_search: bool = False, M: int = 3, K: int = 8, cover: bool = False, exact_turn: bool = False, batch: int = 256, record: bool = False):
+    def __init__(self, net, device=None, use_search: bool = False, M: int = 3, K: int = 8, cover: bool = False,
+                 exact_turn: bool = False, batch: int = 256, record: bool = False):
         from model import DEV, EntityTransformer
         self.net = net.eval()
         self.device = device or DEV
@@ -1193,34 +2328,46 @@ class RealCombatBackend:
         import torch
         if not envs:
             return
-        scens = [e.pending_combat["scenario"] for e in envs]
+        active_idx = []
+        for i, e in enumerate(envs):
+            if e.pending_combat.get("fur_coat"):
+                e.apply_combat_result(won=True, hp_end=e.hp, pots_kept_mask=(1 << len(e.potions)) - 1)
+            else:
+                active_idx.append(i)
+        if not active_idx:
+            return
+        sub_envs = [envs[i] for i in active_idx]
+        sub_goals = ({k: v[active_idx] for k, v in goals_list.items()} if goals_list is not None else None)
+        scens = [e.pending_combat["scenario"] for e in sub_envs]
         if self.record:
             for i, sc in enumerate(scens):
                 rec = dict(sc)
-                if goals_list is not None:
-                    rec["_goals"] = {k: goals_list[k][i].tolist() for k in goals_list}
+                if sub_goals is not None:
+                    rec["_goals"] = {k: sub_goals[k][i].tolist() for k in sub_goals}
                 self.recorded_scenarios.append(rec)
         n = len(scens)
         if self.use_search:
             from fastsearch import FastSearch
             from .shadow import goals_to_worth
+            worth = goals_to_worth(sub_goals, sub_envs) if sub_goals is not None else None
+            # Never double-charge pot_cost when worth table already carries per-slot potion values!
             fs = FastSearch(self.net, M=self.M, K=self.K, cover=self.cover, exact_turn=self.exact_turn, hp_cap=True,
                             roots=min(256, max(1, n)), groups=1, amp=(self.device.type == "cuda"),
-                            pot_cost=0.06, stolen_cost=0.1, gold_cost=0.0005, maxhp_cost=0.008)
-            seeds = np.array([e.pending_combat["seed"] for e in envs], np.uint64)
-            worth = goals_to_worth(goals_list, envs) if goals_list is not None else None
+                            pot_cost=(0.0 if worth is not None else 0.06), stolen_cost=0.1, gold_cost=0.0005, maxhp_cost=0.008)
+            seeds = np.array([e.pending_combat["seed"] for e in sub_envs], np.uint64)
             res = fs.run(scens, np.arange(n, dtype=np.uint32), seeds, worth=worth)
-            for i, env in enumerate(envs):
-                won = bool(res[i, 1] in (1, 5))
-                hp_end = int(round(res[i, 6])) if won else 0
+            for i, env in enumerate(sub_envs):
+                oc = int(round(res[i, 1]))
+                won = (oc == 1)
+                timed_out = (oc == 5)
+                hp_end = int(round(res[i, 6])) if (won or timed_out) else 0
                 kept_mask = int(res[i, 7])
-                env.apply_combat_result(won=won, hp_end=hp_end, pots_kept_mask=kept_mask)
+                env.apply_combat_result(won=won, hp_end=hp_end, pots_kept_mask=kept_mask, timed_out=timed_out)
             return
 
-        # Fast batched pure-greedy combat rollout in sts2.VecEnv
-        vec = sts2.VecEnv(n, scens, seed=int(envs[0].pending_combat["seed"]), max_steps=300, round_robin=True, turn_cap=H.TURN_CAP)
+        vec = sts2.VecEnv(n, scens, seed=int(sub_envs[0].pending_combat["seed"]), max_steps=300, round_robin=True, turn_cap=H.TURN_CAP)
         obs, mask = vec.reset()
-        g_t = {k: torch.from_numpy(v).to(self.device) for k, v in goals_list.items()} if (self.is_eg and goals_list is not None) else None
+        g_t = {k: torch.from_numpy(v).to(self.device) for k, v in sub_goals.items()} if (self.is_eg and sub_goals is not None) else None
         finished = np.zeros(n, bool)
         out_rows = [None] * n
         with torch.no_grad():
@@ -1247,14 +2394,15 @@ class RealCombatBackend:
                     eg = vec.episode_goals()
                     for i in np.flatnonzero(newly):
                         oc = int(info["outcome"][i])
-                        won = oc in (1, 5)
                         out_rows[i] = dict(
-                            won=won, hp_end=int(ei["hp_end_abs"][i]), pots_kept_mask=int(eg[i, 1]),
-                            max_hp_delta=int(er[i, 2]), gold_delta=int(er[i, 3]), pots_gained=int(er[i, 1]),
-                            deck_gain=int(er[i, 5]), extra_rewards=int(er[i, 6]), relic_end_vals=eg[i, 2:].copy(),
+                            won=(oc == 1), timed_out=(oc == 5), hp_end=int(ei["hp_end_abs"][i]),
+                            pots_kept_mask=int(eg[i, 1]), max_hp_delta=int(er[i, 2]),
+                            gold_delta=int(er[i, 3]), pots_gained=int(er[i, 1]),
+                            cards_lost=int(er[i, 4]), deck_gain=int(er[i, 5]),
+                            extra_rewards=int(er[i, 6]), relic_end_vals=eg[i, 2:].copy(),
                         )
                         finished[i] = True
-        for i, env in enumerate(envs):
+        for i, env in enumerate(sub_envs):
             row = out_rows[i] or dict(won=False, hp_end=0, pots_kept_mask=0)
             env.apply_combat_result(**row)
 
@@ -1276,7 +2424,6 @@ class VecMacroEnv:
         return int(self.rng.integers(0, 1 << 31))
 
     def _resolve_combats(self, shadow_fn=None):
-        """Resolve any pending combats in batches until all envs are at a macro decision (or reset after done)."""
         completed = []
         for _ in range(64):
             combat_idx = [i for i, e in enumerate(self.envs) if e.stage == "combat"]
@@ -1291,7 +2438,6 @@ class VecMacroEnv:
         return completed
 
     def step(self, actions: np.ndarray, shadow_fn=None):
-        """Step all N macro envs, batch-resolve any combats, auto-reset finished runs, return (rewards, dones, info)."""
         rewards = np.zeros(self.n, np.float32)
         dones = np.zeros(self.n, np.uint8)
         ep_wins, ep_acts, ep_floors = [], [], []

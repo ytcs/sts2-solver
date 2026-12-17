@@ -68,10 +68,13 @@ def shadow_goals(macro_net: MacroNet, envs: list[MacroRunEnv], dev=DEV) -> dict[
                 rp_off = dict(e.relic_props, **{rname: off_v})
                 add(i, "rel_on", r_i, {"relic_props": rp_on})
                 add(i, "rel_off", r_i, {"relic_props": rp_off})
-        # 4. Scalar deltas: +5 max HP, +50 gold, +1 upgrade
+        # 4. Scalar deltas: +5 max HP, +50 gold, +1 upgrade, -1 card, +1 average potion (if open slot)
         add(i, "mhp", 0, {"max_hp": e.max_hp + 5, "hp": min(e.max_hp + 5, e.hp + 5)})
         add(i, "gold", 0, {"gold": e.gold + 50})
         add(i, "upg", 0, {"extra_upg": 1})
+        add(i, "clost", 0, {"drop_card": True})
+        if len(e.potions) < e.max_potion_slots and "SOZU" not in e.relics:
+            add(i, "pgain", 0, {"potions": e.potions + ["FIRE_POTION"]})
 
     # One batched GPU forward pass through screen-invariant V_macro(state)
     batch = to_device(encode_run_batch(q_envs, overrides=q_ovs), dev=dev)
@@ -88,6 +91,9 @@ def shadow_goals(macro_net: MacroNet, envs: list[MacroRunEnv], dev=DEV) -> dict[
     v_mhp = np.zeros(n, np.float32)
     v_gold = np.zeros(n, np.float32)
     v_upg = np.zeros(n, np.float32)
+    v_clost = np.zeros(n, np.float32)
+    v_pgain = np.zeros(n, np.float32)
+    has_pgain = np.zeros(n, np.bool_)
 
     for q_idx, (i, tag, aux) in enumerate(meta):
         v = float(v_win[q_idx])
@@ -108,6 +114,11 @@ def shadow_goals(macro_net: MacroNet, envs: list[MacroRunEnv], dev=DEV) -> dict[
             v_gold[i] = v
         elif tag == "upg":
             v_upg[i] = v
+        elif tag == "clost":
+            v_clost[i] = v
+        elif tag == "pgain":
+            v_pgain[i] = v
+            has_pgain[i] = True
 
     for i, e in enumerate(envs):
         # Convert P(win) deltas to micro [-1, +1.5] scale: surviving at hp=1 beats dying by 2.0 utility units (= v_hp[0] P(win))
@@ -123,12 +134,12 @@ def shadow_goals(macro_net: MacroNet, envs: list[MacroRunEnv], dev=DEV) -> dict[
             if has_r[i, r_i]:
                 relic_goals[i, r_i, 1] = float(np.clip((v_ron[i, r_i] - v_roff[i, r_i]) * scale, 0.0, H.MAX_RELIC_BONUS))
         # Global resource weights: [w_pots_gained, w_max_hp, w_gold, w_cards_lost, w_deck_gain, w_extra_rewards]
-        global_w[i, 0] = float(np.clip(np.mean(pot_keep[i, :max(1, len(e.potions))]) if e.potions else 0.05, 0.0, 0.20))
+        global_w[i, 0] = float(np.clip((v_pgain[i] - v_base[i]) * scale, 0.0, 0.20)) if has_pgain[i] else 0.0
         global_w[i, 1] = float(np.clip((v_mhp[i] - v_base[i]) / 5.0 * scale, 0.0, 0.03))
         global_w[i, 2] = float(np.clip((v_gold[i] - v_base[i]) / 50.0 * scale, 0.0, 0.002))
-        global_w[i, 3] = -0.10
+        global_w[i, 3] = float(np.clip((v_clost[i] - v_base[i]) * scale, -0.30, 0.0))
         global_w[i, 4] = float(np.clip((v_upg[i] - v_base[i]) * scale, 0.0, 0.15))
-        global_w[i, 5] = 0.08
+        global_w[i, 5] = float(np.clip((v_upg[i] - v_base[i]) * scale * 1.2, 0.02, 0.20))
 
     return dict(hp_knots=hp_knots, global_w=global_w, pot_keep=pot_keep, relic_goals=relic_goals)
 

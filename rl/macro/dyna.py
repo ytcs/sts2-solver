@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Stage 6 Dyna Outer-Loop evaluator & real-combat trajectory collector across all 6 A10 characters.
+
+Evaluates a trained `MacroNet` + Stage 4 combat net on balanced real `sts2sim` A10 runs across all 6 characters
+(pure policy or FastSearch, with V_macro shadow prices), reports exact per-character win rates toward the
+90% / 99% / 99.9% milestones, and optionally saves all real-run combat scenarios + shadow goals for Dyna
+retraining of the combat & predictor networks.
+
+Usage:
+  python rl/macro/dyna.py --macro-ckpt models/macro_r1_ema.pt --combat-ckpt models/ppo_v115_d192_eg_ema.pt \
+      --runs-per-char 20 --use-shadow --save-combats target/dyna_r1_combats.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from collections import Counter
+
+import numpy as np
+import torch
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "rl"))
+from model import DEV, load as load_combat  # noqa: E402
+from rl.macro.model import encode_run_batch, load_macro, to_device  # noqa: E402
+from rl.macro.shadow import shadow_goals  # noqa: E402
+from rl.macro.sim import CHARACTERS, MacroRunEnv, RealCombatBackend  # noqa: E402
+
+
+@torch.no_grad()
+def eval_all_chars(macro_net, combat_net, runs_per_char: int = 20, seed: int = 50000,
+                   use_shadow: bool = True, use_search: bool = False, M: int = 3, K: int = 8,
+                   cover: bool = False, exact_turn: bool = False, record: bool = False):
+    backend = RealCombatBackend(
+        combat_net, device=DEV, use_search=use_search, M=M, K=K, cover=cover, exact_turn=exact_turn, record=record,
+    )
+    rng = np.random.default_rng(seed)
+    envs: list[MacroRunEnv] = []
+    for ci, ch in enumerate(CHARACTERS):
+        for ri in range(runs_per_char):
+            envs.append(MacroRunEnv(seed=seed + ci * 10000 + ri, character=ch))
+    n = len(envs)
+    done = np.zeros(n, bool)
+    death_enc = Counter()
+    t0 = time.time()
+
+    for _ in range(700):
+        if done.all():
+            break
+        active = np.flatnonzero(~done)
+        b_np = encode_run_batch([envs[i] for i in active])
+        lg, _ = macro_net(to_device(b_np, dev=DEV), policy=True)
+        acts = lg.argmax(1).cpu().numpy().astype(np.int32)
+        c_idx = []
+        for pos, i in enumerate(active):
+            envs[i].step(int(acts[pos]))
+            if envs[i].done:
+                done[i] = True
+                if not envs[i].won:
+                    death_enc["EVENT_OR_NONCOMBAT"] += 1
+            elif envs[i].stage == "combat":
+                c_idx.append(i)
+        while c_idx:
+            c_envs = [envs[i] for i in c_idx]
+            encs = [e.pending_combat["encounter"] for e in c_envs]
+            goals = shadow_goals(macro_net, c_envs, dev=DEV) if use_shadow else None
+            backend.resolve_batch(c_envs, goals_list=goals, rng=rng)
+            nxt = []
+            for pos, i in enumerate(c_idx):
+                if envs[i].done:
+                    done[i] = True
+                    if not envs[i].won:
+                        death_enc[encs[pos]] += 1
+                elif envs[i].stage == "combat":
+                    nxt.append(i)
+            c_idx = nxt
+
+    dt = time.time() - t0
+    by_char = {}
+    for ch in CHARACTERS:
+        ce = [e for e in envs if e.character == ch]
+        w = float(np.mean([1.0 if e.won else 0.0 for e in ce]))
+        act = float(np.mean([e.act for e in ce]))
+        fl = float(np.mean([e.floor for e in ce]))
+        by_char[ch] = dict(win=w, wins=sum(int(e.won) for e in ce), n=len(ce), act=act, floor=fl)
+    overall = float(np.mean([1.0 if e.won else 0.0 for e in envs]))
+    min_char = min(v["win"] for v in by_char.values())
+    return dict(
+        overall=overall, min_char=min_char, n=n, dt=dt, by_char=by_char,
+        top_deaths=death_enc.most_common(10), recorded=backend.recorded_scenarios,
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--macro-ckpt", required=True)
+    ap.add_argument("--combat-ckpt", required=True)
+    ap.add_argument("--runs-per-char", type=int, default=20)
+    ap.add_argument("--seed", type=int, default=50000)
+    ap.add_argument("--use-shadow", action="store_true")
+    ap.add_argument("--use-search", action="store_true")
+    ap.add_argument("--M", type=int, default=3)
+    ap.add_argument("--K", type=int, default=8)
+    ap.add_argument("--cover", action="store_true")
+    ap.add_argument("--exact-turn", action="store_true")
+    ap.add_argument("--save-combats", default=None)
+    a = ap.parse_args()
+
+    mnet = load_macro(a.macro_ckpt, dev=DEV)
+    cnet = load_combat(a.combat_ckpt).to(DEV).eval()
+    res = eval_all_chars(
+        mnet, cnet, runs_per_char=a.runs_per_char, seed=a.seed,
+        use_shadow=a.use_shadow, use_search=a.use_search, M=a.M, K=a.K,
+        cover=a.cover, exact_turn=a.exact_turn, record=bool(a.save_combats),
+    )
+    print(f"=== REAL A10 FULL-RUN BENCHMARK (n={res['n']} = {a.runs_per_char}/char, {res['dt']:.1f}s, "
+          f"shadow={a.use_shadow}, search={a.use_search}) ===", flush=True)
+    print(f"  OVERALL WIN: {100*res['overall']:.2f}% | MIN CHAR WIN: {100*res['min_char']:.2f}%", flush=True)
+    for ch, s in res["by_char"].items():
+        print(f"    {ch:12s}: {100*s['win']:5.1f}% ({s['wins']:2d}/{s['n']}) | act={s['act']:.2f} floor={s['floor']:.1f}", flush=True)
+    print("  Top killers:", ", ".join(f"{k}:{v}" for k, v in res["top_deaths"]), flush=True)
+    if a.save_combats:
+        os.makedirs(os.path.dirname(os.path.abspath(a.save_combats)), exist_ok=True)
+        # Strip internal _goals for standard sts2 scenario JSON compatibility (keep clean list)
+        clean = [{k: v for k, v in sc.items() if not k.startswith("_")} for sc in res["recorded"]]
+        json.dump(clean, open(a.save_combats, "w"))
+        print(f"  Saved {len(clean)} real-run combat scenarios -> {a.save_combats}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
