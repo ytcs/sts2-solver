@@ -25,7 +25,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "rl"))
 from model import DEV, load as load_combat  # noqa: E402
-from rl.macro.model import MacroNet, batch_trim_lens, encode_run_batch, load_macro, to_device  # noqa: E402
+from rl.macro.model import MacroNet, StaticMacroRunner, batch_trim_lens, encode_run_batch, load_macro, to_device  # noqa: E402
 from rl.macro.shadow import shadow_goals  # noqa: E402
 from rl.macro.sim import CHARACTERS, HeuristicBackend, PredictorBackend, RealCombatBackend, VecMacroEnv  # noqa: E402
 
@@ -144,7 +144,7 @@ def train(a):
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
     rng = np.random.default_rng(a.seed)
-    use_compile = a.compile and (DEV.type == "cuda")
+    use_compile = (not a.no_compile) and (DEV.type == "cuda")
     if a.backend == "heuristic":
         backend = HeuristicBackend()
     else:
@@ -174,24 +174,15 @@ def train(a):
             p.requires_grad_(False)
     net_params = list(net.parameters())
     ema_params = list(ema_net.parameters()) if ema_net is not None else []
-
-    run_net = net
-    run_ema = ema_net
-    if use_compile:
-        try:
-            run_net = torch.compile(net, dynamic=True)
-            if ema_net is not None:
-                run_ema = torch.compile(ema_net, dynamic=True)
-        except Exception as exc:
-            print(f"WARN: torch.compile disabled ({exc})", flush=True)
-            run_net, run_ema = net, ema_net
+    N, T = a.envs, a.horizon
+    run_net = StaticMacroRunner(net, compile_cuda=use_compile, train_b=a.mb, pol_b=N, state_b=1024)
+    run_ema = StaticMacroRunner(ema_net, compile_cuda=use_compile, train_b=a.mb, pol_b=N, state_b=1024) if ema_net is not None else None
 
     opt = torch.optim.AdamW(net_params, lr=a.lr, weight_decay=a.wd, eps=1e-5)
     amp = a.amp and DEV.type == "cuda"
-    N, T = a.envs, a.horizon
     vec = VecMacroEnv(N, backend, seed=a.seed, character=a.character)
     n_params = sum(p.numel() for p in net_params)
-    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params), dev={DEV}, amp={amp}, compile={run_net is not net}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}", flush=True)
+    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params), dev={DEV}, amp={amp}, compile={run_net.enabled}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}", flush=True)
 
     total_steps = 0
     ep_wins, ep_floors = [], []
@@ -255,9 +246,7 @@ def train(a):
                 for k, v in b_np.items():
                     buf[k][t_arr, idx_arr] = v
                 with torch.no_grad():
-                    bt = to_device(b_np, dev=DEV)
-                    with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                        lg, vl = run_net(bt, policy=True, trim=batch_trim_lens(b_np))
+                    lg, vl = run_net.eval_policy(b_np, dev=DEV, amp=amp)
                     lp = F.log_softmax(lg.float(), dim=-1)
                     act = torch.multinomial(lp.exp(), 1).squeeze(1)
                     logp = lp.gather(1, act.unsqueeze(1)).squeeze(1)
@@ -323,9 +312,7 @@ def train(a):
 
         with torch.no_grad():
             last_np = encode_run_batch(vec.envs)
-            last_bt = to_device(last_np, dev=DEV)
-            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                _, last_vl = run_net(last_bt, policy=False, trim=batch_trim_lens(last_np))
+            _, last_vl = run_net.eval_policy(last_np, dev=DEV, amp=amp)
             last_val = torch.sigmoid(last_vl.float()).cpu().numpy()
 
         # Undiscounted GAE (gamma=1.0 for pure P(win the run)) + realized run win target for BCE
@@ -379,7 +366,7 @@ def train(a):
                 adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
 
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                    lg, vl, vl_state = run_net(bt, policy=True, both=True, trim=mb_trim)
+                    lg, vl, vl_state = run_net.train_both(bt, mb_trim)
 
                 lp = F.log_softmax(lg.float(), dim=-1)
                 new_lp = lp.gather(1, at.unsqueeze(1)).squeeze(1)
@@ -430,7 +417,7 @@ def train(a):
                   f"pg={st[0]:+.4f} vf={st[1]:.4f} ent={st[2]:.3f} kl={st[3]:.4f} clip={st[4]:.2f} lr={lr_now:.2e}", flush=True)
 
         if a.eval_every > 0 and (upd % a.eval_every == 0 or upd == a.updates):
-            ev_net = run_ema if run_ema is not None else run_net
+            ev_net = ema_net if ema_net is not None else net
             ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV)
             bc = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
             print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
@@ -484,7 +471,7 @@ def main():
     ap.add_argument("--progress-mode", choices=["linear", "convex"], default="convex", help="convex rewards Act 2/3 Boss kills heavily instead of cowardly Act 1/2 floor-farming")
     ap.add_argument("--progress-zero-win", type=float, default=0.25, help="win rate at which progress_coef reaches 0.0 (pure P(win) thereafter)")
     ap.add_argument("--amp", action="store_true")
-    ap.add_argument("--compile", action="store_true", help="enable torch.compile on CUDA (opt-in)")
+    ap.add_argument("--no-compile", action="store_true", help="disable static-bucket torch.compile on CUDA")
     ap.add_argument("--log-every", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--eval-runs", type=int, default=64)

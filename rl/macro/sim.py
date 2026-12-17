@@ -2340,20 +2340,26 @@ class PredictorBackend:
         self._enemy_stride = C["ENEMY_F"]
         self._enemy_max = C["OBS_MAX_ENEMIES"]
         self._pile_slices = [(SEC[nm][0], SEC[nm][0] + SEC[nm][1]) for nm in ("draw", "discard", "exhaust")]
-        self._fn_eg = None
-        if compile_net and self.device.type == "cuda" and self.is_eg:
+        self._compile_eg = bool(compile_net and self.device.type == "cuda" and self.is_eg)
+        self._static_b = 512
+        self._eg_fns: dict[tuple[int, int], Any] = {}
+        if self._compile_eg:
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
-            try:
-                def _eg_call(ob, hp_k, gw, pk, rg, E, L):
-                    return self.net.heads_out_goals(
-                        ob,
-                        goals={"hp_knots": hp_k, "global_w": gw, "pot_keep": pk, "relic_goals": rg},
-                        E=E, L=L, has_dec=False,
-                    )
-                self._fn_eg = torch.compile(_eg_call, dynamic=True)
-            except Exception:
-                self._fn_eg = None
+
+    def _get_eg_fn(self, E: int, L: int):
+        import torch
+        fn = self._eg_fns.get((E, L))
+        if fn is None:
+            def _eg_call(ob, hp_k, gw, pk, rg, _E=E, _L=L):
+                return self.net.heads_out_goals(
+                    ob,
+                    goals={"hp_knots": hp_k, "global_w": gw, "pot_keep": pk, "relic_goals": rg},
+                    E=_E, L=_L, has_dec=False,
+                )
+            fn = torch.compile(_eg_call, dynamic=False)
+            self._eg_fns[(E, L)] = fn
+        return fn
 
     def _bucket_shapes(self, obs_np: np.ndarray) -> tuple[int, int]:
         occ = (obs_np[:, self._enemy_off:self._enemy_off + self._enemy_max * self._enemy_stride:self._enemy_stride] > 0.5).any(0)
@@ -2418,24 +2424,37 @@ class PredictorBackend:
 
         with torch.no_grad():
             use_amp = (self.device.type == "cuda")
-            for b in range(0, M, self.batch):
-                obs_b = obs[b:b + self.batch]
+            step_b = self._static_b if self._compile_eg else self.batch
+            for b in range(0, M, step_b):
+                take = min(step_b, M - b)
+                obs_b = obs[b:b + take]
                 E_b, L_b = self._bucket_shapes(obs_b)
-                ob = torch.from_numpy(obs_b).to(self.device, non_blocking=True)
+                if self._compile_eg and take < step_b:
+                    pad = step_b - take
+                    obs_in = np.concatenate([obs_b, np.repeat(obs_b[:1], pad, axis=0)], axis=0)
+                else:
+                    obs_in = obs_b
+                ob = torch.from_numpy(obs_in).to(self.device, non_blocking=True)
                 with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
                     if self.is_eg:
-                        gb = {k: torch.from_numpy(v[b:b + self.batch]).to(self.device, non_blocking=True) for k, v in goals_tiled.items()}
-                        if self._fn_eg is not None:
-                            ol, rn, pkl, srl, _, _ = self._fn_eg(ob, gb["hp_knots"], gb["global_w"], gb["pot_keep"], gb["relic_goals"], E_b, L_b)
+                        gb = {}
+                        for k, v in goals_tiled.items():
+                            vb = v[b:b + take]
+                            if self._compile_eg and take < step_b:
+                                vb = np.concatenate([vb, np.repeat(vb[:1], step_b - take, axis=0)], axis=0)
+                            gb[k] = torch.from_numpy(vb).to(self.device, non_blocking=True)
+                        if self._compile_eg:
+                            ol, rn, pkl, srl, _, _ = self._get_eg_fn(E_b, L_b)(ob, gb["hp_knots"], gb["global_w"], gb["pot_keep"], gb["relic_goals"])
+                            ol, rn, pkl, srl = ol[:take], rn[:take], pkl[:take], srl[:take]
                         else:
                             ol, rn, pkl, srl, _, _ = self.net.heads_out_goals(ob, gb, E=E_b, L=L_b, has_dec=False)
-                        P_out[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
-                        PK_out[b:b + self.batch] = torch.sigmoid(pkl.float()).cpu().numpy()
-                        SR_out[b:b + self.batch] = torch.sigmoid(srl.float()).cpu().numpy()
-                        R_out[b:b + self.batch] = (rn.float().cpu().numpy() * H.GLOBAL_SCALE[None, :])
+                        P_out[b:b + take] = torch.softmax(ol.float(), 1).cpu().numpy()
+                        PK_out[b:b + take] = torch.sigmoid(pkl.float()).cpu().numpy()
+                        SR_out[b:b + take] = torch.sigmoid(srl.float()).cpu().numpy()
+                        R_out[b:b + take] = (rn.float().cpu().numpy() * H.GLOBAL_SCALE[None, :])
                     else:
                         ol = self.net.heads_out(ob, E=E_b, L=L_b, has_dec=False)
-                        P_out[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
+                        P_out[b:b + take] = torch.softmax(ol.float(), 1).cpu().numpy()
 
         P_avg = P_out.reshape(self.shuffles, n, H.NC).mean(0)
         PK_avg = PK_out.reshape(self.shuffles, n, MAX_POTIONS).mean(0)

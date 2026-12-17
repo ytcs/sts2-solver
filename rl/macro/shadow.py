@@ -92,10 +92,13 @@ def shadow_goals(macro_net: MacroNet, envs: list[MacroRunEnv], dev=DEV) -> dict[
 
     # One batched GPU forward pass through screen-invariant V_macro(state) using fast base-once + patch encoding
     b_np = encode_shadow_batch(envs, q_owners, q_ovs)
-    trim = batch_trim_lens(b_np)
-    batch = to_device(b_np, dev=dev)
-    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
-        _, v_logits = macro_net(batch, policy=False, state_only=True, trim=trim)
+    if hasattr(macro_net, "eval_state"):
+        v_logits = macro_net.eval_state(b_np, dev=dev, amp=(dev.type == "cuda"))
+    else:
+        trim = batch_trim_lens(b_np)
+        batch = to_device(b_np, dev=dev)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+            _, v_logits = macro_net(batch, policy=False, state_only=True, trim=trim)
     v_win = torch.sigmoid(v_logits.float()).cpu().numpy()
 
     # Unpack into per-env shadow prices scaled onto micro [-1, +1.5] currency

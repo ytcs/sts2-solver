@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import sys
 from collections import Counter
+from typing import Any
 
 import numpy as np
 import torch
@@ -701,6 +702,98 @@ class MacroNet(nn.Module):
         logits = self.opt_head(torch.cat([o_o, g_o.unsqueeze(1).expand(-1, MAX_OPTIONS, -1)], -1)).squeeze(-1)
         logits = logits.masked_fill(~o_p, -1e9)
         return logits, v_logit
+
+
+def snap_trim_bucket(trim: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Snap active `(md, mr, mm)` up to one of 2 static compile-friendly buckets."""
+    md, mr, mm = trim
+    if md <= 28 and mr <= 16 and mm <= 56:
+        return (28, 16, 56)
+    return (MAX_DECK_UNIQ, MAX_RELIC_TOK, MAX_MAP_TOK)
+
+
+def pad_batch_np(b_np: dict[str, np.ndarray], target_b: int) -> dict[str, np.ndarray]:
+    """Pad a numpy run batch to fixed batch size `target_b` by repeating row 0 (for static-shape torch.compile)."""
+    n = b_np["glob"].shape[0]
+    if n == target_b:
+        return b_np
+    pad = target_b - n
+    out = {}
+    for k, v in b_np.items():
+        if pad > 0:
+            rep = np.repeat(v[:1], pad, axis=0)
+            out[k] = np.concatenate([v, rep], axis=0)
+        else:
+            out[k] = v[:target_b]
+    return out
+
+
+class StaticMacroRunner:
+    """Static-shape (`dynamic=False`) torch.compile wrapper for MacroNet.
+
+    Avoids PyTorch Inductor's 9.5-min SymPy `dynamic=True` stall on `MapDAGEncoder`'s 15-row loop
+    by compiling at most 2 static `(md, mr, mm)` trim buckets per fixed batch size (`train_b`, `pol_b`, `state_b`).
+    """
+
+    def __init__(self, net: MacroNet, compile_cuda: bool = True, train_b: int = 1024, pol_b: int = 256, state_b: int = 1024):
+        self.net = net
+        self.enabled = compile_cuda and (next(net.parameters()).device.type == "cuda")
+        self.train_b = train_b
+        self.pol_b = pol_b
+        self.state_b = state_b
+        self._train_fns: dict[tuple[int, int, int], Any] = {}
+        self._pol_fns: dict[tuple[int, int, int], Any] = {}
+        self._state_fns: dict[tuple[int, int, int], Any] = {}
+
+    def train_both(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int]):
+        if not self.enabled or bt["glob"].shape[0] != self.train_b:
+            return self.net(bt, policy=True, both=True, trim=trim)
+        bk = snap_trim_bucket(trim)
+        fn = self._train_fns.get(bk)
+        if fn is None:
+            fn = torch.compile(lambda b, _bk=bk: self.net(b, policy=True, both=True, trim=_bk), dynamic=False)
+            self._train_fns[bk] = fn
+        return fn(bt)
+
+    def eval_policy(self, b_np: dict[str, np.ndarray], dev=DEV, amp: bool = True):
+        n = b_np["glob"].shape[0]
+        trim = batch_trim_lens(b_np)
+        if not self.enabled or n > self.pol_b:
+            bt = to_device(b_np, dev=dev)
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
+                return self.net(bt, policy=True, trim=trim)
+        bk = snap_trim_bucket(trim)
+        fn = self._pol_fns.get(bk)
+        if fn is None:
+            fn = torch.compile(lambda b, _bk=bk: self.net(b, policy=True, trim=_bk), dynamic=False)
+            self._pol_fns[bk] = fn
+        bt = to_device(pad_batch_np(b_np, self.pol_b), dev=dev)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
+            lg, vl = fn(bt)
+        return lg[:n], vl[:n]
+
+    def eval_state(self, b_np: dict[str, np.ndarray], dev=DEV, amp: bool = True) -> torch.Tensor:
+        n = b_np["glob"].shape[0]
+        trim = batch_trim_lens(b_np)
+        if not self.enabled:
+            bt = to_device(b_np, dev=dev)
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
+                _, vl = self.net(bt, policy=False, state_only=True, trim=trim)
+            return vl
+        bk = snap_trim_bucket(trim)
+        fn = self._state_fns.get(bk)
+        if fn is None:
+            fn = torch.compile(lambda b, _bk=bk: self.net(b, policy=False, state_only=True, trim=_bk), dynamic=False)
+            self._state_fns[bk] = fn
+        outs = []
+        for s0 in range(0, n, self.state_b):
+            take = min(self.state_b, n - s0)
+            sub_np = {k: v[s0:s0 + take] for k, v in b_np.items()}
+            bt = to_device(pad_batch_np(sub_np, self.state_b), dev=dev)
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
+                _, vl = fn(bt)
+            outs.append(vl[:take])
+        return torch.cat(outs, dim=0) if len(outs) > 1 else outs[0]
 
 
 def to_device(batch_np: dict[str, np.ndarray], dev=DEV) -> dict[str, torch.Tensor]:
