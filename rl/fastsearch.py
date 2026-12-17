@@ -96,7 +96,7 @@ def _pack_goals(goals_t):
 def _unpack_goals(g_flat, n_sr):
     k0 = heads.HP_KNOTS
     k1 = k0 + heads.N_GLOBAL_W
-    k2 = k1 + C["OBS_POTIONS"]
+    k2 = k1 + C["MAX_POTIONS"]
     return {
         "hp_knots": g_flat[:, :k0],
         "global_w": g_flat[:, k0:k1],
