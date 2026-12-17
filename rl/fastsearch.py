@@ -85,12 +85,32 @@ def _sample(pr, u):
     return torch.where(u < 0, pr.argmax(1), drawn)
 
 
+def _pack_goals(goals_t):
+    B = goals_t["hp_knots"].shape[0]
+    return torch.cat([
+        goals_t["hp_knots"], goals_t["global_w"], goals_t["pot_keep"],
+        goals_t["relic_goals"].reshape(B, -1),
+    ], dim=1).contiguous()
+
+
+def _unpack_goals(g_flat, n_sr):
+    k0 = heads.HP_KNOTS
+    k1 = k0 + heads.N_GLOBAL_W
+    k2 = k1 + C["OBS_POTIONS"]
+    return {
+        "hp_knots": g_flat[:, :k0],
+        "global_w": g_flat[:, k0:k1],
+        "pot_keep": g_flat[:, k1:k2],
+        "relic_goals": g_flat[:, k2:k2 + 2 * n_sr].view(-1, n_sr, 2),
+    }
+
+
 class GraphFn:
     """CUDA graphs of fn per padded batch size. With `full` (the same network evaluated on every row as a decision row) fn also takes a fixed-size
     list of decision rows (-1 = padding, a quarter of the batch); a batch with more decision rows replays `full`."""
 
-    def __init__(self, fn, with_mask, pool, with_u=False, full=None):
-        self.fn, self.buckets, self.with_mask, self.pool, self.with_u = fn, BUCKETS, with_mask, pool, with_u
+    def __init__(self, fn, with_mask, pool, with_u=False, full=None, g_dim=0):
+        self.fn, self.buckets, self.with_mask, self.pool, self.with_u, self.g_dim = fn, BUCKETS, with_mask, pool, with_u, g_dim
         self.full = full
         self.graphs = {}
 
@@ -105,8 +125,9 @@ class GraphFn:
             # padded rows need a legal action (no NaN softmax)
             smask[:, 0] = 1
         su = torch.full((B,), 0.5, device=DEV) if self.with_u else None
+        sg = torch.zeros(B, self.g_dim, device=DEV) if self.g_dim > 0 else None
         srows = torch.full((self.cap(B),), -1, dtype=torch.long, device=DEV) if self.full is not None else None
-        args = (sobs, smask) + ((su,) if self.with_u else ()) + ((srows,) if srows is not None else ())
+        args = (sobs, smask) + ((su,) if self.with_u else ()) + ((sg,) if sg is not None else ()) + ((srows,) if srows is not None else ())
         st = torch.cuda.Stream()
         st.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(st), torch.no_grad():
@@ -116,7 +137,7 @@ class GraphFn:
         g = torch.cuda.CUDAGraph()
         with torch.no_grad(), torch.cuda.graph(g, pool=self.pool):
             out = self.fn(*args)
-        self.graphs[B] = (g, sobs, smask, su, srows, out)
+        self.graphs[B] = (g, sobs, smask, su, sg, srows, out)
 
     def rows_plan(self, dec):
         """Per planned batch: its decision rows padded with -1 to the cap, or None (more than the cap: `full` replays it)."""
@@ -134,21 +155,22 @@ class GraphFn:
         return out
 
     @torch.no_grad()
-    def __call__(self, obs, mask, idx=None, u=None, rows=None):
+    def __call__(self, obs, mask, idx=None, u=None, rows=None, g_in=None):
         n = len(obs) if idx is None else len(idx)
         outs = []
         a = 0
         for k, (m, B) in enumerate(self.plan(n)):
             if self.full is not None and (rows is None or rows[k] is None):
                 if idx is None:
-                    outs.append(self.full(obs[a:a + m], None if mask is None else mask[a:a + m], u=None if u is None else u[a:a + m]))
+                    outs.append(self.full(obs[a:a + m], None if mask is None else mask[a:a + m],
+                                          u=None if u is None else u[a:a + m], g_in=None if g_in is None else g_in[a:a + m]))
                 else:
-                    outs.append(self.full(obs, mask, idx[a:a + m], u=u))
+                    outs.append(self.full(obs, mask, idx[a:a + m], u=u, g_in=g_in))
                 a += m
                 continue
             if B not in self.graphs:
                 self._capture(B)
-            g, sobs, smask, su, srows, out = self.graphs[B]
+            g, sobs, smask, su, sg, srows, out = self.graphs[B]
             sel = slice(a, a + m) if idx is None else idx[a:a + m]
             if idx is None:
                 sobs[:m].copy_(obs[sel])
@@ -156,12 +178,16 @@ class GraphFn:
                     smask[:m].copy_(mask[sel])
                 if su is not None:
                     su[:m].copy_(u[sel])
+                if sg is not None:
+                    sg[:m].copy_(g_in[sel])
             else:
                 torch.index_select(obs, 0, sel, out=sobs[:m])
                 if smask is not None:
                     torch.index_select(mask, 0, sel, out=smask[:m])
                 if su is not None:
                     torch.index_select(u, 0, sel, out=su[:m])
+                if sg is not None:
+                    torch.index_select(g_in, 0, sel, out=sg[:m])
             if srows is not None:
                 srows.copy_(rows[k])
             g.replay()
@@ -187,7 +213,7 @@ class GraphFn:
 
 
 class HostBuffers:
-    PINNED = ("obs", "pol_mask", "pol_u", "pol_out", "val_out", "ix")
+    PINNED = ("obs", "pol_mask", "pol_u", "pol_scen", "val_scen", "pol_out", "val_out", "ix")
 
     def __init__(self, pin):
         self.pin = pin
@@ -291,45 +317,85 @@ class FastSearch:
                     fn._capture(B)
         torch.cuda.synchronize()
 
-    def _pol_graph(self, net):
-        key = ("pol", id(net))
+    def _pol_graph(self, net, g_dim=0):
+        use_g = g_dim > 0 and getattr(net, "entity_goals", False)
+        key = ("pol", id(net), g_dim if use_g else 0)
         if key not in self._graphs:
             M, amp = self.M, self.amp
+            n_sr = getattr(net, "n_sr", len(sts2.SETUP_RELICS))
 
-            def logits(o, m, rows=None):
-                shp = dict(has_dec=True) if rows is None else dict(rows=rows.clamp(min=0), rows_w=(rows >= 0).float())
-                return net(o, m, value=False, E=GRAPH_E, L=64, **shp)[0]
-            if self.compile:
-                logits = torch.compile(logits, dynamic=True)
+            if use_g:
+                def logits(o, m, g_in, rows=None):
+                    shp = dict(has_dec=True) if rows is None else dict(rows=rows.clamp(min=0), rows_w=(rows >= 0).float())
+                    return net(o, m, value=False, goals=_unpack_goals(g_in, n_sr), E=GRAPH_E, L=64, **shp)[0]
+                if self.compile:
+                    logits = torch.compile(logits, dynamic=True)
 
-            def fn(o, m, u, rows=None):
-                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
-                    lg = logits(o, m, rows)
-                pr = torch.softmax(lg.float(), 1)
-                act = _sample(pr, u)
-                tp, ti = pr.topk(M, 1)
-                return torch.cat([ti.float(), tp, act.float().unsqueeze(1)], 1)
-            self._graphs[key] = GraphFn(fn, True, self._pool, with_u=True, full=GraphFn(fn, True, self._pool, with_u=True))
+                def fn(o, m, u, g_in, rows=None):
+                    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                        lg = logits(o, m, g_in, rows)
+                    pr = torch.softmax(lg.float(), 1)
+                    act = _sample(pr, u)
+                    tp, ti = pr.topk(M, 1)
+                    return torch.cat([ti.float(), tp, act.float().unsqueeze(1)], 1)
+                self._graphs[key] = GraphFn(fn, True, self._pool, with_u=True, g_dim=g_dim,
+                                            full=GraphFn(fn, True, self._pool, with_u=True, g_dim=g_dim))
+            else:
+                def logits(o, m, rows=None):
+                    shp = dict(has_dec=True) if rows is None else dict(rows=rows.clamp(min=0), rows_w=(rows >= 0).float())
+                    return net(o, m, value=False, E=GRAPH_E, L=64, **shp)[0]
+                if self.compile:
+                    logits = torch.compile(logits, dynamic=True)
+
+                def fn(o, m, u, rows=None):
+                    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                        lg = logits(o, m, rows)
+                    pr = torch.softmax(lg.float(), 1)
+                    act = _sample(pr, u)
+                    tp, ti = pr.topk(M, 1)
+                    return torch.cat([ti.float(), tp, act.float().unsqueeze(1)], 1)
+                self._graphs[key] = GraphFn(fn, True, self._pool, with_u=True, full=GraphFn(fn, True, self._pool, with_u=True))
         return self._graphs[key]
 
-    def _val_graph(self):
-        key = ("val",)
+    def _val_graph(self, g_dim=0, leaf_extra=False):
+        use_g = g_dim > 0 and getattr(self.net, "entity_goals", False)
+        le = bool(leaf_extra and use_g and self.dist)
+        key = ("val", g_dim if use_g else 0, le)
         if key not in self._graphs:
             net, amp = self.net, self.amp
+            n_sr = getattr(net, "n_sr", len(sts2.SETUP_RELICS))
 
-            def val(o, rows=None):
-                shp = dict(has_dec=True) if rows is None else dict(rows=rows.clamp(min=0), rows_w=(rows >= 0).float())
-                if self.dist:
-                    return torch.softmax(net.heads_out(o, E=GRAPH_E, L=64, **shp), 1)
-                return net(o, None, policy=False, E=GRAPH_E, L=64, **shp)[1].float()
-            if self.compile:
-                val = torch.compile(val, dynamic=True)
+            if use_g:
+                def val(o, g_in, rows=None):
+                    shp = dict(has_dec=True) if rows is None else dict(rows=rows.clamp(min=0), rows_w=(rows >= 0).float())
+                    gs = _unpack_goals(g_in, n_sr)
+                    if le:
+                        return net.leaf_out(o, goals=gs, E=GRAPH_E, L=64, **shp)
+                    if self.dist:
+                        return torch.softmax(net.heads_out(o, goals=gs, E=GRAPH_E, L=64, **shp), 1)
+                    return net(o, None, policy=False, goals=gs, E=GRAPH_E, L=64, **shp)[1].float()
+                if self.compile:
+                    val = torch.compile(val, dynamic=True)
 
-            def fn(o, m, rows=None):
-                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
-                    v = val(o, rows)
-                return v.float() if self.dist else v.unsqueeze(1)
-            self._graphs[key] = GraphFn(fn, False, self._pool, full=GraphFn(fn, False, self._pool))
+                def fn(o, m, g_in, rows=None):
+                    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                        v = val(o, g_in, rows)
+                    return v.float() if (self.dist or le) else v.unsqueeze(1)
+                self._graphs[key] = GraphFn(fn, False, self._pool, g_dim=g_dim, full=GraphFn(fn, False, self._pool, g_dim=g_dim))
+            else:
+                def val(o, rows=None):
+                    shp = dict(has_dec=True) if rows is None else dict(rows=rows.clamp(min=0), rows_w=(rows >= 0).float())
+                    if self.dist:
+                        return torch.softmax(net.heads_out(o, E=GRAPH_E, L=64, **shp), 1)
+                    return net(o, None, policy=False, E=GRAPH_E, L=64, **shp)[1].float()
+                if self.compile:
+                    val = torch.compile(val, dynamic=True)
+
+                def fn(o, m, rows=None):
+                    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                        v = val(o, rows)
+                    return v.float() if self.dist else v.unsqueeze(1)
+                self._graphs[key] = GraphFn(fn, False, self._pool, full=GraphFn(fn, False, self._pool))
         return self._graphs[key]
 
     def _upload(self, G, n_pol, n_val, plans):
@@ -358,8 +424,10 @@ class FastSearch:
         return up[:4], rows
 
     @torch.no_grad()
-    def _evaluate_graphs(self, G, n_pol, n_val):
+    def _evaluate_graphs(self, G, n_pol, n_val, g_flat_t=None, leaf_extra=False):
         M = self.M
+        g_dim = int(g_flat_t.shape[1]) if g_flat_t is not None else 0
+        vw = (NC + 1) if leaf_extra else self.val_w
         calls = []
         if n_pol:
             sim = (G["pol_kind"][:n_pol] & 1) != 0
@@ -368,30 +436,34 @@ class FastSearch:
             for use_main in ((False, True) if split else (None,)):
                 sel = np.ones(n_pol, bool) if use_main is None else (sim != use_main)
                 if sel.any():
-                    fn = self._pol_graph(self.net if (use_main or not split) else self.roll_net)
+                    fn = self._pol_graph(self.net if (use_main or not split) else self.roll_net, g_dim=g_dim)
                     calls.append((fn, sel, fn.rows_plan(dec[sel])))
         if n_val:
             s = G["shared"]
-            vfn = self._val_graph()
+            vfn = self._val_graph(g_dim=g_dim, leaf_extra=leaf_extra)
             vplan = vfn.rows_plan(G["obs"][s - n_val:s, DEC][::-1] > 0.5)
         (obs, mask, u, vrows), rows = self._upload(G, n_pol, n_val, [c[2] for c in calls] + ([vplan] if n_val else []))
+        pg_flat = g_flat_t[G["pol_scen_t"][:n_pol].to(DEV, non_blocking=True).long()] if (n_pol and g_flat_t is not None) else None
+        vg_flat = g_flat_t[G["val_scen_t"][:n_val].to(DEV, non_blocking=True).long()] if (n_val and g_flat_t is not None) else None
         if n_pol:
             res = torch.empty(n_pol, 2 * M + 1, device=DEV)
             for (fn, sel, _), r in zip(calls, rows):
+                gi = pg_flat if fn.g_dim > 0 else None
                 if sel.all():
-                    res.copy_(fn(obs, mask, u=u, rows=r))
+                    res.copy_(fn(obs, mask, u=u, rows=r, g_in=gi))
                 else:
                     idx = torch.from_numpy(np.flatnonzero(sel)).to(DEV, non_blocking=True)
-                    res[idx] = fn(obs, mask, idx, u=u, rows=r)
+                    res[idx] = fn(obs, mask, idx, u=u, rows=r, g_in=gi)
             G["pol_out_t"][:n_pol].copy_(res, non_blocking=True)
         if n_val:
-            G["val_out_t"][:n_val].copy_(vfn(vrows.flip(0), None, rows=rows[-1]).view(n_val, self.val_w), non_blocking=True)
+            gi_v = vg_flat if vfn.g_dim > 0 else None
+            G["val_out_t"][:n_val].copy_(vfn(vrows.flip(0), None, rows=rows[-1], g_in=gi_v).view(n_val, vw), non_blocking=True)
         G["event"].record()
 
     @torch.no_grad()
-    def _evaluate(self, G, n_pol, n_val, goals_t=None, leaf_extra=False):
-        if self.use_graphs and goals_t is None and not leaf_extra:
-            return self._evaluate_graphs(G, n_pol, n_val)
+    def _evaluate(self, G, n_pol, n_val, goals_t=None, g_flat_t=None, leaf_extra=False):
+        if self.use_graphs:
+            return self._evaluate_graphs(G, n_pol, n_val, g_flat_t=g_flat_t, leaf_extra=leaf_extra)
         M = self.M
         vw = (NC + 1) if leaf_extra else self.val_w
         if n_pol:
@@ -472,8 +544,10 @@ class FastSearch:
             )
             wt = np.stack([worth_row(w, with_extra=has_extra) for w in worth])
         goals_t = None
+        g_flat_t = None
         if goals is not None and (getattr(self.net, "entity_goals", False) or getattr(self.roll_net, "entity_goals", False)):
             goals_t = {k: torch.as_tensor(v, dtype=torch.float32, device=DEV) for k, v in goals.items()}
+            g_flat_t = _pack_goals(goals_t)
         leaf_extra = bool(has_extra and goals_t is not None and self.dist and getattr(self.net, "entity_goals", False))
         run_val_w = (NC + 1) if leaf_extra else self.val_w
         track_scen = goals_t is not None
@@ -508,7 +582,7 @@ class FastSearch:
             groups.append(G)
         for G in groups:
             G["n_pol"], G["n_val"] = self._advance(G, track_scen=track_scen)
-            self._evaluate(G, G["n_pol"], G["n_val"], goals_t=goals_t, leaf_extra=leaf_extra)
+            self._evaluate(G, G["n_pol"], G["n_val"], goals_t=goals_t, g_flat_t=g_flat_t, leaf_extra=leaf_extra)
         active = list(groups)
         while active:
             for G in list(active):
@@ -519,7 +593,7 @@ class FastSearch:
                     assert G["eng"].finished()
                     active.remove(G)
                     continue
-                self._evaluate(G, G["n_pol"], G["n_val"], goals_t=goals_t, leaf_extra=leaf_extra)
+                self._evaluate(G, G["n_pol"], G["n_val"], goals_t=goals_t, g_flat_t=g_flat_t, leaf_extra=leaf_extra)
         self._runs = [(G["idx"], G["eng"]) for G in groups]
         out = np.zeros((nj, 9), np.float32)
         det = np.zeros((nj, sts2.DETAILS_COLS), np.float32)
