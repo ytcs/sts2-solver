@@ -148,7 +148,8 @@ def train(a):
             pg["lr"] = lr_now
 
         net.eval()
-        shadow_fn = (lambda c_envs: shadow_goals(net, c_envs, dev=DEV)) if a.use_shadow else None
+        s_net = ema_net if ema_net is not None else net
+        shadow_fn = (lambda c_envs: shadow_goals(s_net, c_envs, dev=DEV)) if (a.use_shadow and upd > a.shadow_warmup) else None
         step_batches = []
         b_act = np.empty((T, N), np.int64)
         b_logp = np.empty((T, N), np.float32)
@@ -321,6 +322,7 @@ def main():
     ap.add_argument("--ema", type=float, default=0.995)
     ap.add_argument("--shuffles", type=int, default=2)
     ap.add_argument("--use-shadow", action="store_true", help="derive entity goals from V_macro shadow prices before each combat")
+    ap.add_argument("--shadow-warmup", type=int, default=0, help="updates to warm up V_macro before activating shadow_goals")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--log-every", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=25)
