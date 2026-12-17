@@ -37,7 +37,9 @@ from rl.macro.sim import CHARACTERS, MacroRunEnv, RealCombatBackend  # noqa: E40
 @torch.no_grad()
 def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float = 0.0) -> list[int]:
     """Choose macro action for `envs`: pure `pi_macro` when `lookahead_w <= 0`, or zero-leak
-    1-step `log pi_macro(a|s) + lookahead_w * logit(V_macro(s_next))` hybrid lookahead."""
+    1-step `log pi_macro(a|s) + lookahead_w * logit(V_macro(s_next))` hybrid lookahead
+    (expanding deterministic `DECK_PICK` sub-screens so SHOP->REMOVE / REST->COOK / EVENT->upgrade
+    are scored on their post-pick deck rather than the un-applied sub-screen)."""
     b_np = encode_run_batch(envs)
     with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=(DEV.type == "cuda")):
         lg, _ = macro_net(to_device(b_np, dev=DEV), policy=True)
@@ -52,13 +54,38 @@ def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float =
     for pos, e in enumerate(envs):
         if len(e.options) <= 1 or e.screen == "MAP":
             continue
-        for i in range(len(e.options)):
+        # Step all options on zero-leak dummy RNG copies first; bail out if any option triggers an immediate combat
+        # (since V_macro(pre_combat) would ignore expected combat damage) or stochastic reroll/dig.
+        pos_cands: list[tuple[int, MacroRunEnv]] = []
+        skip_pos = False
+        for i, opt in enumerate(e.options):
+            if opt.kind == "REROLL" or (opt.kind == "REST_SPECIAL" and opt.payload == "DIG"):
+                skip_pos = True
+                break
             ce = copy.deepcopy(e)
             # Strict zero-leak: fresh independent dummy RNG never peeks e.rng!
             ce.rng = random.Random((e.floor * 1009 + i * 37 + len(e.deck) * 13) ^ 0x5A5A5A5A)
             ce.step(i)
+            if ce.stage == "combat" and e.screen == "EVENT":
+                skip_pos = True
+                break
+            if ce.stage == "decision" and ce.screen == "DECK_PICK" and e.screen != "DECK_PICK":
+                # Expand deterministic DECK_PICK sub-screen (excluding SKIP when real picks exist)
+                pick_idxs = [j for j, o in enumerate(ce.options) if o.kind != "SKIP"]
+                if not pick_idxs:
+                    pick_idxs = list(range(len(ce.options)))
+                for j in pick_idxs[:12]:
+                    ce2 = copy.deepcopy(ce)
+                    ce2.rng = random.Random((e.floor * 1009 + i * 37 + j * 131 + len(e.deck) * 13) ^ 0x3C3C3C3C)
+                    ce2.step(j)
+                    pos_cands.append((i, ce2))
+            else:
+                pos_cands.append((i, ce))
+        if skip_pos:
+            continue
+        for opt_i, ce in pos_cands:
             cands.append(ce)
-            owners.append((pos, i))
+            owners.append((pos, opt_i))
     if not cands:
         return acts
 
@@ -71,13 +98,17 @@ def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float =
             _, vl = macro_net(bt, policy=False, state_only=True)
         v_logits[s0:s0 + len(sub)] = vl.float().cpu().numpy()
 
-    best: dict[int, tuple[float, int]] = {}
+    # For options expanded through DECK_PICK, take max_j V_macro(s_after_pick)
+    opt_v: dict[tuple[int, int], float] = {}
     for idx_c, (pos, opt_i) in enumerate(owners):
         ce = cands[idx_c]
-        if ce.stage == "done":
-            v = 10.0 if ce.won else -10.0
-        else:
-            v = float(v_logits[idx_c])
+        v = (10.0 if ce.won else -10.0) if ce.stage == "done" else float(v_logits[idx_c])
+        key = (pos, opt_i)
+        if key not in opt_v or v > opt_v[key]:
+            opt_v[key] = v
+
+    best: dict[int, tuple[float, int]] = {}
+    for (pos, opt_i), v in opt_v.items():
         sc = float(logp[pos, opt_i]) + lookahead_w * v
         if pos not in best or sc > best[pos][0]:
             best[pos] = (sc, opt_i)
