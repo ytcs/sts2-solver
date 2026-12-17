@@ -148,8 +148,11 @@ def train(a):
             pg["lr"] = lr_now
 
         net.eval()
+        recent_win = float(np.mean(ep_wins[-500:])) if ep_wins else 0.0
+        prog_w = a.progress_coef * max(0.0, 1.0 - recent_win / max(a.progress_zero_win, 1e-6)) if a.progress_coef > 0 else 0.0
         s_net = ema_net if ema_net is not None else net
-        shadow_fn = (lambda c_envs: shadow_goals(s_net, c_envs, dev=DEV)) if (a.use_shadow and upd > a.shadow_warmup) else None
+        use_sh_now = a.use_shadow and (upd > a.shadow_warmup) and (recent_win >= 0.02 or upd > (a.updates * 2) // 3)
+        shadow_fn = (lambda c_envs: shadow_goals(s_net, c_envs, dev=DEV)) if use_sh_now else None
         step_batches = []
         b_act = np.empty((T, N), np.int64)
         b_logp = np.empty((T, N), np.float32)
@@ -174,7 +177,12 @@ def train(a):
             b_val[t] = v_p.cpu().numpy()
 
             rew, done, info = vec.step(act_np.astype(np.int32), shadow_fn=shadow_fn)
-            b_rew[t] = rew
+            if prog_w > 0.0:
+                prog_score = np.minimum(1.0, (info["done_floors"] / 52.0 + 0.15 * info["done_acts"]) / 1.30)
+                shaped = np.where((done > 0) & (rew < 0.5), prog_w * prog_score, rew)
+                b_rew[t] = shaped
+            else:
+                b_rew[t] = rew
             b_done[t] = done.astype(np.float32)
             ep_wins.extend(info["wins"])
             ep_floors.extend(info["floors"])
@@ -275,7 +283,7 @@ def train(a):
             w_m = float(np.mean(ep_wins[-400:])) if ep_wins else 0.0
             f_m = float(np.mean(ep_floors[-400:])) if ep_floors else 0.0
             print(f"upd {upd}/{a.updates} steps {total_steps:,} ({B_tot / max(dt, 1e-6):,.0f}/s, {dt:.1f}s) | "
-                  f"runs={len(ep_wins)} win={w_m:.3f} floor={f_m:.1f} v={st[5]:.3f} | "
+                  f"runs={len(ep_wins)} win={w_m:.3f} floor={f_m:.1f} pw={prog_w:.2f} v={st[5]:.3f} | "
                   f"pg={st[0]:+.4f} vf={st[1]:.4f} ent={st[2]:.3f} kl={st[3]:.4f} clip={st[4]:.2f} lr={lr_now:.2e}", flush=True)
 
         if a.eval_every > 0 and (upd % a.eval_every == 0 or upd == a.updates):
@@ -323,6 +331,8 @@ def main():
     ap.add_argument("--shuffles", type=int, default=2)
     ap.add_argument("--use-shadow", action="store_true", help="derive entity goals from V_macro shadow prices before each combat")
     ap.add_argument("--shadow-warmup", type=int, default=0, help="updates to warm up V_macro before activating shadow_goals")
+    ap.add_argument("--progress-coef", type=float, default=0.40, help="cold-start floor/act progress weight (anneals to 0 as win_rate rises)")
+    ap.add_argument("--progress-zero-win", type=float, default=0.25, help="win rate at which progress_coef reaches 0.0 (pure P(win) thereafter)")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--log-every", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=25)
