@@ -41,7 +41,7 @@ def hl_gauss(cls: torch.Tensor, sigma: float = 0.75) -> torch.Tensor:
 
 
 def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
-    all_obs, all_cls, all_res, all_p_root, all_p_kept, all_sr, all_fid = [], [], [], [], [], [], []
+    all_obs, all_cls, all_res, all_p_root, all_p_kept, all_sr, all_fid, all_kind = [], [], [], [], [], [], [], []
     all_goals = {k: [] for k in ("hp_knots", "global_w", "pot_keep", "relic_goals")}
     has_goals = True
     n_sr = len(sts2.SETUP_RELICS)
@@ -79,6 +79,7 @@ def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
         sr_end = det[:, 16:16 + n_sr].astype(np.float32)
         fids = np.arange(fid_off, fid_off + len(sub_scens), dtype=np.int64)
         fid_off += len(sub_scens)
+        kinds = np.array([2 if "BOSS" in sc["encounter"] else (1 if "ELITE" in sc["encounter"] else 0) for sc in sub_scens], dtype=np.int8)
 
         starts = sts2.FightStarts(sub_scens)
         for s in range(shuffles):
@@ -90,6 +91,7 @@ def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
             all_p_kept.append(p_kept)
             all_sr.append(sr_end)
             all_fid.append(fids)
+            all_kind.append(kinds)
             if all(k in z.files for k in all_goals):
                 for k in all_goals:
                     all_goals[k].append(z[k][keep].astype(np.float32))
@@ -103,12 +105,13 @@ def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
     p_kept = np.concatenate(all_p_kept, axis=0)
     sr_end = np.concatenate(all_sr, axis=0)
     fid = np.concatenate(all_fid, axis=0)
+    kind = np.concatenate(all_kind, axis=0)
     goals = {k: np.concatenate(v, axis=0) for k, v in all_goals.items()} if has_goals else None
-    return obs, cls, g_res, p_root, p_kept, sr_end, goals, fid
+    return obs, cls, g_res, p_root, p_kept, sr_end, goals, fid, kind
 
 
 @torch.no_grad()
-def eval_metrics(net, obs, cls, goals, idx, mb=1024, amp=False):
+def eval_metrics(net, obs, cls, goals, idx, kind=None, mb=1024, amp=False):
     net.eval()
     is_eg = isinstance(net, EntityTransformer) and net.entity_goals
     p_win = np.empty(len(idx), np.float32)
@@ -136,8 +139,15 @@ def eval_metrics(net, obs, cls, goals, idx, mb=1024, amp=False):
             dec_bias.append(abs(float(p_win[sl].mean() - y[sl].mean())))
     if not dec_bias:
         dec_bias = [abs(float(p_win.mean() - y.mean()))]
+    by_k = {}
+    if kind is not None:
+        ki = kind[idx]
+        for kv, kn in ((0, "hall"), (1, "elite"), (2, "boss")):
+            sel = (ki == kv)
+            if sel.any():
+                by_k[kn] = (float(p_win[sel].mean()), float(y[sel].mean()), int(sel.sum()))
     return dict(nll=nll_sum / max(len(idx), 1), brier=brier, dec_mean=float(np.mean(dec_bias)), dec_max=float(np.max(dec_bias)),
-                pred_win=float(p_win.mean()), true_win=float(y.mean()))
+                pred_win=float(p_win.mean()), true_win=float(y.mean()), by_k=by_k)
 
 
 def main():
@@ -150,6 +160,8 @@ def main():
     ap.add_argument("--mb", type=int, default=512)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--heads-only", action="store_true", help="freeze transformer backbone and tune only prediction heads")
+    ap.add_argument("--boss-weight", type=float, default=2.5, help="loss weight multiplier for Boss fights")
+    ap.add_argument("--elite-weight", type=float, default=1.5, help="loss weight multiplier for Elite fights")
     ap.add_argument("--holdout", type=float, default=0.15)
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
@@ -162,8 +174,10 @@ def main():
     is_eg = isinstance(net, EntityTransformer) and net.entity_goals
 
     t0 = time.time()
-    obs, cls, g_res, p_root, p_kept, sr_end, goals, fid = load_dataset(a.combats, shuffles=a.shuffles, seed=a.seed)
+    obs, cls, g_res, p_root, p_kept, sr_end, goals, fid, kind = load_dataset(a.combats, shuffles=a.shuffles, seed=a.seed)
     N = len(obs)
+    row_w = np.where(kind == 2, a.boss_weight, np.where(kind == 1, a.elite_weight, 1.0)).astype(np.float32)
+    row_w /= row_w.mean()
     n_base = int(fid.max()) + 1
     perm_base = rng.permutation(n_base)
     n_hold = max(1, int(n_base * a.holdout))
@@ -172,10 +186,13 @@ def main():
     hold_idx = np.flatnonzero(is_hold)
     tr_idx = np.flatnonzero(~is_hold)
 
-    before = eval_metrics(net, obs, cls, goals, hold_idx, mb=a.mb, amp=a.amp)
+    def _fmt_k(m):
+        return " ".join(f"{k}={p:.2f}/{t:.2f}(n={n})" for k, (p, t, n) in m.get("by_k", {}).items())
+
+    before = eval_metrics(net, obs, cls, goals, hold_idx, kind=kind, mb=a.mb, amp=a.amp)
     print(f"Calibrate {a.init} on {N:,} rows ({n_base:,} fights x {a.shuffles} shuf, load {time.time()-t0:.1f}s)", flush=True)
     print(f"  before: nll={before['nll']:.4f} brier={before['brier']:.4f} dec_bias={before['dec_mean']:.3f}(max {before['dec_max']:.3f}) "
-          f"pred_win={before['pred_win']:.3f} true_win={before['true_win']:.3f}", flush=True)
+          f"pred_win={before['pred_win']:.3f} true_win={before['true_win']:.3f} | {_fmt_k(before)}", flush=True)
 
     head_names = ("outcome", "res_head", "pot_keep_head", "relic_hit_head")
     if a.heads_only:
@@ -211,7 +228,8 @@ def main():
                 else:
                     ol = net.heads_out(ot)
                     rn = pkl = srl = None
-            loss = -(hl_gauss(ct) * F.log_softmax(ol.float(), 1)).sum(1).mean()
+            wt = torch.from_numpy(row_w[ib]).to(DEV)
+            loss = (-(hl_gauss(ct) * F.log_softmax(ol.float(), 1)).sum(1) * wt).mean()
             if rn is not None:
                 loss = loss + 0.25 * F.huber_loss(rn.float(), rt, delta=1.0)
             if pkl is not None:
@@ -236,15 +254,15 @@ def main():
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
 
-        m_ep = eval_metrics(net, obs, cls, goals, hold_idx, mb=a.mb, amp=a.amp)
+        m_ep = eval_metrics(net, obs, cls, goals, hold_idx, kind=kind, mb=a.mb, amp=a.amp)
         if m_ep["nll"] < best_nll:
             best_nll = m_ep["nll"]
             best_sd = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
 
     net.load_state_dict(best_sd)
-    after = eval_metrics(net, obs, cls, goals, hold_idx, mb=a.mb, amp=a.amp)
+    after = eval_metrics(net, obs, cls, goals, hold_idx, kind=kind, mb=a.mb, amp=a.amp)
     print(f"  after : nll={after['nll']:.4f} brier={after['brier']:.4f} dec_bias={after['dec_mean']:.3f}(max {after['dec_max']:.3f}) "
-          f"pred_win={after['pred_win']:.3f} true_win={after['true_win']:.3f}", flush=True)
+          f"pred_win={after['pred_win']:.3f} true_win={after['true_win']:.3f} | {_fmt_k(after)}", flush=True)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     torch.save({"net": best_sd, "args": ck.get("args", {}), "calibrated": vars(a)}, a.out)
     print(f"-> {a.out}", flush=True)
