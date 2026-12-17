@@ -353,13 +353,15 @@ impl From<ScenarioError> for EnvError {
 
 const WORKER_STACK: usize = 32 << 20;
 
+static ENV_POOL: std::sync::OnceLock<Result<rayon::ThreadPool, String>> = std::sync::OnceLock::new();
+
 pub struct BatchEnv {
     slots: Vec<Slot>,
     source: Box<dyn ScenarioSource>,
     reward_cfg: RewardConfig,
     max_steps: u32,
     base_seed: u64,
-    pool: rayon::ThreadPool,
+    pool: &'static rayon::ThreadPool,
 }
 
 pub struct StepOut<'a> {
@@ -466,11 +468,16 @@ fn step_one(
 impl BatchEnv {
     pub fn try_new(n: usize, source: Box<dyn ScenarioSource>, reward_cfg: RewardConfig, max_steps: u32, base_seed: u64) -> Result<BatchEnv, EnvError> {
         source.validate()?;
-        let pool = rayon::ThreadPoolBuilder::new()
-            .stack_size(WORKER_STACK)
-            .thread_name(|i| format!("sts2-env-{i}"))
-            .build()
-            .map_err(|e| EnvError::Pool(e.to_string()))?;
+        let pool = ENV_POOL
+            .get_or_init(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .stack_size(WORKER_STACK)
+                    .thread_name(|i| format!("sts2-env-{i}"))
+                    .build()
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| EnvError::Pool(e.clone()))?;
         let slots: Result<Vec<Slot>, ScenarioError> = pool.install(|| {
             (0..n)
                 .into_par_iter()

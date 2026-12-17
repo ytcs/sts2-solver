@@ -2072,6 +2072,25 @@ impl Block {
     }
 }
 
+static SEARCH_POOLS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, &'static rayon::ThreadPool>>> = std::sync::OnceLock::new();
+
+fn shared_search_pool(threads: usize) -> Result<&'static rayon::ThreadPool, EnvError> {
+    let n = threads.max(1);
+    let mut map = SEARCH_POOLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap();
+    if let Some(&p) = map.get(&n) {
+        return Ok(p);
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .stack_size(WORKER_STACK)
+        .thread_name(|i| format!("sts2-search-{i}"))
+        .build()
+        .map_err(|e| EnvError::Pool(e.to_string()))?;
+    let leaked: &'static rayon::ThreadPool = Box::leak(Box::new(pool));
+    map.insert(n, leaked);
+    Ok(leaked)
+}
+
 pub struct SearchEngine {
     cfg: SearchCfg,
     scen: Vec<(Scenario, ScenarioExtras)>,
@@ -2083,7 +2102,7 @@ pub struct SearchEngine {
     logs: Vec<Vec<MoveRec>>,
     record: bool,
     next_job: usize,
-    pool: rayon::ThreadPool,
+    pool: &'static rayon::ThreadPool,
     started: bool,
 }
 
@@ -2102,12 +2121,7 @@ impl SearchEngine {
         for (s, _) in &scen {
             s.validate()?;
         }
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads.max(1))
-            .stack_size(WORKER_STACK)
-            .thread_name(|i| format!("sts2-search-{i}"))
-            .build()
-            .map_err(|e| EnvError::Pool(e.to_string()))?;
+        let pool = shared_search_pool(threads)?;
         let n = n_roots.min(jobs.len()).max(1);
         let blocks: Result<Vec<Block>, EnvError> = pool.install(|| (0..n).into_par_iter().map(|_| Block::new(&scen[0].0, &scen[0].1, &cfg)).collect());
         let results = vec![JobResult::default(); jobs.len()];
