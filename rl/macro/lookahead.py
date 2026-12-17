@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import os
 import random
 import sys
@@ -50,6 +51,16 @@ from rl.macro.sim import (  # noqa: E402
 
 CENTERS = np.array(H.CENTERS0, dtype=np.float32)
 ACT_HALLWAYS = {act: P.pool(act, "regular")[:2] for act in P.ACTS}
+NEXT_ACT_BOSS = {
+    "Overgrowth": P.pool("Hive", "boss")[0],
+    "Underdocks": P.pool("Hive", "boss")[0],
+    "Hive": P.pool("Glory", "boss")[0],
+    "Glory": P.pool("Glory", "boss")[0],
+}
+CURSE_IDS = frozenset({
+    "ASCENDERS_BANE", "INJURY", "CLUMSY", "DOUBT", "REGRET", "SHAME",
+    "DECAY", "WRITHE", "PARASITE", "NORMALITY", "PAIN", "GUILTY",
+})
 CNAMES = sts2.names()["card"]
 R_SR = len(SETUP_RELICS)
 PERIODS = np.array([p for _, p in SETUP_RELICS], np.int32)
@@ -138,6 +149,8 @@ class LookaheadMacro:
         return p_win, e_hp
 
     def score_states(self, envs: list[MacroRunEnv]) -> np.ndarray:
+        """Multi-floor survival valuation separating permanent deck/relic power (x remaining fights)
+        from temporary current-HP survival (concave curve, flat above 75% HP, steep below 50%)."""
         if not envs:
             return np.zeros(0, np.float32)
         scens = []
@@ -147,40 +160,62 @@ class LookaheadMacro:
             rems = e.remaining_elites()
             elite = rems[0] if rems else boss
             hall = ACT_HALLWAYS[e.act_name][0]
-            hp_deck = int(max(e.hp, 0.85 * e.max_hp))
-            scens.append(make_scenario(e, boss, hp=e.hp))
-            scens.append(make_scenario(e, boss, hp=hp_deck))
-            scens.append(make_scenario(e, elite, hp=e.hp))
-            scens.append(make_scenario(e, hall, hp=e.hp))
+            next_b = e.bosses[1] if (e.act == 2 and len(e.bosses) > 1 and e.boss_phase == 0) else NEXT_ACT_BOSS[e.act_name]
+            hp_ref = max(1, int(round(0.85 * e.max_hp)))
+            # 4 fixed-HP permanent deck-power probes (independent of temporary HP!)
+            scens.append(make_scenario(e, boss, hp=hp_ref))
+            scens.append(make_scenario(e, elite, hp=hp_ref))
+            scens.append(make_scenario(e, hall, hp=hp_ref))
+            scens.append(make_scenario(e, next_b, hp=hp_ref))
+            # 1 immediate survival probe at actual current HP
+            floors_to_boss = max(1, e.map["rows"] - 1 - e.row)
+            imm_enc = boss if floors_to_boss <= 3 else elite
+            scens.append(make_scenario(e, imm_enc, hp=e.hp))
         p_win, e_hp = self.eval_scenarios(scens)
-        p_win = p_win.reshape(n, 4)
-        e_hp = e_hp.reshape(n, 4)
+        p_win = p_win.reshape(n, 5)
+        e_hp = e_hp.reshape(n, 5)
         out = np.zeros(n, np.float32)
         for i, e in enumerate(envs):
             if e.stage == "done":
-                out[i] = 10.0 if e.won else -10.0
+                out[i] = 100.0 if e.won else -100.0
                 continue
             mhp = max(1.0, float(e.max_hp))
+            hp_ref = max(1.0, round(0.85 * e.max_hp))
             hp_frac = e.hp / mhp
+            floors_left_run = max(3.0, 50.0 - e.floor)
+            # Effective remaining fight multiplier for permanent deck/relic/upgrade gains
+            k_eff = float(np.clip(floors_left_run / 4.0, 3.0, 12.0))
+
+            loss_b = max(0.0, (hp_ref - e_hp[i, 0]) / mhp)
+            loss_e = max(0.0, (hp_ref - e_hp[i, 1]) / mhp)
+            loss_h = max(0.0, (hp_ref - e_hp[i, 2]) / mhp)
+            deck_v = (
+                0.40 * (p_win[i, 0] + 0.45 * math.log(float(p_win[i, 0]) + 0.08) - 0.55 * loss_b)
+                + 0.25 * (p_win[i, 1] + 0.35 * math.log(float(p_win[i, 1]) + 0.08) - 0.65 * loss_e)
+                + 0.20 * (p_win[i, 2] + 0.25 * math.log(float(p_win[i, 2]) + 0.08) - 0.90 * loss_h)
+                + 0.15 * (p_win[i, 3] + 0.35 * math.log(float(p_win[i, 3]) + 0.08))
+            ) * k_eff
+
+            # Temporary HP survival curve: nearly flat above 75% HP, steep below 58% HP
             floors_to_boss = max(1, e.map["rows"] - 1 - e.row)
-            v_boss_cur = p_win[i, 0] + 0.40 * (e_hp[i, 0] / mhp)
-            v_boss_deck = p_win[i, 1] + 0.40 * (e_hp[i, 1] / mhp)
-            v_elite = p_win[i, 2] + 0.40 * (e_hp[i, 2] / mhp)
-            v_hall = p_win[i, 3] + 0.40 * (e_hp[i, 3] / mhp)
-            w_cur = 0.50 if floors_to_boss <= 4 else 0.25
-            w_deck = 0.55 if floors_to_boss > 4 else 0.35
-            ev_comb_pen = -0.15 if e.stage == "combat" else 0.0
-            bloat_pen = -0.008 * max(0, len(e.deck) - 18)
+            imm_w = 1.8 if floors_to_boss <= 3 else 0.90
+            hp_shortfall = max(0.0, 0.80 - hp_frac)
+            hp_term = -5.0 * (hp_shortfall ** 1.75) + 0.35 * hp_frac + imm_w * math.log(float(p_win[i, 4]) + 0.12)
+
+            ev_comb_pen = -0.50 if e.stage == "combat" else 0.0
+            n_basics = sum(1 for c in e.deck if c.cid.startswith(("STRIKE_", "DEFEND_")) and c.upgrade == 0)
+            n_curses = sum(1 for c in e.deck if c.cid in CURSE_IDS)
             res = (
-                0.00055 * e.gold
-                + 0.004 * e.max_hp
-                + 0.25 * hp_frac
-                + 0.055 * len(e.potions)
-                + 0.045 * len(e.relics)
+                0.0014 * e.gold
+                + 0.018 * e.max_hp
+                + 0.25 * len(e.potions)
+                + 0.24 * len(e.relics)
+                - 0.12 * n_basics
+                - 0.28 * n_curses
+                - 0.030 * max(0, len(e.deck) - 18)
                 + ev_comb_pen
-                + bloat_pen
             )
-            out[i] = w_cur * v_boss_cur + w_deck * v_boss_deck + 0.35 * v_elite + 0.35 * v_hall + res
+            out[i] = deck_v + hp_term + res
         return out
 
     def pick_map_batch(self, m_envs: list[MacroRunEnv]) -> list[int]:
@@ -205,12 +240,12 @@ class LookaheadMacro:
                     rt = rmap["rtype"][(r, c)]
                     dist = r - e.row
                     if rt == "R":
-                        rv = 0.72 if (hp_frac < 0.65 and dist <= 4) else 0.45
+                        rv = 0.80 if (hp_frac < 0.65 and dist <= 4) else 0.50
                     elif rt == "E":
                         if dist <= 3:
-                            rv = 0.62 if elite_pw > 0.88 else (0.10 if elite_pw > 0.72 else -0.85)
+                            rv = 0.62 if (elite_pw > 0.90 and hp_frac > 0.65) else (0.05 if (elite_pw > 0.78 and hp_frac > 0.55) else -1.10)
                         else:
-                            rv = 0.45 if elite_pw > 0.78 else 0.05
+                            rv = 0.45 if (elite_pw > 0.82 and hp_frac > 0.60) else -0.10
                     elif rt == "S":
                         rv = 0.50 if e.gold >= 200 else (0.25 if e.gold >= 100 else -0.05)
                     elif rt == "T":
@@ -231,11 +266,15 @@ class LookaheadMacro:
         return acts
 
     def choose_batch(self, envs: list[MacroRunEnv]) -> list[int]:
-        """Choose macro action index for every decision-stage env in `envs` (strictly zero-RNG-leak)."""
+        """Choose macro action index for every decision-stage env in `envs` (strictly zero-RNG-leak).
+        Expands DECK_PICK sub-choices (e.g. REST Smith / SHOP Remove) over unique card types so
+        Smith/Remove are valued at their TRUE best target card."""
         acts = [0] * len(envs)
         map_idx, map_envs = [], []
         batch_cands: list[MacroRunEnv] = []
-        slices: list[tuple[int, int, int]] = []
+        # Map each candidate back to (env_pos, top_action_idx) so max over expanded sub-picks yields best top action!
+        cand_owner: list[tuple[int, int]] = []
+        active_env_pos: set[int] = set()
         for idx, e in enumerate(envs):
             if len(e.options) <= 1:
                 acts[idx] = 0
@@ -244,28 +283,53 @@ class LookaheadMacro:
                 map_idx.append(idx)
                 map_envs.append(e)
                 continue
-            s0 = len(batch_cands)
-            for i in range(len(e.options)):
+            active_env_pos.add(idx)
+            # Deduplicate identical cards on DECK_PICK screens so we don't evaluate 5 Strikes 5 times
+            seen_deck_opt: set[tuple] = set()
+            for i, opt in enumerate(e.options):
+                if e.screen == "DECK_PICK":
+                    key = (opt.kind, opt.card_id, opt.upgrade)
+                    if key in seen_deck_opt:
+                        continue
+                    seen_deck_opt.add(key)
                 ce = copy.deepcopy(e)
                 # Strict zero-leak: fresh independent dummy RNG never touches e.rng!
                 ce.rng = random.Random((e.floor * 1009 + i * 37 + len(e.deck) * 13) ^ 0x5A5A5A5A)
                 ce.step(i)
                 if ce.stage == "decision" and ce.screen == "DECK_PICK" and len(ce.options) > 0:
-                    if ce.options[0].kind == "REMOVE":
-                        pref = [j for j, o in enumerate(ce.options) if o.card_id > 0 and CNAMES[o.card_id - 1].startswith(("STRIKE_", "DEFEND_", "ASCENDERS_"))]
-                        ce.step(pref[0] if pref else 0)
-                    else:
-                        pref = [j for j, o in enumerate(ce.options) if o.card_id > 0 and not CNAMES[o.card_id - 1].startswith(("STRIKE_", "DEFEND_"))]
-                        ce.step(pref[0] if pref else 0)
-                batch_cands.append(ce)
-            slices.append((idx, s0, len(batch_cands)))
+                    # Expand over up to 8 unique card targets for true Smith/Remove/Duplicate/Enchant value!
+                    seen_sub: set[tuple] = set()
+                    expanded = 0
+                    for j, sub_o in enumerate(ce.options):
+                        skey = (sub_o.kind, sub_o.card_id, sub_o.upgrade)
+                        if skey in seen_sub:
+                            continue
+                        seen_sub.add(skey)
+                        ce2 = copy.deepcopy(ce)
+                        ce2.rng = random.Random((e.floor * 1009 + i * 37 + j * 17) ^ 0xA5A5A5A5)
+                        ce2.step(j)
+                        batch_cands.append(ce2)
+                        cand_owner.append((idx, i))
+                        expanded += 1
+                        if expanded >= 8:
+                            break
+                    if expanded == 0:
+                        batch_cands.append(ce)
+                        cand_owner.append((idx, i))
+                else:
+                    batch_cands.append(ce)
+                    cand_owner.append((idx, i))
         if map_envs:
             for idx, a in zip(map_idx, self.pick_map_batch(map_envs)):
                 acts[idx] = a
-        if slices:
+        if batch_cands:
             sc = self.score_states(batch_cands)
-            for idx, s0, s1 in slices:
-                acts[idx] = int(np.argmax(sc[s0:s1]))
+            best_score: dict[int, float] = {}
+            for pos, (idx, top_a) in enumerate(cand_owner):
+                v = float(sc[pos])
+                if idx not in best_score or v > best_score[idx]:
+                    best_score[idx] = v
+                    acts[idx] = top_a
         return acts
 
 
