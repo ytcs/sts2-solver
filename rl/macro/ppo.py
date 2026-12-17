@@ -253,13 +253,9 @@ def train(a):
                 ent = -(lp.exp() * lp.clamp(min=-30.0)).sum(1)
                 ent_loss = (ent * ch_t).sum() / ch_sum
 
-                # Proper BCE value loss on GAE return + realized run win (both option-conditioned critic and screen-invariant V_macro(state))
+                # Unbiased BCE value loss on GAE returns (avoids right-censoring bias against long winning runs!)
                 vf_opt = F.binary_cross_entropy_with_logits(vl.float(), ret_t)
                 vf_st = F.binary_cross_entropy_with_logits(vl_state.float(), ret_t)
-                valid_w = wt_t >= 0.0
-                if valid_w.any():
-                    vf_opt = 0.5 * vf_opt + 0.5 * F.binary_cross_entropy_with_logits(vl[valid_w].float(), wt_t[valid_w])
-                    vf_st = 0.5 * vf_st + 0.5 * F.binary_cross_entropy_with_logits(vl_state[valid_w].float(), wt_t[valid_w])
                 vf_loss = 0.5 * vf_opt + 0.5 * vf_st
 
                 loss = pg_loss + a.vf_coef * vf_loss - ent_now * ent_loss
