@@ -70,11 +70,22 @@ def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float =
                 skip_pos = True
                 break
             if ce.stage == "decision" and ce.screen == "DECK_PICK" and e.screen != "DECK_PICK":
-                # Expand deterministic DECK_PICK sub-screen (excluding SKIP when real picks exist)
-                pick_idxs = [j for j, o in enumerate(ce.options) if o.kind != "SKIP"]
+                # Expand deterministic DECK_PICK sub-screen over all unique card specs (excluding SKIP when real picks exist)
+                pick_idxs = []
+                seen_keys = set()
+                for j, o in enumerate(ce.options):
+                    if o.kind == "SKIP":
+                        continue
+                    key = (o.kind, o.cid, o.upgrade, getattr(o, "payload", None))
+                    if o.kind in ("PICK_DECK", "UPGRADE_CARD", "REMOVE_CARD", "DUP_CARD", "TRANSFORM_CARD") and isinstance(o.payload, int) and 0 <= o.payload < len(ce.deck):
+                        dc = ce.deck[o.payload]
+                        key = (o.kind, dc.cid, dc.upgrade, dc.enchant, dc.enchant_amt)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        pick_idxs.append(j)
                 if not pick_idxs:
                     pick_idxs = list(range(len(ce.options)))
-                for j in pick_idxs[:12]:
+                for j in pick_idxs:
                     ce2 = copy.deepcopy(ce)
                     ce2.rng = random.Random((e.floor * 1009 + i * 37 + j * 131 + len(e.deck) * 13) ^ 0x3C3C3C3C)
                     ce2.step(j)

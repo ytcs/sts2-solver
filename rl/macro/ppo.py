@@ -45,6 +45,8 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
     shadow_fn = (lambda c_envs: shadow_goals(macro_net, c_envs, dev=dev)) if use_shadow else None
     done_mask = np.zeros(n_runs, bool)
     wins, acts, floors, chars = [], [], [], []
+    a2_clears, a3b1_clears, decks, basics, upgs = [], [], [], [], []
+    heals, smiths = 0, 0
     t0 = time.time()
     for _ in range(400):
         if done_mask.all():
@@ -58,14 +60,27 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
         # Step only active envs cleanly
         combat_idx = []
         for i in active:
-            vec.envs[i].step(int(actions[i]))
-            if vec.envs[i].done:
+            e = vec.envs[i]
+            ai = int(actions[i])
+            if e.screen == "REST" and 0 <= ai < len(e.options):
+                k = e.options[ai].kind
+                if k == "HEAL":
+                    heals += 1
+                elif k == "SMITH":
+                    smiths += 1
+            e.step(ai)
+            if e.done:
                 done_mask[i] = True
-                wins.append(1.0 if vec.envs[i].won else 0.0)
-                acts.append(vec.envs[i].act)
-                floors.append(vec.envs[i].floor)
-                chars.append(vec.envs[i].character)
-            elif vec.envs[i].stage == "combat":
+                wins.append(1.0 if e.won else 0.0)
+                acts.append(e.act)
+                floors.append(e.floor)
+                chars.append(e.character)
+                a2_clears.append(1.0 if (e.won or e.act >= 2) else 0.0)
+                a3b1_clears.append(1.0 if (e.won or (e.act >= 2 and e.boss_phase >= 1)) else 0.0)
+                decks.append(len(e.deck))
+                basics.append(sum(1 for c in e.deck if c.cid.startswith(("STRIKE_", "DEFEND_"))))
+                upgs.append(sum(1 for c in e.deck if c.upgrade > 0))
+            elif e.stage == "combat":
                 combat_idx.append(i)
         # Drain chained combats (e.g. Act 3 Boss #1 -> Boss #2)
         while combat_idx:
@@ -74,13 +89,19 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
             backend.resolve_batch(c_envs, goals_list=g, rng=vec.rng)
             next_c = []
             for i in combat_idx:
-                if vec.envs[i].done:
+                e = vec.envs[i]
+                if e.done:
                     done_mask[i] = True
-                    wins.append(1.0 if vec.envs[i].won else 0.0)
-                    acts.append(vec.envs[i].act)
-                    floors.append(vec.envs[i].floor)
-                    chars.append(vec.envs[i].character)
-                elif vec.envs[i].stage == "combat":
+                    wins.append(1.0 if e.won else 0.0)
+                    acts.append(e.act)
+                    floors.append(e.floor)
+                    chars.append(e.character)
+                    a2_clears.append(1.0 if (e.won or e.act >= 2) else 0.0)
+                    a3b1_clears.append(1.0 if (e.won or (e.act >= 2 and e.boss_phase >= 1)) else 0.0)
+                    decks.append(len(e.deck))
+                    basics.append(sum(1 for c in e.deck if c.cid.startswith(("STRIKE_", "DEFEND_"))))
+                    upgs.append(sum(1 for c in e.deck if c.upgrade > 0))
+                elif e.stage == "combat":
                     next_c.append(i)
             combat_idx = next_c
     if was_train:
@@ -98,6 +119,13 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
         win=float(np.mean(wins)) if wins else 0.0,
         act=float(np.mean(acts)) if acts else 0.0,
         floor=float(np.mean(floors)) if floors else 0.0,
+        a2_clear=float(np.mean(a2_clears)) if a2_clears else 0.0,
+        a3b1_clear=float(np.mean(a3b1_clears)) if a3b1_clears else 0.0,
+        deck=float(np.mean(decks)) if decks else 0.0,
+        basics=float(np.mean(basics)) if basics else 0.0,
+        upgs=float(np.mean(upgs)) if upgs else 0.0,
+        heals=heals,
+        smiths=smiths,
         by_char=by_char,
         by_char_floor=by_char_fl,
     )
@@ -317,7 +345,9 @@ def train(a):
             ev_net = ema_net if ema_net is not None else net
             ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV)
             bc = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
-            print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} | {bc}", flush=True)
+            print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
+                  f"a2={ev['a2_clear']:.2f} a3b1={ev['a3b1_clear']:.2f} deck={ev['deck']:.1f}(b{ev['basics']:.1f}/u{ev['upgs']:.1f}) "
+                  f"h/s={ev['heals']}/{ev['smiths']} | {bc}", flush=True)
 
         if a.save_every > 0 and (upd % a.save_every == 0 or upd == a.updates):
             save_macro(a.out, net, net_args, total_steps)
@@ -353,7 +383,7 @@ def main():
     ap.add_argument("--lr-floor", type=float, default=0.1)
     ap.add_argument("--wd", type=float, default=1e-4)
     ap.add_argument("--gamma", type=float, default=1.0)
-    ap.add_argument("--gae-lam", type=float, default=0.95)
+    ap.add_argument("--gae-lam", type=float, default=0.985)
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.015)
