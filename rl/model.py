@@ -614,6 +614,9 @@ class EntityTransformer(nn.Module):
         self.orb = nn.Embedding(C["N_ORBS"] + 2, 4, padding_idx=0)
         self.pile = Bag(C["N_CARDS"], e, 2)
         self.pile_enc = nn.ModuleList([mlp(e + 1 + X_PILE + X_PILEX, d, d) for _ in range(3)])
+        # Zero-init draw-density (1/N normalized) pile residual so predictors & combat value separate
+        # card quality density from raw deck size (fixing unnormalized SUM-pooling bloat bias!).
+        self.pile_mean_enc = nn.ModuleList([zlin(e + X_PILE + 2, d) for _ in range(3)])
         n_player_in = (8 + 5 + 3 + 3 * e + C["MAX_ORBS"] * 4 + C["MAX_ORBS"] * 2 + 1 + 4 + e
                        + 2 * cx + X_REL + C["PLAYERX_F"] + 2 + e + 3 + e + X_REL + C["KNOWN_TOP_MAX"] * (e + 2))
         self.player_enc = mlp(n_player_in, 2 * d, d)
@@ -897,7 +900,7 @@ class EntityTransformer(nn.Module):
             put = lambda base, x: base.index_add(0, rows, (x * rows_w.view(-1, *[1] * (x.dim() - 1)).to(x.dtype)).to(base.dtype))  # noqa: E731
         if len(rows):
             dec_t = dec_t + put(torch.zeros_like(dec_t), self.cand_sum((cand_t * cand_p.unsqueeze(-1)).sum(1) / 4.0))
-        # Piles
+        # Piles: count-scaled sum + exact draw-density (1/N) mean residual
         sizes = sl_(So, "pile_sizes") / 3.0
         piles = []
         for k, nm in enumerate(("draw", "discard", "exhaust")):
@@ -905,9 +908,20 @@ class EntityTransformer(nn.Module):
             Lk = (L[k] if isinstance(L, (tuple, list)) else L) if L is not None else max(1, int((pv_[..., 0] > 0).sum(1).max().item()))
             pv_ = pv_[:, :Lk]
             ids = pv_[..., 0].long().clamp(0, C["N_CARDS"])
-            up = (pv_[..., 1] > 0).float()
+            up = (pv_[..., 1] > 0).to(obs.dtype)
             w = torch.stack([1.0 - up, up], -1) / 4.0
-            piles.append(self.pile_enc[k](torch.cat([self.pile(ids, w), sizes[:, k:k + 1], self.pile_x(ids, w), self._pile_extras(sl_(obs, nm + "_x"))], 1)))
+            p_sum = self.pile(ids, w)
+            px_sum = self.pile_x(ids, w)
+            nz = (ids > 0).to(obs.dtype)
+            cnt = nz.sum(1, keepdim=True)
+            inv_cnt = (cnt > 0).to(obs.dtype) / cnt.clamp(min=1.0)
+            scale_m = 4.0 * inv_cnt
+            up_frac = (nz * up).sum(1, keepdim=True) * inv_cnt
+            m_in = torch.cat([p_sum * scale_m, px_sum * scale_m, inv_cnt, up_frac], 1)
+            piles.append(
+                self.pile_enc[k](torch.cat([p_sum, sizes[:, k:k + 1], px_sum, self._pile_extras(sl_(obs, nm + "_x"))], 1))
+                + self.pile_mean_enc[k](m_in)
+            )
         # Assemble entity sequence: [player, price, draw, discard, exhaust, dec, enemies(E), hand(H_), potions(K), (setup_relics(R))]
         tw = self.tok_type.weight
         toks = [
@@ -1080,8 +1094,8 @@ def load(path):
             entity_goals=bool(args.get("entity_goals", False)),
         )
         missing, unexpected = net.load_state_dict(ck["net"] if "net" in ck else ck, strict=False)
-        # Allow zero-init doom_v4 side projection when loading pre-v4 EntityTransformer checkpoints
-        missing = [k for k in missing if not k.startswith("doom_v4.")]
+        # Allow zero-init side projections (doom_v4, pile_mean_enc) when loading earlier EntityTransformer checkpoints
+        missing = [k for k in missing if not k.startswith(("doom_v4.", "pile_mean_enc."))]
     else:
         net = Net(d=args.get("d", 64), rounds=args.get("rounds", 2), heads=bool(args.get("heads", False)), obs=int(args.get("obs_version", 2)))
         missing, unexpected = net.load_state_dict(ck["net"] if "net" in ck else ck, strict=False)

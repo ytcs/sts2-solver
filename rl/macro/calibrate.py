@@ -202,7 +202,7 @@ def main():
     print(f"  before: nll={before['nll']:.4f} brier={before['brier']:.4f} dec_bias={before['dec_mean']:.3f}(max {before['dec_max']:.3f}) "
           f"pred_win={before['pred_win']:.3f} true_win={before['true_win']:.3f} | {_fmt_k(before)}", flush=True)
 
-    head_names = ("outcome", "res_head", "pot_keep_head", "relic_hit_head")
+    head_names = ("outcome", "res_head", "pot_keep_head", "relic_hit_head", "pile_mean_enc")
     if a.heads_only:
         for name, p in net.named_parameters():
             p.requires_grad_(any(name.startswith(h + ".") for h in head_names))
