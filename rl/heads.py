@@ -165,9 +165,10 @@ def goals_value(outcome_logits, max_hp, hp_knots, global_w, res_global_norm, pot
     v = (p * utility_knots(max_hp, hp_knots)).sum(1)
     sc = _GLOBAL_SCALE_T.to(device=outcome_logits.device, dtype=torch.float32)
     v = v + (res_global_norm.float() * sc * global_w.float()).sum(1)
-    # Expected penalty for spending held root potions (conditional on survival -> multiplied by p_surv so death has 0 resource carry)
-    p_spent = 1.0 - torch.sigmoid(pot_keep_logits.float())
-    v = v - p_surv * (pot_p.float() * pot_keep.float() * p_spent).sum(1)
+    # Markovian expected bonus for keeping currently held root potions to survival:
+    # drinking/discarding a potion flips pot_p 1->0, giving immediate exact negative TD advantage!
+    p_keep = torch.sigmoid(pot_keep_logits.float())
+    v = v + p_surv * (pot_p.float() * pot_keep.float() * p_keep).sum(1)
     # Expected bonus for finishing owned setup relics on target_val
     p_hit = torch.sigmoid(relic_hit_logits.float())
     v = v + p_surv * (has_sr.float() * relic_bonus.float() * p_hit).sum(1)
@@ -175,7 +176,7 @@ def goals_value(outcome_logits, max_hp, hp_knots, global_w, res_global_norm, pot
 
 
 def terminal_reward_goals(outcome, hp_end_abs, max_hp_end, resources, ep_goals, hp_knots, global_w, pot_keep, relic_goals):
-    """Exact terminal reward under entity-attached goals.
+    """Exact Markovian terminal reward under entity-attached goals (matches `goals_value` & Rust `Worth`).
 
     `ep_goals`: `(N, 2 + R)` from `VecEnv.episode_goals()` = `[pots_root_mask, pots_kept_mask, relic_end_val_0..R-1]`.
     """
@@ -185,13 +186,13 @@ def terminal_reward_goals(outcome, hp_end_abs, max_hp_end, resources, ep_goals, 
     hp_val = _hp_interp_np(hp_frac, hp_knots)
     g_res = np.asarray(resources, np.float32)[:, GLOBAL_RES_IDX]
     g_val = (g_res * global_w).sum(1)
-    # Per-slot root potion spent penalty
+    # Per-slot root potion survival bonus (Markovian: matches Worth.pot & goals_value)
     p_root = ep_goals[:, 0].astype(np.int64)
     p_kept = ep_goals[:, 1].astype(np.int64)
-    spent_mask = p_root & (~p_kept)
+    kept_mask = p_root & p_kept
     K = pot_keep.shape[1]
-    bits = ((spent_mask[:, None] >> np.arange(K, dtype=np.int64)[None, :]) & 1).astype(np.float32)
-    pot_pen = (bits * pot_keep).sum(1)
+    bits = ((kept_mask[:, None] >> np.arange(K, dtype=np.int64)[None, :]) & 1).astype(np.float32)
+    pot_bon = (bits * pot_keep).sum(1)
     # Setup relic hit bonus
     r_end = ep_goals[:, 2:]  # (N, R), -1 if not owned
     r_owned = r_end >= 0
@@ -201,8 +202,8 @@ def terminal_reward_goals(outcome, hp_end_abs, max_hp_end, resources, ep_goals, 
     win = oc == 1
     tout = oc == 5
     loss = oc == -1
-    r[win] = WIN + hp_val[win] + g_val[win] - pot_pen[win] + rel_val[win]
-    r[tout] = hp_val[tout] + g_val[tout] - pot_pen[tout] + rel_val[tout]
+    r[win] = WIN + hp_val[win] + g_val[win] + pot_bon[win] + rel_val[win]
+    r[tout] = hp_val[tout] + g_val[tout] + pot_bon[tout] + rel_val[tout]
     r[loss] = LOSS
     return r
 
@@ -258,11 +259,11 @@ def sample_goals(rng, n, setup_relics, max_potions=9, mode="mix"):
         gw[:, 4] = rng.uniform(0.0, 0.12, k)
         gw[:, 5] = rng.uniform(0.0, 0.25, k)
         global_w[m_rand] = gw
-        # Independent per-slot potion keep values (mix of 0 and [0.02, 0.35])
-        pk = rng.uniform(0.0, 0.35, (k, max_potions)).astype(np.float32)
+        # Independent per-slot potion keep values (mix of 0 and [0.02, 0.55] for crisp conservation separation)
+        pk = rng.uniform(0.0, 0.55, (k, max_potions)).astype(np.float32)
         pk *= (rng.random((k, max_potions)) < 0.75).astype(np.float32)
         pot_keep[m_rand] = pk
-        # Stateful relic targets & bonuses (capped <= MAX_RELIC_BONUS)
+        # Stateful relic targets & bonuses (sampled up to 0.25 during training; shadow_goals caps live at MAX_RELIC_BONUS)
         rg = np.zeros((k, R, 2), np.float32)
         rg[:, :, 0] = def_tgt[None, :]
         for r_i, per in enumerate(periods):
@@ -271,6 +272,6 @@ def sample_goals(rng, n, setup_relics, max_potions=9, mode="mix"):
                 if alt.any():
                     rg[alt, r_i, 0] = rng.integers(0, per, int(alt.sum())).astype(np.float32)
         on = (rng.random((k, R)) < 0.65).astype(np.float32)
-        rg[:, :, 1] = on * rng.uniform(0.02, MAX_RELIC_BONUS, (k, R)).astype(np.float32)
+        rg[:, :, 1] = on * rng.uniform(0.03, 0.25, (k, R)).astype(np.float32)
         relic_goals[m_rand] = rg
     return dict(hp_knots=hp_knots, global_w=global_w, pot_keep=pot_keep, relic_goals=relic_goals)
