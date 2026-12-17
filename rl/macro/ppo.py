@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Vectorized Stage 6 Macro PPO trainer (Dyna surrogate loop) + Real A10 full-run evaluator.
+
+Trains `MacroNet` (`V_macro` + `pi_macro`) on pure `P(win the A10 run)` inside `VecMacroEnv` using `PredictorBackend`
+(one batched GPU forward pass per combat), then evaluates true A10 win rate with `RealCombatBackend` (`sts2sim` combats).
+
+Usage:
+  python rl/macro/ppo.py --combat-ckpt models/ppo_v115_d128_p2_ema.pt --out models/macro_v1.pt --envs 128 --updates 400
+  python rl/macro/ppo.py --eval-real --macro-ckpt models/macro_v1.pt --combat-ckpt models/ppo_v115_d128_p2_ema.pt --eval-runs 64
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import math
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "rl"))
+from model import DEV, load as load_combat  # noqa: E402
+from rl.macro.model import MacroNet, encode_run_batch, load_macro, to_device  # noqa: E402
+from rl.macro.shadow import shadow_goals  # noqa: E402
+from rl.macro.sim import HeuristicBackend, PredictorBackend, RealCombatBackend, VecMacroEnv  # noqa: E402
+
+
+def _stack_batches(batches: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
+    keys = batches[0].keys()
+    return {k: np.concatenate([b[k] for b in batches], axis=0) for k in keys}
+
+
+@torch.no_grad()
+def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 7777, character: str | None = None,
+                  use_shadow: bool = False, dev=DEV):
+    """Run `n_runs` complete A10 runs greedily and report true win rate, act reached, and floors."""
+    was_train = macro_net.training
+    macro_net.eval()
+    vec = VecMacroEnv(n_runs, backend, seed=seed, character=character)
+    shadow_fn = (lambda c_envs: shadow_goals(macro_net, c_envs, dev=dev)) if use_shadow else None
+    done_mask = np.zeros(n_runs, bool)
+    wins, acts, floors, chars = [], [], [], []
+    t0 = time.time()
+    for _ in range(400):
+        if done_mask.all():
+            break
+        active = np.flatnonzero(~done_mask)
+        b_np = encode_run_batch([vec.envs[i] for i in active])
+        lg, _ = macro_net(to_device(b_np, dev=dev), policy=True)
+        a_act = lg.argmax(1).cpu().numpy().astype(np.int32)
+        actions = np.zeros(n_runs, np.int32)
+        actions[active] = a_act
+        # Step only active envs cleanly
+        combat_idx = []
+        for i in active:
+            vec.envs[i].step(int(actions[i]))
+            if vec.envs[i].done:
+                done_mask[i] = True
+                wins.append(1.0 if vec.envs[i].won else 0.0)
+                acts.append(vec.envs[i].act)
+                floors.append(vec.envs[i].floor)
+                chars.append(vec.envs[i].character)
+            elif vec.envs[i].stage == "combat":
+                combat_idx.append(i)
+        # Drain chained combats (e.g. Act 3 Boss #1 -> Boss #2)
+        while combat_idx:
+            c_envs = [vec.envs[i] for i in combat_idx]
+            g = shadow_fn(c_envs) if shadow_fn is not None else None
+            backend.resolve_batch(c_envs, goals_list=g, rng=vec.rng)
+            next_c = []
+            for i in combat_idx:
+                if vec.envs[i].done:
+                    done_mask[i] = True
+                    wins.append(1.0 if vec.envs[i].won else 0.0)
+                    acts.append(vec.envs[i].act)
+                    floors.append(vec.envs[i].floor)
+                    chars.append(vec.envs[i].character)
+                elif vec.envs[i].stage == "combat":
+                    next_c.append(i)
+            combat_idx = next_c
+    if was_train:
+        macro_net.train()
+    dt = time.time() - t0
+    by_char = {}
+    for ch in sorted(set(chars)):
+        cw = [w for w, c in zip(wins, chars) if c == ch]
+        by_char[ch] = float(np.mean(cw)) if cw else 0.0
+    return dict(
+        n=len(wins), dt=dt,
+        win=float(np.mean(wins)) if wins else 0.0,
+        act=float(np.mean(acts)) if acts else 0.0,
+        floor=float(np.mean(floors)) if floors else 0.0,
+        by_char=by_char,
+    )
+
+
+def save_macro(path: str, net: MacroNet, net_args: dict, step: int):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    torch.save({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "args": net_args, "step": step}, tmp)
+    os.replace(tmp, path)
+
+
+def train(a):
+    torch.manual_seed(a.seed)
+    rng = np.random.default_rng(a.seed)
+    if a.backend == "heuristic":
+        backend = HeuristicBackend()
+    else:
+        cnet = load_combat(a.combat_ckpt)
+        backend = PredictorBackend(cnet, device=DEV, shuffles=a.shuffles) if a.backend == "predictor" else RealCombatBackend(cnet, device=DEV)
+
+    if a.init:
+        net = load_macro(a.init, dev=DEV).train()
+        ck = torch.load(a.init, map_location="cpu", weights_only=False)
+        net_args = ck.get("args", {})
+    else:
+        net = MacroNet(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult).to(DEV)
+        net_args = dict(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult)
+
+    ema_net = copy.deepcopy(net).eval() if a.ema > 0 else None
+    if ema_net is not None:
+        for p in ema_net.parameters():
+            p.requires_grad_(False)
+
+    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=a.wd, eps=1e-5)
+    amp = a.amp and DEV.type == "cuda"
+    N, T = a.envs, a.horizon
+    vec = VecMacroEnv(N, backend, seed=a.seed, character=a.character)
+    n_params = sum(p.numel() for p in net.parameters())
+    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params), dev={DEV}, amp={amp}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}", flush=True)
+
+    total_steps = 0
+    ep_wins, ep_floors = [], []
+    t_start = time.time()
+
+    for upd in range(1, a.updates + 1):
+        t0 = time.time()
+        frac = (upd - 1) / max(1, a.updates)
+        lr_now = a.lr * max(a.lr_floor, 0.5 * (1.0 + math.cos(math.pi * frac)))
+        ent_now = a.ent_end + (a.ent_coef - a.ent_end) * max(0.0, 1.0 - frac)
+        for pg in opt.param_groups:
+            pg["lr"] = lr_now
+
+        net.eval()
+        shadow_fn = (lambda c_envs: shadow_goals(net, c_envs, dev=DEV)) if a.use_shadow else None
+        step_batches = []
+        b_act = np.empty((T, N), np.int64)
+        b_logp = np.empty((T, N), np.float32)
+        b_val = np.empty((T, N), np.float32)
+        b_rew = np.empty((T, N), np.float32)
+        b_done = np.empty((T, N), np.float32)
+
+        for t in range(T):
+            b_np = encode_run_batch(vec.envs)
+            step_batches.append(b_np)
+            with torch.no_grad():
+                bt = to_device(b_np, dev=DEV)
+                with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+                    lg, vl = net(bt, policy=True)
+                lp = F.log_softmax(lg.float(), dim=-1)
+                act = torch.multinomial(lp.exp(), 1).squeeze(1)
+                logp = lp.gather(1, act.unsqueeze(1)).squeeze(1)
+                v_p = torch.sigmoid(vl.float())
+            act_np = act.cpu().numpy()
+            b_act[t] = act_np
+            b_logp[t] = logp.cpu().numpy()
+            b_val[t] = v_p.cpu().numpy()
+
+            rew, done, info = vec.step(act_np.astype(np.int32), shadow_fn=shadow_fn)
+            b_rew[t] = rew
+            b_done[t] = done.astype(np.float32)
+            ep_wins.extend(info["wins"])
+            ep_floors.extend(info["floors"])
+
+        with torch.no_grad():
+            last_bt = to_device(encode_run_batch(vec.envs), dev=DEV)
+            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+                _, last_vl = net(last_bt, policy=False)
+            last_val = torch.sigmoid(last_vl.float()).cpu().numpy()
+
+        # Undiscounted GAE (gamma=1.0 for pure P(win the run)) + realized run win target for BCE
+        adv = np.empty((T, N), np.float32)
+        ep_win_t = np.full((T, N), -1.0, np.float32)
+        gae = np.zeros(N, np.float32)
+        cur_w = np.full(N, -1.0, np.float32)
+        for t in range(T - 1, -1, -1):
+            nonterm = 1.0 - b_done[t]
+            next_v = last_val if t == T - 1 else b_val[t + 1]
+            delta = b_rew[t] + a.gamma * next_v * nonterm - b_val[t]
+            gae = delta + a.gamma * a.gae_lam * nonterm * gae
+            adv[t] = gae
+            d_i = b_done[t] > 0.5
+            if d_i.any():
+                cur_w = np.where(d_i, b_rew[t], cur_w)
+            ep_win_t[t] = cur_w
+        ret = np.clip(adv + b_val, 0.0, 1.0)
+
+        flat_b = _stack_batches(step_batches)
+        B_tot = T * N
+        f_act = b_act.reshape(B_tot)
+        f_logp = b_logp.reshape(B_tot)
+        f_adv = adv.reshape(B_tot)
+        f_ret = ret.reshape(B_tot)
+        f_wt = ep_win_t.reshape(B_tot)
+        f_choice = (flat_b["opt_mask"].sum(1) > 1).astype(np.float32)
+
+        net.train()
+        st = np.zeros(6, np.float64)
+        nb = 0
+        opt_step = (upd - 1) * a.epochs * ((B_tot + a.mb - 1) // a.mb)
+        for _ep in range(a.epochs):
+            perm = rng.permutation(B_tot)
+            for s0 in range(0, B_tot, a.mb):
+                ib = perm[s0:s0 + a.mb]
+                bt = {k: torch.from_numpy(v[ib]).to(DEV, non_blocking=True) for k, v in flat_b.items()}
+                at = torch.from_numpy(f_act[ib]).to(DEV, non_blocking=True)
+                old_lp = torch.from_numpy(f_logp[ib]).to(DEV, non_blocking=True)
+                adv_t = torch.from_numpy(f_adv[ib]).to(DEV, non_blocking=True)
+                ret_t = torch.from_numpy(f_ret[ib]).to(DEV, non_blocking=True)
+                wt_t = torch.from_numpy(f_wt[ib]).to(DEV, non_blocking=True)
+                ch_t = torch.from_numpy(f_choice[ib]).to(DEV, non_blocking=True)
+                adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
+
+                with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+                    lg, vl = net(bt, policy=True)
+                    _, vl_state = net(bt, policy=False, state_only=True)
+
+                lp = F.log_softmax(lg.float(), dim=-1)
+                new_lp = lp.gather(1, at.unsqueeze(1)).squeeze(1)
+                ratio = (new_lp - old_lp).exp()
+                ch_sum = ch_t.sum().clamp(min=1.0)
+                pg_loss = (torch.maximum(-adv_t * ratio, -adv_t * ratio.clamp(1.0 - a.clip, 1.0 + a.clip)) * ch_t).sum() / ch_sum
+                ent = -(lp.exp() * lp.clamp(min=-30.0)).sum(1)
+                ent_loss = (ent * ch_t).sum() / ch_sum
+
+                # Proper BCE value loss on GAE return + realized run win (both option-conditioned critic and screen-invariant V_macro(state))
+                vf_opt = F.binary_cross_entropy_with_logits(vl.float(), ret_t)
+                vf_st = F.binary_cross_entropy_with_logits(vl_state.float(), ret_t)
+                valid_w = wt_t >= 0.0
+                if valid_w.any():
+                    vf_opt = 0.5 * vf_opt + 0.5 * F.binary_cross_entropy_with_logits(vl[valid_w].float(), wt_t[valid_w])
+                    vf_st = 0.5 * vf_st + 0.5 * F.binary_cross_entropy_with_logits(vl_state[valid_w].float(), wt_t[valid_w])
+                vf_loss = 0.5 * vf_opt + 0.5 * vf_st
+
+                loss = pg_loss + a.vf_coef * vf_loss - ent_now * ent_loss
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                opt.step()
+
+                if ema_net is not None:
+                    opt_step += 1
+                    decay = min(a.ema, (1.0 + opt_step) / (10.0 + opt_step))
+                    with torch.no_grad():
+                        for pe, p in zip(ema_net.parameters(), net.parameters()):
+                            pe.mul_(decay).add_(p, alpha=1.0 - decay)
+
+                with torch.no_grad():
+                    kl = ((old_lp - new_lp) * ch_t).sum() / ch_sum
+                    clipfrac = (((ratio - 1.0).abs() > a.clip).float() * ch_t).sum() / ch_sum
+                st += [pg_loss.item(), vf_loss.item(), ent_loss.item(), kl.item(), clipfrac.item(), torch.sigmoid(vl.float()).mean().item()]
+                nb += 1
+
+        total_steps += B_tot
+        dt = time.time() - t0
+        if upd == 1 or upd % a.log_every == 0 or upd == a.updates:
+            st /= max(nb, 1)
+            w_m = float(np.mean(ep_wins[-400:])) if ep_wins else 0.0
+            f_m = float(np.mean(ep_floors[-400:])) if ep_floors else 0.0
+            print(f"upd {upd}/{a.updates} steps {total_steps:,} ({B_tot / max(dt, 1e-6):,.0f}/s, {dt:.1f}s) | "
+                  f"runs={len(ep_wins)} win={w_m:.3f} floor={f_m:.1f} v={st[5]:.3f} | "
+                  f"pg={st[0]:+.4f} vf={st[1]:.4f} ent={st[2]:.3f} kl={st[3]:.4f} clip={st[4]:.2f} lr={lr_now:.2e}", flush=True)
+
+        if a.eval_every > 0 and (upd % a.eval_every == 0 or upd == a.updates):
+            ev_net = ema_net if ema_net is not None else net
+            ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV)
+            print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f}", flush=True)
+
+        if a.save_every > 0 and (upd % a.save_every == 0 or upd == a.updates):
+            save_macro(a.out, net, net_args, total_steps)
+            if ema_net is not None:
+                stem, ext = os.path.splitext(a.out)
+                save_macro(f"{stem}_ema{ext}", ema_net, net_args, total_steps)
+
+    print(f"done in {(time.time() - t_start) / 60:.1f} min -> {a.out}", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--backend", choices=["predictor", "real", "heuristic"], default="predictor")
+    ap.add_argument("--combat-ckpt", default=None)
+    ap.add_argument("--init", default=None)
+    ap.add_argument("--out", default="models/macro_v1.pt")
+    ap.add_argument("--character", default=None)
+    ap.add_argument("--d", type=int, default=128)
+    ap.add_argument("--e", type=int, default=32)
+    ap.add_argument("--layers", type=int, default=4)
+    ap.add_argument("--nhead", type=int, default=4)
+    ap.add_argument("--ffn-mult", type=int, default=2)
+    ap.add_argument("--envs", type=int, default=128)
+    ap.add_argument("--horizon", type=int, default=64)
+    ap.add_argument("--updates", type=int, default=400)
+    ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--mb", type=int, default=1024)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--lr-floor", type=float, default=0.1)
+    ap.add_argument("--wd", type=float, default=1e-4)
+    ap.add_argument("--gamma", type=float, default=1.0)
+    ap.add_argument("--gae-lam", type=float, default=0.95)
+    ap.add_argument("--clip", type=float, default=0.2)
+    ap.add_argument("--vf-coef", type=float, default=0.5)
+    ap.add_argument("--ent-coef", type=float, default=0.015)
+    ap.add_argument("--ent-end", type=float, default=0.002)
+    ap.add_argument("--ema", type=float, default=0.995)
+    ap.add_argument("--shuffles", type=int, default=2)
+    ap.add_argument("--use-shadow", action="store_true", help="derive entity goals from V_macro shadow prices before each combat")
+    ap.add_argument("--amp", action="store_true")
+    ap.add_argument("--log-every", type=int, default=5)
+    ap.add_argument("--eval-every", type=int, default=25)
+    ap.add_argument("--eval-runs", type=int, default=64)
+    ap.add_argument("--save-every", type=int, default=50)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--eval-real", action="store_true", help="skip training and evaluate --macro-ckpt on real sts2sim A10 runs")
+    ap.add_argument("--macro-ckpt", default=None)
+    a = ap.parse_args()
+    if a.eval_real:
+        mnet = load_macro(a.macro_ckpt, dev=DEV)
+        cnet = load_combat(a.combat_ckpt)
+        ev = evaluate_runs(mnet, RealCombatBackend(cnet, device=DEV), n_runs=a.eval_runs, seed=a.seed, character=a.character, use_shadow=a.use_shadow, dev=DEV)
+        bc = " ".join(f"{k[:3]}={v:.2f}" for k, v in ev["by_char"].items())
+        print(f"REAL A10 EVAL (n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} | {bc}", flush=True)
+        return
+    train(a)
+
+
+if __name__ == "__main__":
+    main()
