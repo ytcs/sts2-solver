@@ -100,21 +100,25 @@ def room_goals(c_envs: list[MacroRunEnv]) -> dict[str, np.ndarray]:
     for i, e in enumerate(c_envs):
         kind = e.pending_combat["kind"]
         is_final_boss = (kind == "boss" and e.act == 2 and e.boss_phase >= 1)
+        hp_frac = e.hp / max(1.0, float(e.max_hp))
+        belt_full = len(e.potions) >= e.max_potion_slots
+        # Scale down potion hoarding when belt is full (opportunity cost of wasted drops) or HP is low
+        pk_mult = (0.55 if belt_full else 1.0) * (0.45 if hp_frac < 0.45 else (0.75 if hp_frac < 0.65 else 1.0))
         if is_final_boss:
             hp_knots[i] = 0.02 * H.HP_KNOT_X
             pot_keep[i] = 0.0
             global_w[i] = 0.0
         elif kind == "boss":
             hp_knots[i] = 0.25 * H.HP_KNOT_X
-            pot_keep[i] = 0.04
+            pot_keep[i] = 0.02 * pk_mult
             relic_goals[i, :, 1] = np.where(PERIODS > 1, 0.03, 0.12)
         elif kind == "elite":
-            hp_knots[i] = 0.85 * (1.0 - (1.0 - H.HP_KNOT_X) ** 1.8)
-            pot_keep[i] = 0.14
+            hp_knots[i] = 0.90 * (1.0 - (1.0 - H.HP_KNOT_X) ** 1.9)
+            pot_keep[i] = 0.07 * pk_mult
             relic_goals[i, :, 1] = np.where(PERIODS > 1, 0.05, 0.14)
         else:
-            hp_knots[i] = 0.95 * (1.0 - (1.0 - H.HP_KNOT_X) ** 2.0)
-            pot_keep[i] = 0.28
+            hp_knots[i] = 1.00 * (1.0 - (1.0 - H.HP_KNOT_X) ** 2.1)
+            pot_keep[i] = 0.13 * pk_mult
             relic_goals[i, :, 1] = np.where(PERIODS > 1, 0.05, 0.15)
     return dict(hp_knots=hp_knots, global_w=global_w, pot_keep=pot_keep, relic_goals=relic_goals)
 
