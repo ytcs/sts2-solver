@@ -353,6 +353,17 @@ def encode_shadow_batch(envs: list[MacroRunEnv], owners: list[int], overrides: l
     return out
 
 
+def batch_trim_lens(b_np: dict[str, np.ndarray]) -> tuple[int, int, int]:
+    """Compute exact CPU max active lengths `(md, mr, mm)` for left-packed deck/relic/map tokens (zero GPU sync)."""
+    d_occ = (b_np["deck_cid"] > 0).any(0)
+    md = int(np.flatnonzero(d_occ)[-1]) + 1 if d_occ.any() else 1
+    r_occ = (b_np["rel_id"] > 0).any(0)
+    mr = int(np.flatnonzero(r_occ)[-1]) + 1 if r_occ.any() else 1
+    m_occ = b_np["map_tok_mask"].any(0)
+    mm = int(np.flatnonzero(m_occ)[-1]) + 1 if m_occ.any() else 1
+    return md, mr, mm
+
+
 class MapDAGEncoder(nn.Module):
     """Vectorized bottom-up DP message-passing encoder over the exact reachable Act map DAG `(16 x 7)`.
 
@@ -512,7 +523,8 @@ class MacroNet(nn.Module):
         if "potion.weight" in sd:
             _copy(self.pot_emb, sd["potion.weight"], keep_pad=True)
 
-    def forward(self, batch: dict[str, torch.Tensor], policy: bool = True, state_only: bool = False, both: bool = False):
+    def forward(self, batch: dict[str, torch.Tensor], policy: bool = True, state_only: bool = False,
+                both: bool = False, trim: tuple[int, int, int] | None = None):
         B = batch["glob"].shape[0]
         dev = batch["glob"].device
         tw = self.tok_type.weight
@@ -527,22 +539,44 @@ class MacroNet(nn.Module):
         el_p = batch["rem_elite_id"] > 0
         el_t = self.boss_enc(self.boss_emb(batch["rem_elite_id"])) + tw[2]
 
-        d_p = batch["deck_cid"] > 0
+        if trim is not None:
+            md, mr, mm = trim
+            deck_cid = batch["deck_cid"][:, :md]
+            deck_upg = batch["deck_upg"][:, :md]
+            deck_enc = batch["deck_enc"][:, :md]
+            deck_cnt = batch["deck_cnt"][:, :md]
+            deck_grow = batch["deck_grow"][:, :md]
+            rel_id = batch["rel_id"][:, :mr]
+            rel_val = batch["rel_val"][:, :mr]
+            m_p = batch["map_tok_mask"][:, :mm]
+            mrc = batch["map_tok_rc"][:, :mm]
+        else:
+            deck_cid = batch["deck_cid"]
+            deck_upg = batch["deck_upg"]
+            deck_enc = batch["deck_enc"]
+            deck_cnt = batch["deck_cnt"]
+            deck_grow = batch["deck_grow"]
+            rel_id = batch["rel_id"]
+            rel_val = batch["rel_val"]
+            m_p = batch["map_tok_mask"]
+            mrc = batch["map_tok_rc"]
+
+        d_p = deck_cid > 0
         d_parts = [
-            self.card_emb(batch["deck_cid"]),
-            self.upg_emb(batch["deck_upg"]),
-            self.enc_emb(batch["deck_enc"]),
-            batch["deck_cnt"].unsqueeze(-1),
-            batch["deck_grow"].unsqueeze(-1),
+            self.card_emb(deck_cid),
+            self.upg_emb(deck_upg),
+            self.enc_emb(deck_enc),
+            deck_cnt.unsqueeze(-1),
+            deck_grow.unsqueeze(-1),
         ]
         if self.static_feats:
-            d_parts.append(self.card_feats[batch["deck_cid"]])
+            d_parts.append(self.card_feats[deck_cid])
         d_t = self.deck_enc(torch.cat(d_parts, -1)) + tw[3]
 
-        r_p = batch["rel_id"] > 0
-        r_parts = [self.rel_emb(batch["rel_id"]), batch["rel_val"].unsqueeze(-1)]
+        r_p = rel_id > 0
+        r_parts = [self.rel_emb(rel_id), rel_val.unsqueeze(-1)]
         if self.static_feats:
-            r_parts.append(self.rel_feats[batch["rel_id"]])
+            r_parts.append(self.rel_feats[rel_id])
         r_t = self.rel_enc(torch.cat(r_parts, -1)) + tw[4]
 
         p_p = batch["pot_id"] > 0
@@ -559,9 +593,6 @@ class MacroNet(nn.Module):
             ent_ctx = 0.5 * d_m + 0.5 * r_m + 0.5 * b_m
         else:
             ent_ctx = None
-
-        m_p = batch["map_tok_mask"]
-        mrc = batch["map_tok_rc"]
 
         def _run_map(g_base: torch.Tensor):
             ctx = (g_base + ent_ctx) if ent_ctx is not None else None

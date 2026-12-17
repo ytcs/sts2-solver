@@ -29,7 +29,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "rl"))
 from model import DEV, load as load_combat  # noqa: E402
-from rl.macro.model import encode_run_batch, load_macro, to_device  # noqa: E402
+from rl.macro.model import batch_trim_lens, encode_run_batch, load_macro, to_device  # noqa: E402
 from rl.macro.shadow import shadow_goals  # noqa: E402
 from rl.macro.sim import CHARACTERS, MacroRunEnv, RealCombatBackend  # noqa: E402
 
@@ -42,7 +42,7 @@ def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float =
     are scored on their post-pick deck rather than the un-applied sub-screen)."""
     b_np = encode_run_batch(envs)
     with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=(DEV.type == "cuda")):
-        lg, _ = macro_net(to_device(b_np, dev=DEV), policy=True)
+        lg, _ = macro_net(to_device(b_np, dev=DEV), policy=True, trim=batch_trim_lens(b_np))
     lg_f = lg.float()
     if lookahead_w <= 0.0:
         return lg_f.argmax(1).cpu().numpy().astype(np.int32).tolist()
@@ -102,9 +102,10 @@ def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float =
     v_logits = np.empty(len(cands), np.float32)
     for s0 in range(0, len(cands), 512):
         sub = cands[s0:s0 + 512]
-        bt = to_device(encode_run_batch(sub), dev=DEV)
+        sb = encode_run_batch(sub)
+        bt = to_device(sb, dev=DEV)
         with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=(DEV.type == "cuda")):
-            _, vl = macro_net(bt, policy=False, state_only=True)
+            _, vl = macro_net(bt, policy=False, state_only=True, trim=batch_trim_lens(sb))
         v_logits[s0:s0 + len(sub)] = vl.float().cpu().numpy()
 
     # For options expanded through DECK_PICK, take max_j V_macro(s_after_pick)

@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(ROOT, "rl"))
 import heads as H  # noqa: E402
 import sts2  # noqa: E402
 from model import DEV  # noqa: E402
-from .model import MacroNet, encode_shadow_batch, to_device  # noqa: E402
+from .model import MacroNet, batch_trim_lens, encode_shadow_batch, to_device  # noqa: E402
 from .sim import MAX_POTIONS, SETUP_RELIC_NAME, SETUP_RELICS, MacroRunEnv  # noqa: E402
 
 
@@ -91,9 +91,11 @@ def shadow_goals(macro_net: MacroNet, envs: list[MacroRunEnv], dev=DEV) -> dict[
         return dict(hp_knots=hp_knots, global_w=global_w, pot_keep=pot_keep, relic_goals=relic_goals)
 
     # One batched GPU forward pass through screen-invariant V_macro(state) using fast base-once + patch encoding
-    batch = to_device(encode_shadow_batch(envs, q_owners, q_ovs), dev=dev)
+    b_np = encode_shadow_batch(envs, q_owners, q_ovs)
+    trim = batch_trim_lens(b_np)
+    batch = to_device(b_np, dev=dev)
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
-        _, v_logits = macro_net(batch, policy=False, state_only=True)
+        _, v_logits = macro_net(batch, policy=False, state_only=True, trim=trim)
     v_win = torch.sigmoid(v_logits.float()).cpu().numpy()
 
     # Unpack into per-env shadow prices scaled onto micro [-1, +1.5] currency

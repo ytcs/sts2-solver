@@ -25,7 +25,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "rl"))
 from model import DEV, load as load_combat  # noqa: E402
-from rl.macro.model import MacroNet, encode_run_batch, load_macro, to_device  # noqa: E402
+from rl.macro.model import MacroNet, batch_trim_lens, encode_run_batch, load_macro, to_device  # noqa: E402
 from rl.macro.shadow import shadow_goals  # noqa: E402
 from rl.macro.sim import CHARACTERS, HeuristicBackend, PredictorBackend, RealCombatBackend, VecMacroEnv  # noqa: E402
 
@@ -53,7 +53,7 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
             break
         active = np.flatnonzero(~done_mask)
         b_np = encode_run_batch([vec.envs[i] for i in active])
-        lg, _ = macro_net(to_device(b_np, dev=dev), policy=True)
+        lg, _ = macro_net(to_device(b_np, dev=dev), policy=True, trim=batch_trim_lens(b_np))
         a_act = lg.argmax(1).cpu().numpy().astype(np.int32)
         actions = np.zeros(n_runs, np.int32)
         actions[active] = a_act
@@ -144,7 +144,7 @@ def train(a):
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
     rng = np.random.default_rng(a.seed)
-    use_compile = (not a.no_compile) and (DEV.type == "cuda")
+    use_compile = a.compile and (DEV.type == "cuda")
     if a.backend == "heuristic":
         backend = HeuristicBackend()
     else:
@@ -197,6 +197,34 @@ def train(a):
     ep_wins, ep_floors = [], []
     ep_char_wins = {ch: [] for ch in CHARACTERS}
     t_start = time.time()
+    tmpl = encode_run_batch(vec.envs[:1])
+    buf = {k: np.empty((T, N) + v.shape[1:], dtype=v.dtype) for k, v in tmpl.items()}
+    b_act = np.empty((T, N), np.int64)
+    b_logp = np.empty((T, N), np.float32)
+    b_val = np.empty((T, N), np.float32)
+    b_rew = np.empty((T, N), np.float32)
+    b_done = np.empty((T, N), np.float32)
+
+    def _sample_char():
+        if a.character is not None:
+            return a.character
+        if a.balance_chars and all(len(ep_char_wins[c]) >= 20 for c in CHARACTERS):
+            w_c = np.array([1.05 - float(np.mean(ep_char_wins[c][-100:])) for c in CHARACTERS], np.float64)
+            w_c = np.clip(w_c, 0.10, 1.05)
+            w_c = np.clip(w_c / w_c.mean(), 0.5, 2.5)
+            return CHARACTERS[int(vec.rng.choice(len(CHARACTERS), p=w_c / w_c.sum()))]
+        return None
+
+    def _shape_done(e, prog_w: float) -> float:
+        r = 1.0 if e.won else 0.0
+        if prog_w > 0.0 and r < 0.5:
+            if a.progress_mode == "convex":
+                pf = min(1.0, max(0.0, e.floor / 50.0))
+                ps = 0.15 * (pf ** 3) + (0.35 if e.act >= 2 else 0.0) + (0.50 if (e.act >= 2 and e.boss_phase >= 1) else 0.0)
+            else:
+                ps = min(1.0, (e.floor / 52.0 + 0.15 * e.act) / 1.30)
+            return prog_w * ps
+        return r
 
     for upd in range(1, a.updates + 1):
         t0 = time.time()
@@ -212,82 +240,107 @@ def train(a):
         s_net = run_ema if run_ema is not None else run_net
         use_sh_now = a.use_shadow and (upd > a.shadow_warmup) and (recent_win >= 0.02 or upd > (a.updates * 2) // 3)
         shadow_fn = (lambda c_envs: shadow_goals(s_net, c_envs, dev=DEV)) if use_sh_now else None
-        step_batches = []
-        b_act = np.empty((T, N), np.int64)
-        b_logp = np.empty((T, N), np.float32)
-        b_val = np.empty((T, N), np.float32)
-        b_rew = np.empty((T, N), np.float32)
-        b_done = np.empty((T, N), np.float32)
 
-        for t in range(T):
-            b_np = encode_run_batch(vec.envs)
-            step_batches.append(b_np)
-            with torch.no_grad():
-                bt = to_device(b_np, dev=DEV)
-                with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                    lg, vl = run_net(bt, policy=True)
-                lp = F.log_softmax(lg.float(), dim=-1)
-                act = torch.multinomial(lp.exp(), 1).squeeze(1)
-                logp = lp.gather(1, act.unsqueeze(1)).squeeze(1)
-                v_p = torch.sigmoid(vl.float())
-            act_np = act.cpu().numpy()
-            b_act[t] = act_np
-            b_logp[t] = logp.cpu().numpy()
-            b_val[t] = v_p.cpu().numpy()
+        # Combat-barrier rollout: advance non-combat envs until all unfinished envs sit at combat,
+        # collapsing ~96 tiny combat/shadow waves into ~18-22 large GPU waves while keeping exact length-T per-env trajectories.
+        env_t = np.zeros(N, np.int32)
+        pending_combat = np.zeros(N, np.bool_)
+        while True:
+            dec_idx = [i for i in range(N) if env_t[i] < T and not pending_combat[i]]
+            if dec_idx:
+                d_envs = [vec.envs[i] for i in dec_idx]
+                b_np = encode_run_batch(d_envs)
+                t_arr = env_t[dec_idx]
+                idx_arr = np.asarray(dec_idx, np.int64)
+                for k, v in b_np.items():
+                    buf[k][t_arr, idx_arr] = v
+                with torch.no_grad():
+                    bt = to_device(b_np, dev=DEV)
+                    with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+                        lg, vl = run_net(bt, policy=True, trim=batch_trim_lens(b_np))
+                    lp = F.log_softmax(lg.float(), dim=-1)
+                    act = torch.multinomial(lp.exp(), 1).squeeze(1)
+                    logp = lp.gather(1, act.unsqueeze(1)).squeeze(1)
+                    v_p = torch.sigmoid(vl.float())
+                act_np = act.cpu().numpy()
+                b_act[t_arr, idx_arr] = act_np
+                b_logp[t_arr, idx_arr] = logp.cpu().numpy()
+                b_val[t_arr, idx_arr] = v_p.cpu().numpy()
 
-            char_probs = None
-            if a.balance_chars and a.character is None and all(len(ep_char_wins[c]) >= 20 for c in CHARACTERS):
-                w_c = np.array([1.05 - float(np.mean(ep_char_wins[c][-100:])) for c in CHARACTERS], np.float64)
-                w_c = np.clip(w_c, 0.10, 1.05)
-                w_c = np.clip(w_c / w_c.mean(), 0.5, 2.5)
-                char_probs = w_c / w_c.sum()
-            rew, done, info = vec.step(act_np.astype(np.int32), shadow_fn=shadow_fn, char_probs=char_probs)
-            if prog_w > 0.0:
-                if a.progress_mode == "convex":
-                    pf = np.clip(info["done_floors"] / 50.0, 0.0, 1.0)
-                    prog_score = (
-                        0.15 * (pf ** 3)
-                        + 0.35 * (info["done_acts"] >= 2).astype(np.float32)
-                        + 0.50 * ((info["done_acts"] >= 2) & (info["done_boss_phase"] >= 1)).astype(np.float32)
-                    )
-                else:
-                    prog_score = np.minimum(1.0, (info["done_floors"] / 52.0 + 0.15 * info["done_acts"]) / 1.30)
-                shaped = np.where((done > 0) & (rew < 0.5), prog_w * prog_score, rew)
-                b_rew[t] = shaped
-            else:
-                b_rew[t] = rew
-            b_done[t] = done.astype(np.float32)
-            ep_wins.extend(info["wins"])
-            ep_floors.extend(info["floors"])
-            for cw, cc in zip(info["wins"], info["chars"]):
-                if cc in ep_char_wins:
-                    ep_char_wins[cc].append(cw)
+                for pos, i in enumerate(dec_idx):
+                    e = vec.envs[i]
+                    ti = int(env_t[i])
+                    e.step(int(act_np[pos]))
+                    if e.done:
+                        b_rew[ti, i] = _shape_done(e, prog_w)
+                        b_done[ti, i] = 1.0
+                        w = 1.0 if e.won else 0.0
+                        ep_wins.append(w)
+                        ep_floors.append(e.floor)
+                        if e.character in ep_char_wins:
+                            ep_char_wins[e.character].append(w)
+                        e.reset(seed=vec._next_seed(), character=_sample_char())
+                        env_t[i] = ti + 1
+                    elif e.stage == "combat":
+                        pending_combat[i] = True
+                    else:
+                        b_rew[ti, i] = 0.0
+                        b_done[ti, i] = 0.0
+                        env_t[i] = ti + 1
+                continue
+
+            c_idx = [i for i in range(N) if pending_combat[i]]
+            if not c_idx:
+                break
+            # Drain all pending combats (including chained Act 3 Boss #1 -> #2)
+            active_c = c_idx
+            while active_c:
+                c_envs = [vec.envs[i] for i in active_c]
+                goals = shadow_fn(c_envs) if shadow_fn is not None else None
+                backend.resolve_batch(c_envs, goals_list=goals, rng=vec.rng)
+                next_c = []
+                for i in active_c:
+                    e = vec.envs[i]
+                    if e.stage == "combat" and not e.done:
+                        next_c.append(i)
+                    else:
+                        ti = int(env_t[i])
+                        if e.done:
+                            b_rew[ti, i] = _shape_done(e, prog_w)
+                            b_done[ti, i] = 1.0
+                            w = 1.0 if e.won else 0.0
+                            ep_wins.append(w)
+                            ep_floors.append(e.floor)
+                            if e.character in ep_char_wins:
+                                ep_char_wins[e.character].append(w)
+                            e.reset(seed=vec._next_seed(), character=_sample_char())
+                        else:
+                            b_rew[ti, i] = 0.0
+                            b_done[ti, i] = 0.0
+                        pending_combat[i] = False
+                        env_t[i] = ti + 1
+                active_c = next_c
 
         with torch.no_grad():
-            last_bt = to_device(encode_run_batch(vec.envs), dev=DEV)
+            last_np = encode_run_batch(vec.envs)
+            last_bt = to_device(last_np, dev=DEV)
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                _, last_vl = run_net(last_bt, policy=False)
+                _, last_vl = run_net(last_bt, policy=False, trim=batch_trim_lens(last_np))
             last_val = torch.sigmoid(last_vl.float()).cpu().numpy()
 
         # Undiscounted GAE (gamma=1.0 for pure P(win the run)) + realized run win target for BCE
         adv = np.empty((T, N), np.float32)
-        ep_win_t = np.full((T, N), -1.0, np.float32)
         gae = np.zeros(N, np.float32)
-        cur_w = np.full(N, -1.0, np.float32)
         for t in range(T - 1, -1, -1):
             nonterm = 1.0 - b_done[t]
             next_v = last_val if t == T - 1 else b_val[t + 1]
             delta = b_rew[t] + a.gamma * next_v * nonterm - b_val[t]
             gae = delta + a.gamma * a.gae_lam * nonterm * gae
             adv[t] = gae
-            d_i = b_done[t] > 0.5
-            if d_i.any():
-                cur_w = np.where(d_i, b_rew[t], cur_w)
-            ep_win_t[t] = cur_w
         ret = np.clip(adv + b_val, 0.0, 1.0)
 
-        flat_b = _stack_batches(step_batches)
         B_tot = T * N
+        flat_b = {k: v.reshape((B_tot,) + v.shape[2:]) for k, v in buf.items()}
         f_choice = (flat_b["opt_mask"].sum(1) > 1).astype(np.float32)
         # Move entire rollout buffer (~182 MB) to GPU once per update instead of 2,500+ H2D copies
         flat_gpu = {k: torch.from_numpy(v).to(DEV, non_blocking=True) for k, v in flat_b.items()}
@@ -297,13 +350,25 @@ def train(a):
         ret_gpu = torch.from_numpy(ret.reshape(B_tot)).to(DEV, non_blocking=True)
         ch_gpu = torch.from_numpy(f_choice).to(DEV, non_blocking=True)
 
+        # Precompute per-row active token lengths on CPU once per update (zero GPU sync during minibatch trimming!)
+        d_lens = (flat_b["deck_cid"] > 0).sum(1)
+        r_lens = (flat_b["rel_id"] > 0).sum(1)
+        m_lens = flat_b["map_tok_mask"].sum(1)
+
         net.train()
         st_gpu = torch.zeros(6, device=DEV, dtype=torch.float64)
         nb = 0
         opt_step = (upd - 1) * a.epochs * ((B_tot + a.mb - 1) // a.mb)
         for _ep in range(a.epochs):
-            perm_t = torch.randperm(B_tot, device=DEV)
+            perm_np = rng.permutation(B_tot)
+            perm_t = torch.from_numpy(perm_np).to(DEV, non_blocking=True)
             for s0 in range(0, B_tot, a.mb):
+                ib_np = perm_np[s0:s0 + a.mb]
+                mb_trim = (
+                    max(1, int(d_lens[ib_np].max())),
+                    max(1, int(r_lens[ib_np].max())),
+                    max(1, int(m_lens[ib_np].max())),
+                )
                 ib = perm_t[s0:s0 + a.mb]
                 bt = {k: v[ib] for k, v in flat_gpu.items()}
                 at = act_gpu[ib]
@@ -314,7 +379,7 @@ def train(a):
                 adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
 
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                    lg, vl, vl_state = run_net(bt, policy=True, both=True)
+                    lg, vl, vl_state = run_net(bt, policy=True, both=True, trim=mb_trim)
 
                 lp = F.log_softmax(lg.float(), dim=-1)
                 new_lp = lp.gather(1, at.unsqueeze(1)).squeeze(1)
@@ -419,7 +484,7 @@ def main():
     ap.add_argument("--progress-mode", choices=["linear", "convex"], default="convex", help="convex rewards Act 2/3 Boss kills heavily instead of cowardly Act 1/2 floor-farming")
     ap.add_argument("--progress-zero-win", type=float, default=0.25, help="win rate at which progress_coef reaches 0.0 (pure P(win) thereafter)")
     ap.add_argument("--amp", action="store_true")
-    ap.add_argument("--no-compile", action="store_true", help="disable torch.compile on CUDA")
+    ap.add_argument("--compile", action="store_true", help="enable torch.compile on CUDA (opt-in)")
     ap.add_argument("--log-every", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--eval-runs", type=int, default=64)
