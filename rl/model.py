@@ -44,8 +44,10 @@ def mlp_x(m, x, side):
 
 def lethal_scale(d):
     """observation v3 derived block: numeric fields as log and as a difference clipped at +-20 (thresholds near 0 resolve); flags raw"""
-    num = d[..., DERIVED_NUM]
-    return torch.cat([S(num) / 2.0, num.clamp(-20, 20) / 20.0, d[..., DERIVED_FLAG]], -1)
+    # Slice-cat instead of Python-list fancy indexing so eager CUDA graph capture never triggers H2D index copies.
+    num = torch.cat([d[..., 0:1], d[..., 2:4], d[..., 6:9]], -1)
+    flg = torch.cat([d[..., 1:2], d[..., 4:6], d[..., 9:10]], -1)
+    return torch.cat([S(num) / 2.0, num.clamp(-20, 20) / 20.0, flg], -1)
 
 
 DERIVED_FLAG = [1, 4, 5, 9]
@@ -382,7 +384,9 @@ class Net(nn.Module):
         """v4 tail per enemy: what its death does (kind, HP that comes back, pending blast, turns), plus the blast against the player's HP + block"""
         x = sl(obs, "enemy_death_x", self.SEC).view(obs.shape[0], self.C["OBS_MAX_ENEMIES"], self.C["DEATH_F"])[:, :E]
         margin = (x[..., 4] - (pl[:, 0] + pl[:, 2]).unsqueeze(1)) * (x[..., 4] > 0).to(x.dtype)
-        return torch.cat([self.death_kind(x[..., 0].long().clamp(0, DEATH_KINDS - 1)), S(x[..., DEATH_NUM]) / 3.0, x[..., [3, 5, 6]],
+        dnum = torch.cat([x[..., 1:3], x[..., 4:5], x[..., 7:10]], -1)
+        dflg = torch.cat([x[..., 3:4], x[..., 5:7]], -1)
+        return torch.cat([self.death_kind(x[..., 0].long().clamp(0, DEATH_KINDS - 1)), S(dnum) / 3.0, dflg,
                           (S(margin) / 3.0).unsqueeze(-1), (margin.clamp(-20, 20) / 20.0).unsqueeze(-1)], -1)
 
     def v4_player(self, obs, rid):
@@ -412,7 +416,7 @@ class Net(nn.Module):
         px = px.view(px.shape[0], -1, PX)
         ce = self.card
         f = torch.cat([ce.card(px[..., 0].long().clamp(0, self.C["N_CARDS"])), ce.ench(px[..., 2].long().clamp(0, ce.ench.num_embeddings - 1)),
-                       ce.aff(px[..., 4].long().clamp(0, ce.aff.num_embeddings - 1)), px[..., 1:2], S(px[..., [3, 5, 6, 7, 8]]) / 2.0], -1)
+                       ce.aff(px[..., 4].long().clamp(0, ce.aff.num_embeddings - 1)), px[..., 1:2], S(torch.cat([px[..., 3:4], px[..., 5:9]], -1)) / 2.0], -1)
         h = self.pilex(f)
         if self.obs >= 4:
             bits = ((px[..., 10].long().unsqueeze(-1) >> ce.bit_idx) & 1).to(px.dtype)
@@ -687,7 +691,9 @@ class EntityTransformer(nn.Module):
     def _v4_death(self, obs, pl, E):
         x = sl(obs, "enemy_death_x", self.SEC).view(obs.shape[0], self.C["OBS_MAX_ENEMIES"], self.C["DEATH_F"])[:, :E]
         margin = (x[..., 4] - (pl[:, 0] + pl[:, 2]).unsqueeze(1)) * (x[..., 4] > 0).to(x.dtype)
-        return torch.cat([self.death_kind(x[..., 0].long().clamp(0, DEATH_KINDS - 1)), S(x[..., DEATH_NUM]) / 3.0, x[..., [3, 5, 6]],
+        dnum = torch.cat([x[..., 1:3], x[..., 4:5], x[..., 7:10]], -1)
+        dflg = torch.cat([x[..., 3:4], x[..., 5:7]], -1)
+        return torch.cat([self.death_kind(x[..., 0].long().clamp(0, DEATH_KINDS - 1)), S(dnum) / 3.0, dflg,
                           (S(margin) / 3.0).unsqueeze(-1), (margin.clamp(-20, 20) / 20.0).unsqueeze(-1)], -1)
 
     def _v4_player(self, obs, rid):
@@ -714,7 +720,7 @@ class EntityTransformer(nn.Module):
         px = px.view(px.shape[0], -1, PX)
         ce = self.card
         f = torch.cat([ce.card(px[..., 0].long().clamp(0, self.C["N_CARDS"])), ce.ench(px[..., 2].long().clamp(0, ce.ench.num_embeddings - 1)),
-                       ce.aff(px[..., 4].long().clamp(0, ce.aff.num_embeddings - 1)), px[..., 1:2], S(px[..., [3, 5, 6, 7, 8]]) / 2.0], -1)
+                       ce.aff(px[..., 4].long().clamp(0, ce.aff.num_embeddings - 1)), px[..., 1:2], S(torch.cat([px[..., 3:4], px[..., 5:9]], -1)) / 2.0], -1)
         bits = ((px[..., 10].long().unsqueeze(-1) >> ce.bit_idx) & 1).to(px.dtype)
         h = self.pilex(f) + self.pilex_v4(torch.cat([px[..., 9:10] / 3.0, (px[..., 9:10] < 0).to(px.dtype), bits, px[..., 11:13]], -1))
         return (F.relu(h) * (px[..., :1] > 0).to(f.dtype)).sum(1)

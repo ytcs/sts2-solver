@@ -205,17 +205,19 @@ def train(a):
     use_pbrs = (a.pbrs_coef > 0.0) and (a.backend == "predictor")
     b_phi = np.zeros((T, N), np.float32)
     deck_phi_cache = np.zeros(N, np.float32)
-    PBRS_PROBES = ((1, 33, "KNOWLEDGE_DEMON_BOSS", 0.35), (2, 50, "AEONGLASS_BOSS", 0.35), (2, 50, "TEST_SUBJECT_BOSS", 0.30))
+    PBRS_PROBES = (
+        (0, 16, "VANTOM_BOSS", 0.20),
+        (1, 33, "KNOWLEDGE_DEMON_BOSS", 0.30),
+        (2, 50, "AEONGLASS_BOSS", 0.25),
+        (2, 50, "TEST_SUBJECT_BOSS", 0.25),
+    )
 
     def _update_phi_from_meta(meta_by_w: list, active_ws: list[int], idx_arr: np.ndarray) -> np.ndarray:
-        """Compute deterministic zero-leak state potential Phi(s) using cached deck Boss win probs."""
+        """Compute deterministic zero-leak permanent deck/relic combat power D(s) (no HP/gold/potion bias)."""
         changed_g = []
         probe_scens = []
-        hp_list, gold_list = [], []
         for w in active_ws:
-            hp_f, g_f, ch = meta_by_w[w]
-            hp_list.append(hp_f)
-            gold_list.append(g_f)
+            ch = meta_by_w[w]
             off = mp_pool.offsets[w] if mp_pool is not None else 0
             for _, li, base in ch:
                 changed_g.append(off + li)
@@ -232,9 +234,7 @@ def train(a):
             vals = (pw * wts[None, :]).sum(1)
             for gi, v in zip(changed_g, vals):
                 deck_phi_cache[gi] = float(v)
-        hp_all = np.concatenate(hp_list, axis=0)
-        g_all = np.concatenate(gold_list, axis=0)
-        return deck_phi_cache[idx_arr] + 0.15 * hp_all + 0.00015 * g_all
+        return deck_phi_cache[idx_arr]
 
     def _char_probs():
         if a.character is None and a.balance_chars and all(len(ep_char_wins[c]) >= 20 for c in CHARACTERS):
@@ -500,12 +500,13 @@ def train(a):
 
         # Undiscounted GAE (gamma=1.0 for pure P(win the run)):
         # - `ret` trains V_net(s) on pure uncorrupted return (preserving exact V_macro calibration)
-        # - `adv` adds zero-bias Ng et al. (1999) PBRS (w_pbrs * (gamma*Phi(s')*(1-d) - Phi(s))) for instant 1-step SNR!
+        # - `adv` optionally adds annealed non-terminal permanent deck-power deltas `pbrs_w * nonterm * (D(s') - D(s))`
+        #   (zero HP/gold/potion bias, zero terminal death penalty, anneals to 0 at recent_win >= 0.40)
         adv_true = np.empty((T, N), np.float32)
         adv_pol = np.empty((T, N), np.float32)
         gae_t = np.zeros(N, np.float32)
         gae_p = np.zeros(N, np.float32)
-        pbrs_w = a.pbrs_coef if use_pbrs else 0.0
+        pbrs_w = a.pbrs_coef * max(0.0, 1.0 - recent_win / 0.40) if use_pbrs else 0.0
         for t in range(T - 1, -1, -1):
             nonterm = 1.0 - b_done[t]
             next_v = last_val if t == T - 1 else b_val[t + 1]
@@ -514,7 +515,7 @@ def train(a):
             adv_true[t] = gae_t
             if pbrs_w > 0.0:
                 next_phi = last_phi if t == T - 1 else b_phi[t + 1]
-                delta_p = delta_t + pbrs_w * (a.gamma * next_phi * nonterm - b_phi[t])
+                delta_p = delta_t + pbrs_w * nonterm * (next_phi - b_phi[t])
                 gae_p = delta_p + a.gamma * a.gae_lam * nonterm * gae_p
                 adv_pol[t] = gae_p
             else:

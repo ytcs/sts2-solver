@@ -363,7 +363,8 @@ class FastSearch:
                 def logits_nodec(o, m, g_in):
                     return net(o, m, value=False, goals=_unpack_goals(g_in, n_sr), E=E_cap, L=L_cap, has_dec=False)[0]
                 if self.compile:
-                    logits_dec = torch.compile(logits_dec, dynamic=True)
+                    # Only torch.compile hot zero-decision path (~95% of batches); rare `dec` paths run eager
+                    # inside CUDA graphs (0s compile vs ~90s+ SymPy dynamic-shape stall on `rows`/`cand_cross`).
                     logits_nodec = torch.compile(logits_nodec, dynamic=True)
 
                 def fn_dec(o, m, u, g_in, rows=None):
@@ -392,7 +393,8 @@ class FastSearch:
                 def logits_nodec(o, m):
                     return net(o, m, value=False, E=E_cap, L=L_cap, has_dec=False)[0]
                 if self.compile:
-                    logits_dec = torch.compile(logits_dec, dynamic=True)
+                    # Only torch.compile hot zero-decision path (~95% of batches); rare `dec` paths run eager
+                    # inside CUDA graphs (0s compile vs ~90s+ SymPy dynamic-shape stall on `rows`/`cand_cross`).
                     logits_nodec = torch.compile(logits_nodec, dynamic=True)
 
                 def fn_dec(o, m, u, rows=None):
@@ -441,7 +443,7 @@ class FastSearch:
                         return torch.softmax(net.heads_out(o, goals=gs, E=E_cap, L=L_cap, has_dec=False), 1)
                     return net(o, None, policy=False, goals=gs, E=E_cap, L=L_cap, has_dec=False)[1].float()
                 if self.compile:
-                    val_dec = torch.compile(val_dec, dynamic=True)
+                    # Only torch.compile hot zero-decision path (~95% of batches); rare `dec` paths run eager in CUDA graphs.
                     val_nodec = torch.compile(val_nodec, dynamic=True)
 
                 def fn_dec(o, m, g_in, rows=None):
@@ -468,7 +470,7 @@ class FastSearch:
                         return torch.softmax(net.heads_out(o, E=E_cap, L=L_cap, has_dec=False), 1)
                     return net(o, None, policy=False, E=E_cap, L=L_cap, has_dec=False)[1].float()
                 if self.compile:
-                    val_dec = torch.compile(val_dec, dynamic=True)
+                    # Only torch.compile hot zero-decision path (~95% of batches); rare `dec` paths run eager in CUDA graphs.
                     val_nodec = torch.compile(val_nodec, dynamic=True)
 
                 def fn_dec(o, m, rows=None):

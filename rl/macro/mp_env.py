@@ -71,7 +71,6 @@ def _worker_loop(conn, wid: int, n_local: int, seed: int, character: str | None,
             e.character,
             tuple((c.cid, c.upgrade, c.enchant, c.growth) for c in e.deck),
             tuple(e.relics),
-            tuple(e.potions),
             e.max_energy,
             e.max_hp,
         )
@@ -79,29 +78,25 @@ def _worker_loop(conn, wid: int, n_local: int, seed: int, character: str | None,
     def _phi_meta_for(idxs: list[int], need_phi: bool):
         if not need_phi or not idxs:
             return None
-        hp_fracs = np.empty(len(idxs), np.float32)
-        golds = np.empty(len(idxs), np.float32)
         changed = []  # (pos_in_idxs, local_i, base_scen_dict)
         for pos, i in enumerate(idxs):
             e = envs[i]
-            hp_fracs[pos] = e.hp / max(1.0, float(e.max_hp))
-            golds[pos] = float(min(e.gold, 500))
             sig = _phi_sig(e)
             if sig != last_phi_sig[i]:
                 last_phi_sig[i] = sig
-                hp_ref = max(1, int(round(0.90 * e.max_hp)))
+                hp_ref = max(1, int(round(0.85 * e.max_hp)))
                 base = {
                     "name": "phi", "ascension": 10, "character": e.character,
                     "hp": hp_ref, "max_hp": int(e.max_hp),
                     "max_energy": int(e.max_energy), "base_orb_slots": int(e.base_orb_slots),
-                    "max_potion_slots": int(e.max_potion_slots), "gold": int(e.gold),
+                    "max_potion_slots": int(e.max_potion_slots), "gold": 0,
                     "seed": "phi-0", "total_floor": 33, "act": 1,
                     "deck": [c.to_scenario() for c in e.deck[:56]],
                     "relics": list(e.relics[:40]),
-                    "potions": [{"id": p, "slot": k} for k, p in enumerate(e.potions)],
+                    "potions": [],
                 }
                 changed.append((pos, i, base))
-        return (hp_fracs, golds, changed)
+        return changed
 
     def _encode_dec(need_phi: bool = False):
         dec_idx = [i for i in range(n_local) if env_t[i] < T and not pending_combat[i]]
