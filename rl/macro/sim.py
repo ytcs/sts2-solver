@@ -180,14 +180,19 @@ def _finalize_map(rows: int, edges: list[dict[int, set[int]]], active: list[set[
                     grid_edges[r, c, d_col] = True
     reach: dict[tuple[int, int], np.ndarray] = {}
     reach_rc: dict[tuple[int, int], np.ndarray] = {}
+    reach_sets: dict[tuple[int, int], set[tuple[int, int]]] = {}
     for r in range(rows - 1, -1, -1):
         for c in active[r]:
-            rm = np.zeros((MAX_MAP_ROWS, MAP_COLS), np.bool_)
-            rm[r, c] = True
+            rs: set[tuple[int, int]] = {(r, c)}
             for nc in edges[r][c]:
-                rm |= reach[(r + 1, nc)]
+                rs.update(reach_sets[(r + 1, nc)])
+            reach_sets[(r, c)] = rs
+            rm = np.zeros((MAX_MAP_ROWS, MAP_COLS), np.bool_)
+            pts = sorted(rs)
+            for rr, cc in pts:
+                rm[rr, cc] = True
             reach[(r, c)] = rm
-            reach_rc[(r, c)] = np.argwhere(rm).astype(np.int64)
+            reach_rc[(r, c)] = np.asarray(pts, dtype=np.int64)
     return dict(
         rows=rows, edges=edges, active=active, rtype=rtype, sub=sub,
         grid_room=grid_room, grid_edges=grid_edges, reach=reach, reach_rc=reach_rc,
@@ -496,6 +501,44 @@ class MacroRunEnv:
         self._start_act(0)
         return self
 
+    def clone_light(self, rng_seed: int) -> MacroRunEnv:
+        """Fast (~20x vs deepcopy) zero-leak shallow clone for deterministic lookahead.
+
+        Shares immutable `self.map` by reference (never mutated in place; GoldenCompass replaces `self.map`)
+        and assigns a fresh independent `random.Random(rng_seed)` so real RNG state is never peeked.
+        """
+        c = MacroRunEnv.__new__(MacroRunEnv)
+        c.__dict__.update(self.__dict__)
+        c.rng = random.Random(rng_seed)
+        c.deck = [DeckCard(x.cid, x.upgrade, x.enchant, x.enchant_amt, x.growth, x.guilty_combats) for x in self.deck]
+        c.relics = list(self.relics)
+        c.relic_props = dict(self.relic_props)
+        c.potions = list(self.potions)
+        c.visited_events = set(self.visited_events)
+        c.options = list(self.options)
+        c.pending_combat = dict(self.pending_combat) if self.pending_combat is not None else None
+        c.post_combat_queue = list(self.post_combat_queue)
+        gb = RelicGrabBag.__new__(RelicGrabBag)
+        gb.rng = c.rng
+        gb.player_bags = {k: list(v) for k, v in self.grab_bag.player_bags.items()}
+        gb.shared_bags = {k: list(v) for k, v in self.grab_bag.shared_bags.items()}
+        gb.purged_late = self.grab_bag.purged_late
+        c.grab_bag = gb
+        c.fur_coat_nodes = set(self.fur_coat_nodes)
+        c.wax_relics = list(self.wax_relics)
+        c.paels_tooth_cards = [DeckCard(x.cid, x.upgrade, x.enchant, x.enchant_amt, x.growth, x.guilty_combats) for x in self.paels_tooth_cards]
+        c._rest_taken = set(self._rest_taken)
+        c._fake_shop_items = list(self._fake_shop_items)
+        if hasattr(self, "_shop_items"):
+            c._shop_items = list(self._shop_items)
+        if hasattr(self, "_shop_seen_cards"):
+            c._shop_seen_cards = set(self._shop_seen_cards)
+        c.act_order = list(self.act_order)
+        c.unknown_odds = dict(self.unknown_odds)
+        c.used_encounters = set(self.used_encounters)
+        c.bosses = list(self.bosses)
+        return c
+
     def _start_act(self, act: int):
         self.act = act
         self.act_name = self.act_order[act]
@@ -758,14 +801,34 @@ class MacroRunEnv:
             return fresh
         return [e for e in pool if e != self._last_elite] or pool
 
-    def eligible_event_mask(self) -> np.ndarray:
+    def _event_deck_stats(self) -> tuple[int, int, bool, int, int, bool, bool]:
+        """Precompute deck/relic summary counts once per `eligible_event_mask` call (~8x faster than rescanning per event)."""
+        strikes = 0
+        defends = 0
+        removable = 0
+        enchantable = False
+        for c in self.deck:
+            cid = c.cid
+            if cid.startswith("STRIKE_"):
+                strikes += 1
+            elif cid.startswith("DEFEND_"):
+                defends += 1
+            if self._is_removable(c):
+                removable += 1
+                if c.enchant is None:
+                    enchantable = True
+        tradable = sum(1 for r in self.relics if self._is_tradable_relic(r))
+        return strikes, defends, (strikes > 0 or defends > 0), removable, tradable, enchantable, self._has_event_pet()
+
+    def eligible_event_mask(self, deck_stats: tuple[int, int, bool, int, int, bool, bool] | None = None) -> np.ndarray:
         """Binary mask `(N_EVENTS,)` of currently eligible unvisited events in this Act given current run state."""
         m = np.zeros(N_EVENTS, dtype=np.float32)
         if self.act == 2 and any(c.cid == "LANTERN_KEY" for c in self.deck) and "WarHistorianRepy" not in self.visited_events:
             m[EVENT_ID["WarHistorianRepy"]] = 1.0
             return m
+        ds = deck_stats if deck_stats is not None else self._event_deck_stats()
         for ev in EVENTS_BY_ACT[self.act_name]:
-            if self._event_allowed(ev):
+            if self._event_allowed(ev, deck_stats=ds):
                 m[EVENT_ID[ev["id"]]] = 1.0
         return m
 
@@ -1075,13 +1138,15 @@ class MacroRunEnv:
         self.options = opts[:MAX_OPTIONS]
 
     # ---- Events ----
-    def _event_allowed(self, ev: dict) -> bool:
+    def _event_allowed(self, ev: dict, deck_stats: tuple[int, int, bool, int, int, bool, bool] | None = None) -> bool:
         if ev["id"] in self.visited_events:
             return False
         # FakeMerchant special condition: Act >= 1 and (Gold >= 100 or has FOUL_POTION)
         if ev["id"] == "FakeMerchant":
             return self.act >= 1 and (self.gold >= 100 or "FOUL_POTION" in self.potions)
         cond = ev.get("condition") or {}
+        if not cond:
+            return True
         if "min_act" in cond and self.act < cond["min_act"]:
             return False
         if "max_act" in cond and self.act > cond["max_act"]:
@@ -1098,27 +1163,46 @@ class MacroRunEnv:
             return False
         if "min_potions" in cond and len(self.potions) < cond["min_potions"]:
             return False
-        if "min_basic_strikes" in cond:
-            if sum(1 for c in self.deck if c.cid.startswith("STRIKE_")) < cond["min_basic_strikes"]:
+        if deck_stats is not None:
+            strikes, defends, has_basic, removable, tradable, enchantable, has_pet = deck_stats
+            if "min_basic_strikes" in cond and strikes < cond["min_basic_strikes"]:
                 return False
-        if "min_basic_defends" in cond:
-            if sum(1 for c in self.deck if c.cid.startswith("DEFEND_")) < cond["min_basic_defends"]:
+            if "min_basic_defends" in cond and defends < cond["min_basic_defends"]:
                 return False
-        if cond.get("has_basic"):
-            if not any(c.cid.startswith(("STRIKE_", "DEFEND_")) for c in self.deck):
+            if cond.get("has_basic") and not has_basic:
                 return False
-        if "min_removable" in cond and self._removable_count() < cond["min_removable"]:
-            return False
-        if "min_transformable" in cond and self._removable_count() < cond["min_transformable"]:
-            return False
-        if "min_tradable_relics" in cond:
-            if sum(1 for r in self.relics if self._is_tradable_relic(r)) < cond["min_tradable_relics"]:
+            if "min_removable" in cond and removable < cond["min_removable"]:
                 return False
-        if cond.get("deck_enchantable"):
-            if not any(c.enchant is None and self._is_removable(c) for c in self.deck):
+            if "min_transformable" in cond and removable < cond["min_transformable"]:
                 return False
-        if cond.get("no_event_pet") and self._has_event_pet():
-            return False
+            if "min_tradable_relics" in cond and tradable < cond["min_tradable_relics"]:
+                return False
+            if cond.get("deck_enchantable") and not enchantable:
+                return False
+            if cond.get("no_event_pet") and has_pet:
+                return False
+        else:
+            if "min_basic_strikes" in cond:
+                if sum(1 for c in self.deck if c.cid.startswith("STRIKE_")) < cond["min_basic_strikes"]:
+                    return False
+            if "min_basic_defends" in cond:
+                if sum(1 for c in self.deck if c.cid.startswith("DEFEND_")) < cond["min_basic_defends"]:
+                    return False
+            if cond.get("has_basic"):
+                if not any(c.cid.startswith(("STRIKE_", "DEFEND_")) for c in self.deck):
+                    return False
+            if "min_removable" in cond and self._removable_count() < cond["min_removable"]:
+                return False
+            if "min_transformable" in cond and self._removable_count() < cond["min_transformable"]:
+                return False
+            if "min_tradable_relics" in cond:
+                if sum(1 for r in self.relics if self._is_tradable_relic(r)) < cond["min_tradable_relics"]:
+                    return False
+            if cond.get("deck_enchantable"):
+                if not any(c.enchant is None and self._is_removable(c) for c in self.deck):
+                    return False
+            if cond.get("no_event_pet") and self._has_event_pet():
+                return False
         if "not_ancient" in cond and self.ancient == str(cond["not_ancient"]).upper():
             return False
         return True
@@ -2241,13 +2325,48 @@ class HeuristicBackend:
 class PredictorBackend:
     """Fast GPU Dyna surrogate backend: 1 batched forward pass of Stage 4/5 net per combat (~1,000+ runs/s)."""
 
-    def __init__(self, net, device=None, shuffles: int = 2, batch: int = 2048):
+    def __init__(self, net, device=None, shuffles: int = 2, batch: int = 2048, compile_net: bool = True):
+        import torch
         from model import DEV, EntityTransformer
         self.net = net.eval()
         self.device = device or DEV
         self.shuffles = shuffles
         self.batch = batch
         self.is_eg = isinstance(net, EntityTransformer) and net.entity_goals
+        # Precompute CPU obs offsets for zero-sync bucketed (E, L) shape inference
+        C = self.net.C
+        SEC = self.net.SEC
+        self._enemy_off = SEC["enemies"][0]
+        self._enemy_stride = C["ENEMY_F"]
+        self._enemy_max = C["OBS_MAX_ENEMIES"]
+        self._pile_slices = [(SEC[nm][0], SEC[nm][0] + SEC[nm][1]) for nm in ("draw", "discard", "exhaust")]
+        self._fn_eg = None
+        if compile_net and self.device.type == "cuda" and self.is_eg:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            try:
+                def _eg_call(ob, hp_k, gw, pk, rg, E, L):
+                    return self.net.heads_out_goals(
+                        ob,
+                        goals={"hp_knots": hp_k, "global_w": gw, "pot_keep": pk, "relic_goals": rg},
+                        E=E, L=L, has_dec=False,
+                    )
+                self._fn_eg = torch.compile(_eg_call, dynamic=True)
+            except Exception:
+                self._fn_eg = None
+
+    def _bucket_shapes(self, obs_np: np.ndarray) -> tuple[int, int]:
+        occ = (obs_np[:, self._enemy_off:self._enemy_off + self._enemy_max * self._enemy_stride:self._enemy_stride] > 0.5).any(0)
+        raw_E = int(np.flatnonzero(occ)[-1]) + 1 if occ.any() else 1
+        E = 4 if raw_E <= 4 else (8 if raw_E <= 8 else self._enemy_max)
+        raw_L = 1
+        for a, b in self._pile_slices:
+            pv = obs_np[:, a:b:2]
+            nz = (pv > 0.5).any(0)
+            if nz.any():
+                raw_L = max(raw_L, int(np.flatnonzero(nz)[-1]) + 1)
+        L = 32 if raw_L <= 32 else 64
+        return E, L
 
     @staticmethod
     def _stochastic_int(x: float, rng: np.random.Generator) -> int:
@@ -2300,17 +2419,22 @@ class PredictorBackend:
         with torch.no_grad():
             use_amp = (self.device.type == "cuda")
             for b in range(0, M, self.batch):
-                ob = torch.from_numpy(obs[b:b + self.batch]).to(self.device)
+                obs_b = obs[b:b + self.batch]
+                E_b, L_b = self._bucket_shapes(obs_b)
+                ob = torch.from_numpy(obs_b).to(self.device, non_blocking=True)
                 with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
                     if self.is_eg:
-                        gb = {k: torch.from_numpy(v[b:b + self.batch]).to(self.device) for k, v in goals_tiled.items()}
-                        ol, rn, pkl, srl, _, _ = self.net.heads_out_goals(ob, gb)
+                        gb = {k: torch.from_numpy(v[b:b + self.batch]).to(self.device, non_blocking=True) for k, v in goals_tiled.items()}
+                        if self._fn_eg is not None:
+                            ol, rn, pkl, srl, _, _ = self._fn_eg(ob, gb["hp_knots"], gb["global_w"], gb["pot_keep"], gb["relic_goals"], E_b, L_b)
+                        else:
+                            ol, rn, pkl, srl, _, _ = self.net.heads_out_goals(ob, gb, E=E_b, L=L_b, has_dec=False)
                         P_out[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
                         PK_out[b:b + self.batch] = torch.sigmoid(pkl.float()).cpu().numpy()
                         SR_out[b:b + self.batch] = torch.sigmoid(srl.float()).cpu().numpy()
                         R_out[b:b + self.batch] = (rn.float().cpu().numpy() * H.GLOBAL_SCALE[None, :])
                     else:
-                        ol = self.net.heads_out(ob)
+                        ol = self.net.heads_out(ob, E=E_b, L=L_b, has_dec=False)
                         P_out[b:b + self.batch] = torch.softmax(ol.float(), 1).cpu().numpy()
 
         P_avg = P_out.reshape(self.shuffles, n, H.NC).mean(0)
@@ -2397,7 +2521,7 @@ class RealCombatBackend:
         if fs is None:
             fs = FastSearch(
                 self.net, M=M, K=K, cover=cover, exact_turn=exact_turn, hp_cap=True,
-                roots=256, groups=1, amp=(self.device.type == "cuda"),
+                roots=256, groups=2, amp=(self.device.type == "cuda"),
                 pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
                 gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0),
             )

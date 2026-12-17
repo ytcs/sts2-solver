@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(ROOT, "rl"))
 import heads as H  # noqa: E402
 import sts2  # noqa: E402
 from model import DEV  # noqa: E402
-from .model import MacroNet, encode_run_batch, to_device  # noqa: E402
+from .model import MacroNet, encode_shadow_batch, to_device  # noqa: E402
 from .sim import MAX_POTIONS, SETUP_RELIC_NAME, SETUP_RELICS, MacroRunEnv  # noqa: E402
 
 
@@ -41,13 +41,13 @@ def shadow_goals(macro_net: MacroNet, envs: list[MacroRunEnv], dev=DEV) -> dict[
     if n == 0:
         return dict(hp_knots=hp_knots, global_w=global_w, pot_keep=pot_keep, relic_goals=relic_goals)
 
-    # Build flat list of (env, override) queries + index maps
-    q_envs: list[MacroRunEnv] = []
+    # Build flat list of (owner_idx, override) queries + index maps
+    q_owners: list[int] = []
     q_ovs: list[dict] = []
     meta: list[tuple[int, str, int]] = []
 
     def add(i: int, tag: str, aux: int, ov: dict):
-        q_envs.append(envs[i])
+        q_owners.append(i)
         q_ovs.append(ov)
         meta.append((i, tag, aux))
 
@@ -87,11 +87,11 @@ def shadow_goals(macro_net: MacroNet, envs: list[MacroRunEnv], dev=DEV) -> dict[
         if len(e.potions) < e.max_potion_slots and "SOZU" not in e.relics:
             add(i, "pgain", 0, {"potions": e.potions + ["FIRE_POTION"]})
 
-    if not q_envs:
+    if not q_owners:
         return dict(hp_knots=hp_knots, global_w=global_w, pot_keep=pot_keep, relic_goals=relic_goals)
 
-    # One batched GPU forward pass through screen-invariant V_macro(state)
-    batch = to_device(encode_run_batch(q_envs, overrides=q_ovs), dev=dev)
+    # One batched GPU forward pass through screen-invariant V_macro(state) using fast base-once + patch encoding
+    batch = to_device(encode_shadow_batch(envs, q_owners, q_ovs), dev=dev)
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
         _, v_logits = macro_net(batch, policy=False, state_only=True)
     v_win = torch.sigmoid(v_logits.float()).cpu().numpy()

@@ -221,10 +221,15 @@ def train(a):
         for p in ema_net.parameters():
             p.requires_grad_(False)
 
-    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=a.wd, eps=1e-5)
+    if DEV.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    net_params = list(net.parameters())
+    ema_params = list(ema_net.parameters()) if ema_net is not None else []
+    opt = torch.optim.AdamW(net_params, lr=a.lr, weight_decay=a.wd, eps=1e-5)
     amp = a.amp and DEV.type == "cuda"
     use_compile = a.compile and DEV.type == "cuda"
-    fwd_net = torch.compile(net) if use_compile else net
+    fwd_net = torch.compile(net, dynamic=True) if use_compile else net
 
     N, T = a.envs, a.horizon
     env = sts2.VecEnv(N, scenarios, seed=a.seed, max_steps=a.max_steps, win=H.WIN, loss=H.LOSS, hp_bonus=H.HP_BONUS, round_robin=False, turn_cap=H.TURN_CAP)
@@ -449,7 +454,7 @@ def train(a):
 
         # 3. PPO update epochs
         net.train()
-        st = np.zeros(9, np.float64)
+        st_gpu = torch.zeros(9, device=DEV, dtype=torch.float64)
         nb = 0
         opt_step = (upd - 1) * a.epochs * ((B_tot + a.mb - 1) // a.mb)
         for _ep in range(a.epochs):
@@ -519,21 +524,31 @@ def train(a):
                         + a.entity_coef * (pk_loss + sr_loss) - ent_now * ent_loss)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(net.parameters(), a.max_grad_norm)
+                torch.nn.utils.clip_grad_norm_(net_params, a.max_grad_norm)
                 opt.step()
 
                 if ema_net is not None:
                     opt_step += 1
                     decay = min(a.ema, (1.0 + opt_step) / (10.0 + opt_step))
                     with torch.no_grad():
-                        for pe, p in zip(ema_net.parameters(), net.parameters()):
-                            pe.mul_(decay).add_(p, alpha=1.0 - decay)
+                        torch._foreach_mul_(ema_params, decay)
+                        torch._foreach_add_(ema_params, net_params, alpha=1.0 - decay)
 
                 with torch.no_grad():
                     kl = ((old_lp - new_lp) * ch_t).sum() / ch_sum
                     clipfrac = (((ratio - 1.0).abs() > a.clip).float() * ch_t).sum() / ch_sum
-                st += [pg_loss.item(), vf_loss.item(), dist_loss.item(), res_loss.item(), pk_loss.item(), sr_loss.item(), ent_loss.item(), kl.item(), clipfrac.item()]
+                    st_gpu[0] += pg_loss.detach()
+                    st_gpu[1] += vf_loss.detach()
+                    st_gpu[2] += dist_loss.detach()
+                    st_gpu[3] += res_loss.detach()
+                    st_gpu[4] += pk_loss.detach()
+                    st_gpu[5] += sr_loss.detach()
+                    st_gpu[6] += ent_loss.detach()
+                    st_gpu[7] += kl
+                    st_gpu[8] += clipfrac
                 nb += 1
+
+        st = st_gpu.cpu().numpy()
 
         total_steps += B_tot
         dt = time.time() - t0

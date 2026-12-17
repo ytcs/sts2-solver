@@ -62,9 +62,8 @@ def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float =
             if opt.kind == "REROLL" or (opt.kind == "REST_SPECIAL" and opt.payload == "DIG"):
                 skip_pos = True
                 break
-            ce = copy.deepcopy(e)
-            # Strict zero-leak: fresh independent dummy RNG never peeks e.rng!
-            ce.rng = random.Random((e.floor * 1009 + i * 37 + len(e.deck) * 13) ^ 0x5A5A5A5A)
+            # Strict zero-leak: lightweight shallow clone with fresh independent dummy RNG never peeks e.rng!
+            ce = e.clone_light((e.floor * 1009 + i * 37 + len(e.deck) * 13) ^ 0x5A5A5A5A)
             ce.step(i)
             if ce.stage == "combat" and e.screen == "EVENT":
                 skip_pos = True
@@ -76,18 +75,17 @@ def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float =
                 for j, o in enumerate(ce.options):
                     if o.kind == "SKIP":
                         continue
-                    key = (o.kind, o.cid, o.upgrade, getattr(o, "payload", None))
-                    if o.kind in ("PICK_DECK", "UPGRADE_CARD", "REMOVE_CARD", "DUP_CARD", "TRANSFORM_CARD") and isinstance(o.payload, int) and 0 <= o.payload < len(ce.deck):
-                        dc = ce.deck[o.payload]
-                        key = (o.kind, dc.cid, dc.upgrade, dc.enchant, dc.enchant_amt)
+                    key = (o.kind, o.card_id, o.upgrade, getattr(o, "price", 0))
+                    if isinstance(o.payload, tuple) and len(o.payload) >= 2 and isinstance(o.payload[1], int) and 0 <= o.payload[1] < len(ce.deck):
+                        dc = ce.deck[o.payload[1]]
+                        key = (o.kind, dc.cid, dc.upgrade, dc.enchant, dc.enchant_amt, dc.growth)
                     if key not in seen_keys:
                         seen_keys.add(key)
                         pick_idxs.append(j)
                 if not pick_idxs:
                     pick_idxs = list(range(len(ce.options)))
                 for j in pick_idxs:
-                    ce2 = copy.deepcopy(ce)
-                    ce2.rng = random.Random((e.floor * 1009 + i * 37 + j * 131 + len(e.deck) * 13) ^ 0x3C3C3C3C)
+                    ce2 = ce.clone_light((e.floor * 1009 + i * 37 + j * 131 + len(e.deck) * 13) ^ 0x3C3C3C3C)
                     ce2.step(j)
                     pos_cands.append((i, ce2))
             else:

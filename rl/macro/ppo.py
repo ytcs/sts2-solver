@@ -140,12 +140,16 @@ def save_macro(path: str, net: MacroNet, net_args: dict, step: int):
 
 def train(a):
     torch.manual_seed(a.seed)
+    if DEV.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     rng = np.random.default_rng(a.seed)
+    use_compile = (not a.no_compile) and (DEV.type == "cuda")
     if a.backend == "heuristic":
         backend = HeuristicBackend()
     else:
         cnet = load_combat(a.combat_ckpt)
-        backend = PredictorBackend(cnet, device=DEV, shuffles=a.shuffles) if a.backend == "predictor" else RealCombatBackend(cnet, device=DEV)
+        backend = PredictorBackend(cnet, device=DEV, shuffles=a.shuffles, compile_net=use_compile) if a.backend == "predictor" else RealCombatBackend(cnet, device=DEV)
 
     if a.init:
         net = load_macro(a.init, dev=DEV, force_map_ctx=a.map_ctx).train()
@@ -168,13 +172,26 @@ def train(a):
     if ema_net is not None:
         for p in ema_net.parameters():
             p.requires_grad_(False)
+    net_params = list(net.parameters())
+    ema_params = list(ema_net.parameters()) if ema_net is not None else []
 
-    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=a.wd, eps=1e-5)
+    run_net = net
+    run_ema = ema_net
+    if use_compile:
+        try:
+            run_net = torch.compile(net, dynamic=True)
+            if ema_net is not None:
+                run_ema = torch.compile(ema_net, dynamic=True)
+        except Exception as exc:
+            print(f"WARN: torch.compile disabled ({exc})", flush=True)
+            run_net, run_ema = net, ema_net
+
+    opt = torch.optim.AdamW(net_params, lr=a.lr, weight_decay=a.wd, eps=1e-5)
     amp = a.amp and DEV.type == "cuda"
     N, T = a.envs, a.horizon
     vec = VecMacroEnv(N, backend, seed=a.seed, character=a.character)
-    n_params = sum(p.numel() for p in net.parameters())
-    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params), dev={DEV}, amp={amp}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}", flush=True)
+    n_params = sum(p.numel() for p in net_params)
+    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params), dev={DEV}, amp={amp}, compile={run_net is not net}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}", flush=True)
 
     total_steps = 0
     ep_wins, ep_floors = [], []
@@ -192,7 +209,7 @@ def train(a):
         net.eval()
         recent_win = float(np.mean(ep_wins[-500:])) if ep_wins else 0.0
         prog_w = a.progress_coef * max(0.0, 1.0 - recent_win / max(a.progress_zero_win, 1e-6)) if a.progress_coef > 0 else 0.0
-        s_net = ema_net if ema_net is not None else net
+        s_net = run_ema if run_ema is not None else run_net
         use_sh_now = a.use_shadow and (upd > a.shadow_warmup) and (recent_win >= 0.02 or upd > (a.updates * 2) // 3)
         shadow_fn = (lambda c_envs: shadow_goals(s_net, c_envs, dev=DEV)) if use_sh_now else None
         step_batches = []
@@ -208,7 +225,7 @@ def train(a):
             with torch.no_grad():
                 bt = to_device(b_np, dev=DEV)
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                    lg, vl = net(bt, policy=True)
+                    lg, vl = run_net(bt, policy=True)
                 lp = F.log_softmax(lg.float(), dim=-1)
                 act = torch.multinomial(lp.exp(), 1).squeeze(1)
                 logp = lp.gather(1, act.unsqueeze(1)).squeeze(1)
@@ -249,7 +266,7 @@ def train(a):
         with torch.no_grad():
             last_bt = to_device(encode_run_batch(vec.envs), dev=DEV)
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                _, last_vl = net(last_bt, policy=False)
+                _, last_vl = run_net(last_bt, policy=False)
             last_val = torch.sigmoid(last_vl.float()).cpu().numpy()
 
         # Undiscounted GAE (gamma=1.0 for pure P(win the run)) + realized run win target for BCE
@@ -271,33 +288,33 @@ def train(a):
 
         flat_b = _stack_batches(step_batches)
         B_tot = T * N
-        f_act = b_act.reshape(B_tot)
-        f_logp = b_logp.reshape(B_tot)
-        f_adv = adv.reshape(B_tot)
-        f_ret = ret.reshape(B_tot)
-        f_wt = ep_win_t.reshape(B_tot)
         f_choice = (flat_b["opt_mask"].sum(1) > 1).astype(np.float32)
+        # Move entire rollout buffer (~182 MB) to GPU once per update instead of 2,500+ H2D copies
+        flat_gpu = {k: torch.from_numpy(v).to(DEV, non_blocking=True) for k, v in flat_b.items()}
+        act_gpu = torch.from_numpy(b_act.reshape(B_tot)).to(DEV, non_blocking=True)
+        logp_gpu = torch.from_numpy(b_logp.reshape(B_tot)).to(DEV, non_blocking=True)
+        adv_gpu = torch.from_numpy(adv.reshape(B_tot)).to(DEV, non_blocking=True)
+        ret_gpu = torch.from_numpy(ret.reshape(B_tot)).to(DEV, non_blocking=True)
+        ch_gpu = torch.from_numpy(f_choice).to(DEV, non_blocking=True)
 
         net.train()
-        st = np.zeros(6, np.float64)
+        st_gpu = torch.zeros(6, device=DEV, dtype=torch.float64)
         nb = 0
         opt_step = (upd - 1) * a.epochs * ((B_tot + a.mb - 1) // a.mb)
         for _ep in range(a.epochs):
-            perm = rng.permutation(B_tot)
+            perm_t = torch.randperm(B_tot, device=DEV)
             for s0 in range(0, B_tot, a.mb):
-                ib = perm[s0:s0 + a.mb]
-                bt = {k: torch.from_numpy(v[ib]).to(DEV, non_blocking=True) for k, v in flat_b.items()}
-                at = torch.from_numpy(f_act[ib]).to(DEV, non_blocking=True)
-                old_lp = torch.from_numpy(f_logp[ib]).to(DEV, non_blocking=True)
-                adv_t = torch.from_numpy(f_adv[ib]).to(DEV, non_blocking=True)
-                ret_t = torch.from_numpy(f_ret[ib]).to(DEV, non_blocking=True)
-                wt_t = torch.from_numpy(f_wt[ib]).to(DEV, non_blocking=True)
-                ch_t = torch.from_numpy(f_choice[ib]).to(DEV, non_blocking=True)
+                ib = perm_t[s0:s0 + a.mb]
+                bt = {k: v[ib] for k, v in flat_gpu.items()}
+                at = act_gpu[ib]
+                old_lp = logp_gpu[ib]
+                adv_t = adv_gpu[ib]
+                ret_t = ret_gpu[ib]
+                ch_t = ch_gpu[ib]
                 adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
 
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                    lg, vl = net(bt, policy=True)
-                    _, vl_state = net(bt, policy=False, state_only=True)
+                    lg, vl, vl_state = run_net(bt, policy=True, both=True)
 
                 lp = F.log_softmax(lg.float(), dim=-1)
                 new_lp = lp.gather(1, at.unsqueeze(1)).squeeze(1)
@@ -315,22 +332,28 @@ def train(a):
                 loss = pg_loss + a.vf_coef * vf_loss - ent_now * ent_loss
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(net_params, 1.0)
                 opt.step()
 
                 if ema_net is not None:
                     opt_step += 1
                     decay = min(a.ema, (1.0 + opt_step) / (10.0 + opt_step))
                     with torch.no_grad():
-                        for pe, p in zip(ema_net.parameters(), net.parameters()):
-                            pe.mul_(decay).add_(p, alpha=1.0 - decay)
+                        torch._foreach_mul_(ema_params, decay)
+                        torch._foreach_add_(ema_params, net_params, alpha=1.0 - decay)
 
                 with torch.no_grad():
                     kl = ((old_lp - new_lp) * ch_t).sum() / ch_sum
                     clipfrac = (((ratio - 1.0).abs() > a.clip).float() * ch_t).sum() / ch_sum
-                st += [pg_loss.item(), vf_loss.item(), ent_loss.item(), kl.item(), clipfrac.item(), torch.sigmoid(vl.float()).mean().item()]
+                    st_gpu[0] += pg_loss.detach()
+                    st_gpu[1] += vf_loss.detach()
+                    st_gpu[2] += ent_loss.detach()
+                    st_gpu[3] += kl
+                    st_gpu[4] += clipfrac
+                    st_gpu[5] += torch.sigmoid(vl.detach().float()).mean()
                 nb += 1
 
+        st = st_gpu.cpu().numpy()
         total_steps += B_tot
         dt = time.time() - t0
         if upd == 1 or upd % a.log_every == 0 or upd == a.updates:
@@ -342,7 +365,7 @@ def train(a):
                   f"pg={st[0]:+.4f} vf={st[1]:.4f} ent={st[2]:.3f} kl={st[3]:.4f} clip={st[4]:.2f} lr={lr_now:.2e}", flush=True)
 
         if a.eval_every > 0 and (upd % a.eval_every == 0 or upd == a.updates):
-            ev_net = ema_net if ema_net is not None else net
+            ev_net = run_ema if run_ema is not None else run_net
             ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV)
             bc = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
             print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
@@ -396,6 +419,7 @@ def main():
     ap.add_argument("--progress-mode", choices=["linear", "convex"], default="convex", help="convex rewards Act 2/3 Boss kills heavily instead of cowardly Act 1/2 floor-farming")
     ap.add_argument("--progress-zero-win", type=float, default=0.25, help="win rate at which progress_coef reaches 0.0 (pure P(win) thereafter)")
     ap.add_argument("--amp", action="store_true")
+    ap.add_argument("--no-compile", action="store_true", help="disable torch.compile on CUDA")
     ap.add_argument("--log-every", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--eval-runs", type=int, default=64)

@@ -114,18 +114,23 @@ def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
 def eval_metrics(net, obs, cls, goals, idx, kind=None, mb=1024, amp=False):
     net.eval()
     is_eg = isinstance(net, EntityTransformer) and net.entity_goals
+    C, SEC = net.C, net.SEC
+    e_off, e_stride, e_max = SEC["enemies"][0], C["ENEMY_F"], C["OBS_MAX_ENEMIES"]
     p_win = np.empty(len(idx), np.float32)
     nll_sum = 0.0
     for s0 in range(0, len(idx), mb):
         ib = idx[s0:s0 + mb]
-        ot = torch.from_numpy(obs[ib]).to(DEV)
-        ct = torch.from_numpy(cls[ib]).to(DEV)
+        ob_np = obs[ib]
+        occ = (ob_np[:, e_off:e_off + e_max * e_stride:e_stride] > 0.5).any(0)
+        E_b = int(np.flatnonzero(occ)[-1]) + 1 if occ.any() else 1
+        ot = torch.from_numpy(ob_np).to(DEV, non_blocking=True)
+        ct = torch.from_numpy(cls[ib]).to(DEV, non_blocking=True)
         with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp and DEV.type == "cuda"):
             if is_eg and goals is not None:
-                gb = {k: torch.from_numpy(v[ib]).to(DEV) for k, v in goals.items()}
-                ol = net.heads_out_goals(ot, gb)[0]
+                gb = {k: torch.from_numpy(v[ib]).to(DEV, non_blocking=True) for k, v in goals.items()}
+                ol = net.heads_out_goals(ot, gb, E=E_b, L=64, has_dec=False)[0]
             else:
-                ol = net.heads_out(ot)
+                ol = net.heads_out(ot, E=E_b, L=64, has_dec=False)
         pr = torch.softmax(ol.float(), 1)
         p_win[s0:s0 + len(ib)] = (1.0 - pr[:, 0]).cpu().numpy()
         nll_sum += float(-(hl_gauss(ct) * F.log_softmax(ol.float(), 1)).sum(1).sum().item())
@@ -168,6 +173,9 @@ def main():
     a = ap.parse_args()
 
     torch.manual_seed(a.seed)
+    if DEV.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     rng = np.random.default_rng(a.seed)
     ck = torch.load(a.init, map_location="cpu", weights_only=False)
     net = load_combat(a.init).to(DEV)
@@ -211,6 +219,8 @@ def main():
     K_pot = sts2.names()["worth_pot"]
     bit_shifts = np.arange(K_pot, dtype=np.int64)[None, :]
 
+    C, SEC = net.C, net.SEC
+    e_off, e_stride, e_max = SEC["enemies"][0], C["ENEMY_F"], C["OBS_MAX_ENEMIES"]
     best_nll = before["nll"]
     best_sd = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
     for ep in range(1, a.epochs + 1):
@@ -218,15 +228,18 @@ def main():
         order = tr_idx[rng.permutation(len(tr_idx))]
         for s0 in range(0, len(order), a.mb):
             ib = order[s0:s0 + a.mb]
-            ot = torch.from_numpy(obs[ib]).to(DEV)
-            ct = torch.from_numpy(cls[ib]).to(DEV)
-            rt = torch.from_numpy(g_res[ib]).to(DEV) / sc_t
+            ob_np = obs[ib]
+            occ = (ob_np[:, e_off:e_off + e_max * e_stride:e_stride] > 0.5).any(0)
+            E_b = int(np.flatnonzero(occ)[-1]) + 1 if occ.any() else 1
+            ot = torch.from_numpy(ob_np).to(DEV, non_blocking=True)
+            ct = torch.from_numpy(cls[ib]).to(DEV, non_blocking=True)
+            rt = torch.from_numpy(g_res[ib]).to(DEV, non_blocking=True) / sc_t
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=a.amp and DEV.type == "cuda"):
                 if is_eg and goals is not None:
-                    gb = {k: torch.from_numpy(v[ib]).to(DEV) for k, v in goals.items()}
-                    ol, rn, pkl, srl, _, _ = net.heads_out_goals(ot, gb)
+                    gb = {k: torch.from_numpy(v[ib]).to(DEV, non_blocking=True) for k, v in goals.items()}
+                    ol, rn, pkl, srl, _, _ = net.heads_out_goals(ot, gb, E=E_b, L=64, has_dec=False)
                 else:
-                    ol = net.heads_out(ot)
+                    ol = net.heads_out(ot, E=E_b, L=64, has_dec=False)
                     rn = pkl = srl = None
             wt = torch.from_numpy(row_w[ib]).to(DEV)
             loss = (-(hl_gauss(ct) * F.log_softmax(ol.float(), 1)).sum(1) * wt).mean()

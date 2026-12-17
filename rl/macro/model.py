@@ -259,6 +259,100 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
     )
 
 
+def encode_shadow_batch(envs: list[MacroRunEnv], owners: list[int], overrides: list[dict]) -> dict[str, np.ndarray]:
+    """Fast (~8-10x) bit-identical base-once + patch encoder for `shadow_goals` counterfactual queries."""
+    # Encode the unique combat envs once (using override={} so options are skipped cleanly)
+    n = len(envs)
+    base = encode_run_batch(envs, overrides=[{} for _ in range(n)])
+    ow = np.asarray(owners, dtype=np.int64)
+    out = {k: v[ow].copy() for k, v in base.items()}
+    # Precompute deck stats & Counter once per unique env that needs overrides
+    deck_stats_cache: dict[int, tuple] = {}
+    deck_items_cache: dict[int, list] = {}
+    glob = out["glob"]
+    elig_events = out["elig_events"]
+    pot_id = out["pot_id"]
+    rel_val = out["rel_val"]
+    deck_cid = out["deck_cid"]
+    deck_upg = out["deck_upg"]
+    deck_enc = out["deck_enc"]
+    deck_cnt = out["deck_cnt"]
+    deck_grow = out["deck_grow"]
+
+    for q, (ei, ov) in enumerate(zip(owners, overrides)):
+        if not ov:
+            continue
+        e = envs[ei]
+        changed_ev = False
+        hp = e.hp
+        max_hp = e.max_hp
+        gold = e.gold
+        pots = e.potions
+        if "hp" in ov or "max_hp" in ov:
+            hp = ov.get("hp", e.hp)
+            max_hp = ov.get("max_hp", e.max_hp)
+            glob[q, 0] = hp / max(1.0, float(max_hp))
+            glob[q, 1] = np.log1p(max(0, hp)) / 5.0
+            glob[q, 2] = np.log1p(max(1, max_hp)) / 5.0
+            changed_ev = True
+        if "gold" in ov:
+            gold = ov["gold"]
+            glob[q, 3] = np.log1p(max(0, gold)) / 7.0
+            changed_ev = True
+        if "potions" in ov:
+            pots = ov["potions"]
+            pot_id[q].fill(0)
+            for j, p in enumerate(pots[:MAX_POTIONS]):
+                pot_id[q, j] = POTION_ID.get(p, 0) + 1
+            changed_ev = True
+        if changed_ev:
+            ds = deck_stats_cache.get(ei)
+            if ds is None:
+                ds = e._event_deck_stats()
+                deck_stats_cache[ei] = ds
+            old_s = (e.hp, e.max_hp, e.gold, e.potions)
+            e.hp, e.max_hp, e.gold, e.potions = hp, max_hp, gold, pots
+            elig_events[q] = e.eligible_event_mask(deck_stats=ds)
+            e.hp, e.max_hp, e.gold, e.potions = old_s
+        if "relic_props" in ov:
+            rprops = ov["relic_props"]
+            for j, r in enumerate(e.relics[:MAX_RELIC_TOK]):
+                if r != "WUPPY" or e.wuppy_max_hp <= 0:
+                    rel_val[q, j] = float(rprops.get(r, 0)) / 10.0
+        if ov.get("extra_upg") or ov.get("drop_card"):
+            base_items = deck_items_cache.get(ei)
+            if base_items is None:
+                base_items = list(Counter((c.cid, c.upgrade, c.enchant, c.growth) for c in e.deck).items())
+                deck_items_cache[ei] = base_items
+            items = list(base_items)
+            if ov.get("extra_upg") and items:
+                target_i = next((i for i, ((cid, up, _, _), _) in enumerate(items) if up == 0 and not cid.startswith(("STRIKE_", "DEFEND_", "ASCENDERS_BANE"))), None)
+                if target_i is None:
+                    target_i = next((i for i, ((_, up, _, _), _) in enumerate(items) if up == 0), None)
+                if target_i is not None:
+                    (cid, up, en, gr), k = items[target_i]
+                    items[target_i] = ((cid, 1, en, gr), k)
+            if ov.get("drop_card") and len(items) > 1:
+                di = next((i for i, ((cid, _, _, _), _) in enumerate(items) if not cid.startswith(("STRIKE_", "DEFEND_", "ASCENDERS_BANE"))), 0)
+                (cid, up, en, gr), k = items[di]
+                if k > 1:
+                    items[di] = ((cid, up, en, gr), k - 1)
+                else:
+                    items.pop(di)
+            deck_cid[q].fill(0)
+            deck_upg[q].fill(0)
+            deck_enc[q].fill(0)
+            deck_cnt[q].fill(0.0)
+            deck_grow[q].fill(0.0)
+            for j, ((cid, up, en, gr), k) in enumerate(items[:MAX_DECK_UNIQ]):
+                deck_cid[q, j] = CARD_ID.get(cid, 0) + 1
+                deck_upg[q, j] = min(3, max(0, up))
+                deck_enc[q, j] = (ENCH_ID.get(en, 0) + 1) if en else 0
+                deck_cnt[q, j] = np.log1p(k) / 2.0
+                deck_grow[q, j] = np.log1p(max(0, gr)) / 3.0
+    return out
+
+
 class MapDAGEncoder(nn.Module):
     """Vectorized bottom-up DP message-passing encoder over the exact reachable Act map DAG `(16 x 7)`.
 
@@ -418,17 +512,14 @@ class MacroNet(nn.Module):
         if "potion.weight" in sd:
             _copy(self.pot_emb, sd["potion.weight"], keep_pad=True)
 
-    def forward(self, batch: dict[str, torch.Tensor], policy: bool = True, state_only: bool = False):
+    def forward(self, batch: dict[str, torch.Tensor], policy: bool = True, state_only: bool = False, both: bool = False):
         B = batch["glob"].shape[0]
         dev = batch["glob"].device
         tw = self.tok_type.weight
         b_idx = torch.arange(B, device=dev)
 
-        g_in = batch["glob"]
-        if state_only:
-            g_in = g_in.clone()
-            g_in[:, 13] = 0.0  # screen-invariant state value V_macro(state)
-        g_base = self.glob_enc(torch.cat([g_in, self.char_emb(batch["char_id"]), self.act_emb(batch["act_id"])], -1))
+        char_a = self.char_emb(batch["char_id"])
+        act_a = self.act_emb(batch["act_id"])
 
         b_p = batch["boss_id"] > 0
         b_t = self.boss_enc(self.boss_emb(batch["boss_id"])) + tw[1]
@@ -457,27 +548,91 @@ class MacroNet(nn.Module):
         p_p = batch["pot_id"] > 0
         p_t = self.pot_enc(self.pot_emb(batch["pot_id"])) + tw[5]
 
-        # Bottom-up Act map DAG embeddings: (B, 16, 7, d), optionally conditioned on run state (HP/gold/relics/deck/boss)
-        ctx = None
+        ev_t = (self.elig_ev_enc(batch["elig_events"]) + tw[7]).unsqueeze(1)
+        ev_p = torch.ones(B, 1, dtype=torch.bool, device=dev)
+        ones_b1 = torch.ones(B, 1, dtype=torch.bool, device=dev)
+
         if self.map_ctx:
             d_m = (d_t * d_p.float().unsqueeze(-1)).sum(1) / d_p.float().sum(1, keepdim=True).clamp(min=1.0)
             r_m = (r_t * r_p.float().unsqueeze(-1)).sum(1) / r_p.float().sum(1, keepdim=True).clamp(min=1.0)
             b_m = (b_t * b_p.float().unsqueeze(-1)).sum(1) / b_p.float().sum(1, keepdim=True).clamp(min=1.0)
-            ctx = g_base + 0.5 * d_m + 0.5 * r_m + 0.5 * b_m
-        h_map = self.map_enc(batch["map_room"], batch["map_edges"], batch["map_cur"], ctx=ctx)
-        h_cur = h_map[b_idx, batch["map_cur"][:, 0], batch["map_cur"][:, 1]]  # (B, d)
-        g_t = (g_base + h_cur + tw[0]).unsqueeze(1)
+            ent_ctx = 0.5 * d_m + 0.5 * r_m + 0.5 * b_m
+        else:
+            ent_ctx = None
 
         m_p = batch["map_tok_mask"]
         mrc = batch["map_tok_rc"]
-        m_t = h_map[b_idx.unsqueeze(1), mrc[..., 0], mrc[..., 1]] + tw[6]
 
-        ev_t = (self.elig_ev_enc(batch["elig_events"]) + tw[7]).unsqueeze(1)
-        ev_p = torch.ones(B, 1, dtype=torch.bool, device=dev)
+        def _run_map(g_base: torch.Tensor):
+            ctx = (g_base + ent_ctx) if ent_ctx is not None else None
+            return self.map_enc(batch["map_room"], batch["map_edges"], batch["map_cur"], ctx=ctx)
+
+        if both:
+            # Share all entity embeddings across policy+V_opt and screen-invariant V_state passes
+            g_opt = self.glob_enc(torch.cat([batch["glob"], char_a, act_a], -1))
+            g_in_st = batch["glob"].clone()
+            g_in_st[:, 13] = 0.0
+            g_st = self.glob_enc(torch.cat([g_in_st, char_a, act_a], -1))
+
+            h_map_opt = _run_map(g_opt)
+            h_map_st = h_map_opt if not self.map_ctx else _run_map(g_st)
+
+            h_cur_opt = h_map_opt[b_idx, batch["map_cur"][:, 0], batch["map_cur"][:, 1]]
+            g_t_opt = (g_opt + h_cur_opt + tw[0]).unsqueeze(1)
+            m_t_opt = h_map_opt[b_idx.unsqueeze(1), mrc[..., 0], mrc[..., 1]] + tw[6]
+
+            o_p = batch["opt_mask"]
+            orc = batch["opt_map_rc"]
+            o_map = h_map_opt[b_idx.unsqueeze(1), orc[..., 0], orc[..., 1]] * batch["opt_is_map"].float().unsqueeze(-1)
+            o_parts = [
+                self.opt_kind_emb(batch["opt_kind"]),
+                self.card_emb(batch["opt_cid"]),
+                self.upg_emb(batch["opt_upg"]),
+                self.rel_emb(batch["opt_rid"]),
+                self.pot_emb(batch["opt_pid"]),
+                self.event_emb(batch["opt_eid"]),
+                batch["opt_nums"],
+            ]
+            if self.static_feats:
+                o_parts.append(self.card_feats[batch["opt_cid"]])
+                o_parts.append(self.rel_feats[batch["opt_rid"]])
+            o_t = self.opt_enc(torch.cat(o_parts, -1)) + o_map + tw[8]
+
+            x_opt = torch.cat([g_t_opt, b_t, el_t, d_t, r_t, p_t, m_t_opt, ev_t, o_t], 1)
+            v_opt_m = torch.cat([ones_b1, b_p, el_p, d_p, r_p, p_p, m_p, ev_p, o_p], 1)[:, None, None, :]
+            for blk in self.blocks:
+                x_opt = blk(x_opt, v_opt_m)
+            x_opt = self.final_norm(x_opt)
+            g_o = x_opt[:, 0]
+            vl_opt = self.val_head(g_o.float()).squeeze(-1)
+            o_o = x_opt[:, -MAX_OPTIONS:]
+            logits = self.opt_head(torch.cat([o_o, g_o.unsqueeze(1).expand(-1, MAX_OPTIONS, -1)], -1)).squeeze(-1)
+            logits = logits.masked_fill(~o_p, -1e9)
+
+            h_cur_st = h_map_st[b_idx, batch["map_cur"][:, 0], batch["map_cur"][:, 1]]
+            g_t_st = (g_st + h_cur_st + tw[0]).unsqueeze(1)
+            m_t_st = m_t_opt if not self.map_ctx else (h_map_st[b_idx.unsqueeze(1), mrc[..., 0], mrc[..., 1]] + tw[6])
+            x_st = torch.cat([g_t_st, b_t, el_t, d_t, r_t, p_t, m_t_st, ev_t], 1)
+            v_st_m = torch.cat([ones_b1, b_p, el_p, d_p, r_p, p_p, m_p, ev_p], 1)[:, None, None, :]
+            for blk in self.blocks:
+                x_st = blk(x_st, v_st_m)
+            x_st = self.final_norm(x_st)
+            vl_st = self.val_head(x_st[:, 0].float()).squeeze(-1)
+            return logits, vl_opt, vl_st
+
+        g_in = batch["glob"]
+        if state_only:
+            g_in = g_in.clone()
+            g_in[:, 13] = 0.0  # screen-invariant state value V_macro(state)
+        g_base = self.glob_enc(torch.cat([g_in, char_a, act_a], -1))
+        h_map = _run_map(g_base)
+        h_cur = h_map[b_idx, batch["map_cur"][:, 0], batch["map_cur"][:, 1]]  # (B, d)
+        g_t = (g_base + h_cur + tw[0]).unsqueeze(1)
+        m_t = h_map[b_idx.unsqueeze(1), mrc[..., 0], mrc[..., 1]] + tw[6]
 
         if state_only:
             x = torch.cat([g_t, b_t, el_t, d_t, r_t, p_t, m_t, ev_t], 1)
-            valid = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=dev), b_p, el_p, d_p, r_p, p_p, m_p, ev_p], 1)
+            valid = torch.cat([ones_b1, b_p, el_p, d_p, r_p, p_p, m_p, ev_p], 1)
         else:
             o_p = batch["opt_mask"]
             orc = batch["opt_map_rc"]
@@ -496,7 +651,7 @@ class MacroNet(nn.Module):
                 o_parts.append(self.rel_feats[batch["opt_rid"]])
             o_t = self.opt_enc(torch.cat(o_parts, -1)) + o_map + tw[8]
             x = torch.cat([g_t, b_t, el_t, d_t, r_t, p_t, m_t, ev_t, o_t], 1)
-            valid = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=dev), b_p, el_p, d_p, r_p, p_p, m_p, ev_p, o_p], 1)
+            valid = torch.cat([ones_b1, b_p, el_p, d_p, r_p, p_p, m_p, ev_p, o_p], 1)
 
         attn_mask = valid[:, None, None, :]
         for blk in self.blocks:

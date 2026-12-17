@@ -247,20 +247,42 @@ def td_backup(T, P, last, lam):
 def train(a):
     from model import DEV, load
     torch.manual_seed(a.seed)
+    if DEV.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     rng = np.random.default_rng(a.seed)
     net = load(a.init).train()
     assert net.heads, "an outcome-head network is needed"
+    C, SEC = net.C, net.SEC
+    e_off, e_stride, e_max, dec_col = SEC["enemies"][0], C["ENEMY_F"], C["OBS_MAX_ENEMIES"], SEC["decision"][0]
+
+    def _shp(obs_np):
+        occ = (obs_np[:, e_off:e_off + e_max * e_stride:e_stride] > 0.5).any(0)
+        E = int(np.flatnonzero(occ)[-1]) + 1 if occ.any() else 1
+        rows_np = np.flatnonzero(obs_np[:, dec_col] > 0.5)
+        if len(rows_np) == 0:
+            return dict(E=E, L=64, has_dec=False)
+        return dict(E=E, L=64, rows=torch.from_numpy(rows_np).to(DEV, non_blocking=True))
+
     data = Data(a.data)
     idx = np.array(data.index, dtype=object)
     perm = rng.permutation(len(idx))
     n_hold = max(1, int(len(idx) * a.holdout))
     hold, tr = [tuple(x) for x in idx[perm[:n_hold]]], [tuple(x) for x in idx[perm[n_hold:]]]
     prior = load(a.init).eval()
+    amp = getattr(a, "amp", False) and DEV.type == "cuda"
 
     @torch.no_grad()
     def td_targets(r, death):
         o, cl, last = r[0], r[3], r[5]
-        P = np.concatenate([torch.softmax(prior.heads_out(torch.from_numpy(o[b:b + 4096]).to(DEV)).float(), 1).cpu().numpy() for b in range(0, len(o), 4096)])
+        ps_list = []
+        for b in range(0, len(o), 4096):
+            ob_np = o[b:b + 4096]
+            shp = _shp(ob_np)
+            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+                ol = prior.heads_out(torch.from_numpy(ob_np).to(DEV, non_blocking=True), **shp)
+            ps_list.append(torch.softmax(ol.float(), 1).cpu().numpy())
+        P = np.concatenate(ps_list)
         T = hl_gauss(torch.from_numpy(cl.astype(np.int64)), a.sigma).numpy()
         return td_backup(T, P, last, np.where(death, a.lam_death, a.lam))
     ps = [q for q in net.parameters() if q.requires_grad]
@@ -270,15 +292,15 @@ def train(a):
     print(f"{len(data)} fights ({len(tr)} train, {len(hold)} holdout), init {a.init}, policy target anchored (c={a.c:g}, minmax)", flush=True)
 
     def batch_loss(o, m, op, cl, qn, last, vt=None):
-        o, m = torch.from_numpy(o).to(DEV), torch.from_numpy(m).to(DEV).long()
-        op, cl = torch.from_numpy(op.astype(np.int64)).to(DEV), torch.from_numpy(cl.astype(np.int64)).to(DEV)
-        amp = getattr(a, "amp", False) and DEV.type == "cuda"
+        shp = _shp(o)
+        o, m = torch.from_numpy(o).to(DEV, non_blocking=True), torch.from_numpy(m).to(DEV, non_blocking=True).long()
+        op, cl = torch.from_numpy(op.astype(np.int64)).to(DEV, non_blocking=True), torch.from_numpy(cl.astype(np.int64)).to(DEV, non_blocking=True)
         with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-            lg, _, ol = net(o, m, outcome=True)[:3]
+            lg, _, ol = net(o, m, outcome=True, **shp)[:3]
         with torch.no_grad():
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                pl0 = prior(o, m, value=False)[0].float()
-            sh = a.c * torch.from_numpy(qn).to(DEV)
+                pl0 = prior(o, m, value=False, **shp)[0].float()
+            sh = a.c * torch.from_numpy(qn).to(DEV, non_blocking=True)
             # scatter_add: padded slots (-1 -> 0) add nothing instead of overwriting a real option at action 0
             shift = torch.zeros_like(pl0).scatter_add_(1, op.clamp(min=0), torch.where(op >= 0, sh, 0.0))
             t = torch.softmax(pl0 + shift, 1)
