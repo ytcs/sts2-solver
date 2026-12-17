@@ -87,15 +87,19 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
         macro_net.train()
     dt = time.time() - t0
     by_char = {}
+    by_char_fl = {}
     for ch in sorted(set(chars)):
         cw = [w for w, c in zip(wins, chars) if c == ch]
+        cf = [f for f, c in zip(floors, chars) if c == ch]
         by_char[ch] = float(np.mean(cw)) if cw else 0.0
+        by_char_fl[ch] = float(np.mean(cf)) if cf else 0.0
     return dict(
         n=len(wins), dt=dt,
         win=float(np.mean(wins)) if wins else 0.0,
         act=float(np.mean(acts)) if acts else 0.0,
         floor=float(np.mean(floors)) if floors else 0.0,
         by_char=by_char,
+        by_char_floor=by_char_fl,
     )
 
 
@@ -290,7 +294,7 @@ def train(a):
         if a.eval_every > 0 and (upd % a.eval_every == 0 or upd == a.updates):
             ev_net = ema_net if ema_net is not None else net
             ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV)
-            bc = " ".join(f"{k[:3]}={v:.2f}" for k, v in ev["by_char"].items())
+            bc = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
             print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} | {bc}", flush=True)
 
         if a.save_every > 0 and (upd % a.save_every == 0 or upd == a.updates):
