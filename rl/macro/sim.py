@@ -2568,6 +2568,7 @@ class VecMacroEnv:
         dones = np.zeros(self.n, np.uint8)
         done_floors = np.zeros(self.n, np.float32)
         done_acts = np.zeros(self.n, np.float32)
+        done_boss_phase = np.zeros(self.n, np.float32)
         ep_wins, ep_acts, ep_floors, ep_chars = [], [], [], []
         for i, a in enumerate(actions):
             self.envs[i].step(int(a))
@@ -2576,6 +2577,7 @@ class VecMacroEnv:
                 rewards[i] = 1.0 if self.envs[i].won else 0.0
                 done_floors[i] = float(self.envs[i].floor)
                 done_acts[i] = float(self.envs[i].act)
+                done_boss_phase[i] = float(self.envs[i].boss_phase)
                 ep_wins.append(1.0 if self.envs[i].won else 0.0)
                 ep_acts.append(self.envs[i].act)
                 ep_floors.append(self.envs[i].floor)
@@ -2585,6 +2587,7 @@ class VecMacroEnv:
             rewards[i] = 1.0 if won else 0.0
             done_floors[i] = float(floor)
             done_acts[i] = float(act)
+            done_boss_phase[i] = float(self.envs[i].boss_phase)
             ep_wins.append(1.0 if won else 0.0)
             ep_acts.append(act)
             ep_floors.append(floor)
@@ -2595,4 +2598,5 @@ class VecMacroEnv:
                 if ch is None and char_probs is not None:
                     ch = CHARACTERS[int(self.rng.choice(len(CHARACTERS), p=char_probs))]
                 self.envs[i].reset(seed=self._next_seed(), character=ch)
-        return rewards, dones, dict(wins=ep_wins, acts=ep_acts, floors=ep_floors, chars=ep_chars, done_floors=done_floors, done_acts=done_acts)
+        return rewards, dones, dict(wins=ep_wins, acts=ep_acts, floors=ep_floors, chars=ep_chars,
+                                    done_floors=done_floors, done_acts=done_acts, done_boss_phase=done_boss_phase)

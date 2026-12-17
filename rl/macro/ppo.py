@@ -198,7 +198,15 @@ def train(a):
                 char_probs = w_c / w_c.sum()
             rew, done, info = vec.step(act_np.astype(np.int32), shadow_fn=shadow_fn, char_probs=char_probs)
             if prog_w > 0.0:
-                prog_score = np.minimum(1.0, (info["done_floors"] / 52.0 + 0.15 * info["done_acts"]) / 1.30)
+                if a.progress_mode == "convex":
+                    pf = np.clip(info["done_floors"] / 50.0, 0.0, 1.0)
+                    prog_score = (
+                        0.15 * (pf ** 3)
+                        + 0.35 * (info["done_acts"] >= 2).astype(np.float32)
+                        + 0.50 * ((info["done_acts"] >= 2) & (info["done_boss_phase"] >= 1)).astype(np.float32)
+                    )
+                else:
+                    prog_score = np.minimum(1.0, (info["done_floors"] / 52.0 + 0.15 * info["done_acts"]) / 1.30)
                 shaped = np.where((done > 0) & (rew < 0.5), prog_w * prog_score, rew)
                 b_rew[t] = shaped
             else:
@@ -355,6 +363,7 @@ def main():
     ap.add_argument("--use-shadow", action="store_true", help="derive entity goals from V_macro shadow prices before each combat")
     ap.add_argument("--shadow-warmup", type=int, default=0, help="updates to warm up V_macro before activating shadow_goals")
     ap.add_argument("--progress-coef", type=float, default=0.40, help="cold-start floor/act progress weight (anneals to 0 as win_rate rises)")
+    ap.add_argument("--progress-mode", choices=["linear", "convex"], default="convex", help="convex rewards Act 2/3 Boss kills heavily instead of cowardly Act 1/2 floor-farming")
     ap.add_argument("--progress-zero-win", type=float, default=0.25, help="win rate at which progress_coef reaches 0.0 (pure P(win) thereafter)")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--log-every", type=int, default=5)
