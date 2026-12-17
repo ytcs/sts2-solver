@@ -66,7 +66,7 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
                 k = e.options[ai].kind
                 if k == "HEAL":
                     heals += 1
-                elif k == "SMITH":
+                elif k == "UPGRADE":
                     smiths += 1
             e.step(ai)
             if e.done:
