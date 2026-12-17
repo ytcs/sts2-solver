@@ -52,10 +52,21 @@ def shadow_goals(macro_net: MacroNet, envs: list[MacroRunEnv], dev=DEV) -> dict[
         meta.append((i, tag, aux))
 
     for i, e in enumerate(envs):
-        # 1. Base state + 8 HP knots
+        pc = e.pending_combat
+        kind = pc["kind"] if pc is not None else "hallway"
+        is_final_boss = (kind == "boss" and e.act == 2 and e.boss_phase >= 1)
+        if is_final_boss:
+            # Final A10 Boss: surviving at 1 HP wins the entire run! Spend every potion & HP to win!
+            hp_knots[i] = 0.01 * H.HP_KNOT_X
+            continue
+        is_act_boss = (kind == "boss" and e.act < 2)
+        # 1. Base state + 8 HP knots (for Act 1/2 Bosses, include the exact 80% missing-HP post-boss heal!)
         add(i, "base", 0, {})
         for ki, xf in enumerate(H.HP_KNOT_X):
-            add(i, "hp", ki, {"hp": max(1, int(round(xf * e.max_hp)))})
+            hp_k = max(1, int(round(xf * e.max_hp)))
+            if is_act_boss:
+                hp_k = min(e.max_hp, hp_k + int((e.max_hp - hp_k) * 0.80))
+            add(i, "hp", ki, {"hp": hp_k})
         # 2. Drop each held potion slot
         for k in range(len(e.potions)):
             add(i, "pot", k, {"potions": e.potions[:k] + e.potions[k + 1:]})
@@ -75,6 +86,9 @@ def shadow_goals(macro_net: MacroNet, envs: list[MacroRunEnv], dev=DEV) -> dict[
         add(i, "clost", 0, {"drop_card": True})
         if len(e.potions) < e.max_potion_slots and "SOZU" not in e.relics:
             add(i, "pgain", 0, {"potions": e.potions + ["FIRE_POTION"]})
+
+    if not q_envs:
+        return dict(hp_knots=hp_knots, global_w=global_w, pot_keep=pot_keep, relic_goals=relic_goals)
 
     # One batched GPU forward pass through screen-invariant V_macro(state)
     batch = to_device(encode_run_batch(q_envs, overrides=q_ovs), dev=dev)
@@ -122,6 +136,9 @@ def shadow_goals(macro_net: MacroNet, envs: list[MacroRunEnv], dev=DEV) -> dict[
             has_pgain[i] = True
 
     for i, e in enumerate(envs):
+        pc = e.pending_combat
+        if pc is not None and pc["kind"] == "boss" and e.act == 2 and e.boss_phase >= 1:
+            continue
         # Convert P(win) deltas to micro [-1, +1.5] scale: surviving at hp=1 beats dying by 2.0 utility units (= v_hp[0] P(win))
         scale = 2.0 / max(float(v_hp[i, 0]), 0.15)
         # Concave HP bonus relative to minimum surviving HP knot (clipped to realistic [0, 1.5])
