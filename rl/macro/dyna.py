@@ -48,36 +48,43 @@ def eval_all_chars(macro_net, combat_net, runs_per_char: int = 20, seed: int = 5
     death_enc = Counter()
     t0 = time.time()
 
+    wave = 0
     for _ in range(700):
         if done.all():
             break
-        active = np.flatnonzero(~done)
-        b_np = encode_run_batch([envs[i] for i in active])
-        lg, _ = macro_net(to_device(b_np, dev=DEV), policy=True)
-        acts = lg.argmax(1).cpu().numpy().astype(np.int32)
-        c_idx = []
-        for pos, i in enumerate(active):
-            envs[i].step(int(acts[pos]))
-            if envs[i].done:
-                done[i] = True
-                if not envs[i].won:
-                    death_enc["EVENT_OR_NONCOMBAT"] += 1
-            elif envs[i].stage == "combat":
-                c_idx.append(i)
-        while c_idx:
-            c_envs = [envs[i] for i in c_idx]
-            encs = [e.pending_combat["encounter"] for e in c_envs]
-            goals = shadow_goals(macro_net, c_envs, dev=DEV) if use_shadow else None
-            backend.resolve_batch(c_envs, goals_list=goals, rng=rng)
-            nxt = []
-            for pos, i in enumerate(c_idx):
+        # Combat-barrier batching: advance all non-combat decision envs until every active env is waiting at a combat
+        # so RealCombatBackend / FastSearch resolves one large ~120-combat GPU wave instead of tiny 5-15 fight trickles!
+        for _inner in range(40):
+            dec_idx = [i for i in range(n) if not done[i] and envs[i].stage != "combat"]
+            if not dec_idx:
+                break
+            b_np = encode_run_batch([envs[i] for i in dec_idx])
+            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=(DEV.type == "cuda")):
+                lg, _ = macro_net(to_device(b_np, dev=DEV), policy=True)
+            acts = lg.argmax(1).cpu().numpy().astype(np.int32)
+            for pos, i in enumerate(dec_idx):
+                envs[i].step(int(acts[pos]))
                 if envs[i].done:
                     done[i] = True
                     if not envs[i].won:
-                        death_enc[encs[pos]] += 1
-                elif envs[i].stage == "combat":
-                    nxt.append(i)
-            c_idx = nxt
+                        death_enc["EVENT_OR_NONCOMBAT"] += 1
+        c_idx = [i for i in range(n) if not done[i] and envs[i].stage == "combat"]
+        if not c_idx:
+            continue
+        wave += 1
+        c_envs = [envs[i] for i in c_idx]
+        encs = [e.pending_combat["encounter"] for e in c_envs]
+        goals = shadow_goals(macro_net, c_envs, dev=DEV) if use_shadow else None
+        backend.resolve_batch(c_envs, goals_list=goals, rng=rng)
+        for pos, i in enumerate(c_idx):
+            if envs[i].done:
+                done[i] = True
+                if not envs[i].won:
+                    death_enc[encs[pos]] += 1
+        if use_search and (wave % 3 == 0 or done.all()):
+            alive_n = int((~done).sum())
+            won_n = sum(int(e.won) for e in envs)
+            print(f"  [dyna search] wave {wave:2d}: batch={len(c_idx):3d} alive={alive_n:3d} won={won_n:2d} ({time.time()-t0:.1f}s)", flush=True)
 
     dt = time.time() - t0
     by_char = {}

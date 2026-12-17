@@ -69,6 +69,7 @@ def main():
     ap.add_argument("--elite-mult", type=int, default=2, help="extra sampling weight for elite combats")
     ap.add_argument("--seed", type=int, default=8000)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--hard-out", default=None, help="optional path to also save boss+elite subset for ExIt collection")
     a = ap.parse_args()
 
     mnet = load_macro(a.macro_ckpt, dev=DEV).eval()
@@ -126,8 +127,14 @@ def main():
             c_idx = nxt
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    json.dump(collected[:a.n], open(a.out, "w"))
-    print(f"{len(collected[:a.n])} macro combats -> {a.out} ({time.time()-t0:.1f}s) | acts={dict(by_act)} | kinds={dict(by_kind)} | chars={dict(by_char)}", flush=True)
+    out_list = collected[:a.n]
+    json.dump(out_list, open(a.out, "w"))
+    print(f"{len(out_list)} macro combats -> {a.out} ({time.time()-t0:.1f}s) | acts={dict(by_act)} | kinds={dict(by_kind)} | chars={dict(by_char)}", flush=True)
+    if a.hard_out:
+        hard = [sc for sc in out_list if "BOSS" in sc["encounter"] or "ELITE" in sc["encounter"]]
+        os.makedirs(os.path.dirname(os.path.abspath(a.hard_out)), exist_ok=True)
+        json.dump(hard, open(a.hard_out, "w"))
+        print(f"  + {len(hard)} boss/elite macro combats -> {a.hard_out}", flush=True)
 
 
 if __name__ == "__main__":

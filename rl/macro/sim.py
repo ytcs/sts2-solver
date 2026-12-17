@@ -2377,6 +2377,8 @@ class RealCombatBackend:
         self.record = record
         self.is_eg = isinstance(net, EntityTransformer) and net.entity_goals
         self.recorded_scenarios: list[dict] = []
+        self._fs = None
+        self._fs_key = None
 
     def resolve_batch(self, envs: list[MacroRunEnv], goals_list: dict[str, np.ndarray] | None = None, rng: np.random.Generator | None = None):
         import torch
@@ -2407,10 +2409,16 @@ class RealCombatBackend:
             worth = goals_to_worth(sub_goals, sub_envs) if sub_goals is not None else None
             # Never double-charge resource costs when worth table already carries exact macro shadow prices!
             no_w = worth is None
-            fs = FastSearch(self.net, M=self.M, K=self.K, cover=self.cover, exact_turn=self.exact_turn, hp_cap=True,
-                            roots=min(256, max(1, n)), groups=1, amp=(self.device.type == "cuda"),
-                            pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
-                            gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0))
+            fs_key = (no_w, self.M, self.K, self.cover, self.exact_turn)
+            if self._fs is None or self._fs_key != fs_key:
+                self._fs = FastSearch(
+                    self.net, M=self.M, K=self.K, cover=self.cover, exact_turn=self.exact_turn, hp_cap=True,
+                    roots=256, groups=1, amp=(self.device.type == "cuda"),
+                    pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
+                    gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0),
+                )
+                self._fs_key = fs_key
+            fs = self._fs
             seeds = np.array([e.pending_combat["seed"] for e in sub_envs], np.uint64)
             res = fs.run(scens, np.arange(n, dtype=np.uint32), seeds, worth=worth, goals=sub_goals if self.is_eg else None)
             det = fs.details
