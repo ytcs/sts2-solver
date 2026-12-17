@@ -209,8 +209,10 @@ class LookaheadMacro:
             ev_comb_pen = -0.50 if e.stage == "combat" else 0.0
             n_basics = sum(1 for c in e.deck if c.cid.startswith(("STRIKE_", "DEFEND_")) and c.upgrade == 0)
             n_curses = sum(1 for c in e.deck if c.cid in CURSE_IDS)
+            sub_m = e.map["sub"].get((e.row, e.col), (0, 0, 1, 0, 0, 0, 0))
+            gold_w = 0.0 if (e.act == 2 and sub_m[2] == 0) else 0.0014
             res = (
-                0.0014 * e.gold
+                gold_w * e.gold
                 + 0.018 * e.max_hp
                 + 0.25 * len(e.potions)
                 + 0.24 * len(e.relics)

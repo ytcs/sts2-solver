@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.join(ROOT, "rl"))
 from model import DEV, load as load_combat  # noqa: E402
 from rl.macro.model import MacroNet, encode_run_batch, load_macro, to_device  # noqa: E402
 from rl.macro.shadow import shadow_goals  # noqa: E402
-from rl.macro.sim import HeuristicBackend, PredictorBackend, RealCombatBackend, VecMacroEnv  # noqa: E402
+from rl.macro.sim import CHARACTERS, HeuristicBackend, PredictorBackend, RealCombatBackend, VecMacroEnv  # noqa: E402
 
 
 def _stack_batches(batches: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
@@ -150,6 +150,7 @@ def train(a):
 
     total_steps = 0
     ep_wins, ep_floors = [], []
+    ep_char_wins = {ch: [] for ch in CHARACTERS}
     t_start = time.time()
 
     for upd in range(1, a.updates + 1):
@@ -189,7 +190,13 @@ def train(a):
             b_logp[t] = logp.cpu().numpy()
             b_val[t] = v_p.cpu().numpy()
 
-            rew, done, info = vec.step(act_np.astype(np.int32), shadow_fn=shadow_fn)
+            char_probs = None
+            if a.balance_chars and a.character is None and all(len(ep_char_wins[c]) >= 20 for c in CHARACTERS):
+                w_c = np.array([1.05 - float(np.mean(ep_char_wins[c][-100:])) for c in CHARACTERS], np.float64)
+                w_c = np.clip(w_c, 0.10, 1.05)
+                w_c = np.clip(w_c / w_c.mean(), 0.5, 2.5)
+                char_probs = w_c / w_c.sum()
+            rew, done, info = vec.step(act_np.astype(np.int32), shadow_fn=shadow_fn, char_probs=char_probs)
             if prog_w > 0.0:
                 prog_score = np.minimum(1.0, (info["done_floors"] / 52.0 + 0.15 * info["done_acts"]) / 1.30)
                 shaped = np.where((done > 0) & (rew < 0.5), prog_w * prog_score, rew)
@@ -199,6 +206,9 @@ def train(a):
             b_done[t] = done.astype(np.float32)
             ep_wins.extend(info["wins"])
             ep_floors.extend(info["floors"])
+            for cw, cc in zip(info["wins"], info["chars"]):
+                if cc in ep_char_wins:
+                    ep_char_wins[cc].append(cw)
 
         with torch.no_grad():
             last_bt = to_device(encode_run_batch(vec.envs), dev=DEV)
@@ -317,6 +327,7 @@ def main():
     ap.add_argument("--init", default=None)
     ap.add_argument("--out", default="models/macro_v1.pt")
     ap.add_argument("--character", default=None)
+    ap.add_argument("--balance-chars", action="store_true", help="oversample lagging characters proportional to (1.05 - recent_win_rate)")
     ap.add_argument("--d", type=int, default=128)
     ap.add_argument("--e", type=int, default=32)
     ap.add_argument("--layers", type=int, default=4)

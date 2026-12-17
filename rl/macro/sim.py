@@ -2563,12 +2563,12 @@ class VecMacroEnv:
                     completed.append((i, self.envs[i].won, self.envs[i].act, self.envs[i].floor, self.envs[i].combats_fought))
         return completed
 
-    def step(self, actions: np.ndarray, shadow_fn=None):
+    def step(self, actions: np.ndarray, shadow_fn=None, char_probs: np.ndarray | None = None):
         rewards = np.zeros(self.n, np.float32)
         dones = np.zeros(self.n, np.uint8)
         done_floors = np.zeros(self.n, np.float32)
         done_acts = np.zeros(self.n, np.float32)
-        ep_wins, ep_acts, ep_floors = [], [], []
+        ep_wins, ep_acts, ep_floors, ep_chars = [], [], [], []
         for i, a in enumerate(actions):
             self.envs[i].step(int(a))
             if self.envs[i].done:
@@ -2579,6 +2579,7 @@ class VecMacroEnv:
                 ep_wins.append(1.0 if self.envs[i].won else 0.0)
                 ep_acts.append(self.envs[i].act)
                 ep_floors.append(self.envs[i].floor)
+                ep_chars.append(self.envs[i].character)
         for i, won, act, floor, _cf in self._resolve_combats(shadow_fn=shadow_fn):
             dones[i] = 1
             rewards[i] = 1.0 if won else 0.0
@@ -2587,7 +2588,11 @@ class VecMacroEnv:
             ep_wins.append(1.0 if won else 0.0)
             ep_acts.append(act)
             ep_floors.append(floor)
+            ep_chars.append(self.envs[i].character)
         for i in range(self.n):
             if dones[i]:
-                self.envs[i].reset(seed=self._next_seed(), character=self.character)
-        return rewards, dones, dict(wins=ep_wins, acts=ep_acts, floors=ep_floors, done_floors=done_floors, done_acts=done_acts)
+                ch = self.character
+                if ch is None and char_probs is not None:
+                    ch = CHARACTERS[int(self.rng.choice(len(CHARACTERS), p=char_probs))]
+                self.envs[i].reset(seed=self._next_seed(), character=ch)
+        return rewards, dones, dict(wins=ep_wins, acts=ep_acts, floors=ep_floors, chars=ep_chars, done_floors=done_floors, done_acts=done_acts)
