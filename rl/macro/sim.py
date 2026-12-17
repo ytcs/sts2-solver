@@ -950,8 +950,6 @@ class MacroRunEnv:
         cands.sort(key=lambda ic: (0 if ic[1].cid in REMOVABLE_CURSES else (1 if ic[1].cid.startswith(("STRIKE_", "DEFEND_")) else 2)))
         opt_kind = "REMOVE" if mode == "remove" else ("UPGRADE" if mode == "upgrade" else "CARD")
         opts = []
-        if return_screen == "shop":
-            opts.append(RunOption("SKIP", payload=(mode, -1, 0, return_screen)))
         mode_nums = (
             cost / 300.0,
             1.0 if mode == "remove" else 0.0,

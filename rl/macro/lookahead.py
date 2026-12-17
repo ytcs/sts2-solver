@@ -140,9 +140,9 @@ class LookaheadMacro:
         probs_list = []
         use_amp = (self.dev.type == "cuda")
         for b in range(0, len(obs_np), self.batch):
-            ob = torch.from_numpy(obs_np[b:b + self.batch]).to(self.dev)
+            ob = torch.from_numpy(obs_np[b:b + self.batch]).to(self.dev, non_blocking=True)
             with torch.autocast(self.dev.type, dtype=torch.bfloat16, enabled=use_amp):
-                ol = self.cnet.heads_out(ob)
+                ol = self.cnet.heads_out(ob, E=8, L=64, has_dec=False)
                 if isinstance(ol, tuple):
                     ol = ol[0]
             probs_list.append(torch.softmax(ol.float(), dim=1).cpu().numpy())
@@ -164,7 +164,8 @@ class LookaheadMacro:
             rems = e.remaining_elites()
             elite = rems[0] if rems else boss
             hall = ACT_HALLWAYS[e.act_name][0]
-            next_b = e.bosses[1] if (e.act == 2 and len(e.bosses) > 1 and e.boss_phase == 0) else NEXT_ACT_BOSS[e.act_name]
+            # Strict zero-leak: never peek unseen Act 3 Boss #2 while boss_phase == 0
+            next_b = NEXT_ACT_BOSS[e.act_name]
             hp_ref = max(1, int(round(0.85 * e.max_hp)))
             # 4 fixed-HP permanent deck-power probes (independent of temporary HP!)
             scens.append(make_scenario(e, boss, hp=hp_ref))
@@ -301,9 +302,8 @@ class LookaheadMacro:
                     if key in seen_deck_opt:
                         continue
                     seen_deck_opt.add(key)
-                ce = copy.deepcopy(e)
-                # Strict zero-leak: fresh independent dummy RNG never touches e.rng!
-                ce.rng = random.Random((e.floor * 1009 + i * 37 + len(e.deck) * 13) ^ 0x5A5A5A5A)
+                # Strict zero-leak: lightweight shallow clone with fresh independent dummy RNG never touches e.rng!
+                ce = e.clone_light((e.floor * 1009 + i * 37 + len(e.deck) * 13) ^ 0x5A5A5A5A)
                 ce.step(i)
                 if ce.stage == "decision" and ce.screen == "DECK_PICK" and len(ce.options) > 0:
                     # Expand over up to 8 unique non-SKIP card targets for true Smith/Remove/Duplicate/Enchant value!
@@ -316,8 +316,7 @@ class LookaheadMacro:
                         if skey in seen_sub:
                             continue
                         seen_sub.add(skey)
-                        ce2 = copy.deepcopy(ce)
-                        ce2.rng = random.Random((e.floor * 1009 + i * 37 + j * 17) ^ 0xA5A5A5A5)
+                        ce2 = ce.clone_light((e.floor * 1009 + i * 37 + j * 17) ^ 0xA5A5A5A5)
                         ce2.step(j)
                         batch_cands.append(ce2)
                         cand_owner.append((idx, i))

@@ -222,7 +222,7 @@ def train(a):
         if prog_w > 0.0 and r < 0.5:
             if a.progress_mode == "convex":
                 pf = min(1.0, max(0.0, e.floor / 50.0))
-                ps = 0.15 * (pf ** 3) + (0.35 if e.act >= 2 else 0.0) + (0.50 if (e.act >= 2 and e.boss_phase >= 1) else 0.0)
+                ps = 0.08 * (pf ** 3) + (0.22 if e.act >= 2 else 0.0) + (0.70 if (e.act >= 2 and e.boss_phase >= 1) else 0.0)
             else:
                 ps = min(1.0, (e.floor / 52.0 + 0.15 * e.act) / 1.30)
             return prog_w * ps
