@@ -1,5 +1,5 @@
 # STS2 combat solver
-Slay the Spire 2 (v0.115.0, A10) combat: a Rust simulator checked against the game's own code, batched search, and a blind combat network trained by expert iteration. Spec `SPEC.md`, plan and live state `docs/plan.md`.
+Slay the Spire 2 (v0.115.0, A10) combat: a Rust simulator checked against the game's own code, batched search, and a blind combat network trained by RL / expert iteration. Spec `SPEC.md`, plan and live state `docs/plan.md`.
 
 ## Setup
 ```bash
