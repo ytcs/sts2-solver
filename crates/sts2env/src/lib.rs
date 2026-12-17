@@ -163,6 +163,118 @@ impl Default for EpisodeGoals {
     }
 }
 
+pub const DETAILS_COLS: usize = 16 + N_SETUP_RELICS;
+
+/// Full lossless combat-end readback for Stage 6 macro (shared by `BatchEnv` and `SearchEngine`).
+#[derive(Clone, Copy, Debug)]
+pub struct EpisodeDetails {
+    pub pots_spent: i32,
+    pub pots_gained: i32,
+    pub max_hp_delta: i32,
+    pub gold_delta: i32,
+    pub cards_lost: i32,
+    pub upgrades: i32,
+    pub growth: i32,
+    pub enchant_inc: i32,
+    pub hunt: u8,
+    pub grimoire: u8,
+    pub dummy: u8,
+    pub lava_lamp: u8,
+    pub pet_hp: i32,
+    pub lizard_used: u8,
+    pub pots_root: u16,
+    pub pots_kept: u16,
+    pub relic_val: [i32; N_SETUP_RELICS],
+}
+
+impl Default for EpisodeDetails {
+    fn default() -> EpisodeDetails {
+        EpisodeDetails {
+            pots_spent: 0, pots_gained: 0, max_hp_delta: 0, gold_delta: 0, cards_lost: 0,
+            upgrades: 0, growth: 0, enchant_inc: 0, hunt: 0, grimoire: 0, dummy: 0,
+            lava_lamp: 0, pet_hp: 0, lizard_used: 0, pots_root: 0, pots_kept: 0,
+            relic_val: [-1; N_SETUP_RELICS],
+        }
+    }
+}
+
+impl EpisodeDetails {
+    pub fn of(cx: &Combat, root: &exact::Root, oc: i8) -> (EpisodeDetails, EpisodeResources, EpisodeGoals) {
+        let end_kind = match oc {
+            OUTCOME_WIN => exact::End::Win,
+            OUTCOME_TIMEOUT => exact::End::Timeout,
+            OUTCOME_LOSS => exact::End::Loss,
+            _ => exact::End::Abort,
+        };
+        let eo = exact::Outcome::of(cx, root, end_kind);
+        let pots_gained = (0..sts2sim::state::MAX_POTIONS)
+            .filter(|&k| eo.pots_end[k] != u16::MAX && (eo.pots_kept & (1 << k)) == 0)
+            .count() as i32;
+        let gold_delta = eo.gold_delta + eo.royalties + eo.heist;
+        let mut relic_val = [-1i32; N_SETUP_RELICS];
+        for r in cx.player.relics.iter() {
+            for (k, &(rid, period)) in SETUP_RELICS.iter().enumerate() {
+                if r.id == rid {
+                    relic_val[k] = if period > 1 { r.counter.rem_euclid(period) } else { i32::from(r.flag(0)) };
+                }
+            }
+        }
+        let det = EpisodeDetails {
+            pots_spent: eo.pots_gone() as i32,
+            pots_gained,
+            max_hp_delta: eo.max_hp_delta,
+            gold_delta,
+            cards_lost: eo.cards_held,
+            upgrades: eo.upgrades,
+            growth: eo.growth,
+            enchant_inc: eo.enchant_inc,
+            hunt: eo.hunt,
+            grimoire: eo.grimoire,
+            dummy: eo.dummy,
+            lava_lamp: u8::from(eo.lava_lamp),
+            pet_hp: eo.pet_hp,
+            lizard_used: u8::from(eo.lizard_used),
+            pots_root: eo.pots_root,
+            pots_kept: eo.pots_kept,
+            relic_val,
+        };
+        let res = EpisodeResources {
+            pots_spent: det.pots_spent,
+            pots_gained: det.pots_gained,
+            max_hp_delta: det.max_hp_delta,
+            gold_delta: det.gold_delta,
+            cards_lost: det.cards_lost,
+            deck_gain: eo.upgrades + eo.growth + eo.enchant_inc,
+            extra_rewards: eo.hunt as i32 + eo.grimoire as i32 + i32::from(eo.dummy > 0),
+            lizard_used: i32::from(eo.lizard_used),
+        };
+        let goals = EpisodeGoals { pots_root: eo.pots_root, pots_kept: eo.pots_kept, relic_val };
+        (det, res, goals)
+    }
+
+    pub fn write_row(&self, row: &mut [f32]) {
+        row[0] = self.pots_spent as f32;
+        row[1] = self.pots_gained as f32;
+        row[2] = self.max_hp_delta as f32;
+        row[3] = self.gold_delta as f32;
+        row[4] = self.cards_lost as f32;
+        row[5] = self.upgrades as f32;
+        row[6] = self.growth as f32;
+        row[7] = self.enchant_inc as f32;
+        row[8] = self.hunt as f32;
+        row[9] = self.grimoire as f32;
+        row[10] = self.dummy as f32;
+        row[11] = self.lava_lamp as f32;
+        row[12] = self.pet_hp as f32;
+        row[13] = self.lizard_used as f32;
+        row[14] = self.pots_root as f32;
+        row[15] = self.pots_kept as f32;
+        for (j, &v) in self.relic_val.iter().enumerate() {
+            row[16 + j] = v as f32;
+        }
+    }
+}
+
 struct Slot {
     cx: Combat,
     steps: u32,
@@ -173,6 +285,7 @@ struct Slot {
     last: EpisodeInfo,
     last_res: EpisodeResources,
     last_goals: EpisodeGoals,
+    last_details: EpisodeDetails,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -306,37 +419,12 @@ fn step_one(
         let me = slot.cx.cr(0);
         let alive = oc == OUTCOME_WIN || oc == OUTCOME_TIMEOUT;
         let end_frac = if alive { me.hp as f32 / me.max_hp.max(1) as f32 } else { 0.0 };
-        let end_kind = match oc {
-            OUTCOME_WIN => exact::End::Win,
-            OUTCOME_TIMEOUT => exact::End::Timeout,
-            OUTCOME_LOSS => exact::End::Loss,
-            _ => exact::End::Abort,
-        };
-        let eo = exact::Outcome::of(&slot.cx, &slot.root, end_kind);
-        let pots_gained = (0..sts2sim::state::MAX_POTIONS)
-            .filter(|&k| eo.pots_end[k] != u16::MAX && (eo.pots_kept & (1 << k)) == 0)
-            .count() as i32;
+        let (det, res, goals) = EpisodeDetails::of(&slot.cx, &slot.root, oc);
         slot.last = EpisodeInfo { scen: slot.scen, hp_lost: slot.hp0 - end_frac, hp_end: end_frac, len: slot.steps, hp_end_abs: if alive { me.hp } else { 0 },
                                   max_hp_end: me.max_hp, turns: slot.cx.player.turn_number };
-        slot.last_res = EpisodeResources {
-            pots_spent: eo.pots_gone() as i32,
-            pots_gained,
-            max_hp_delta: eo.max_hp_delta,
-            gold_delta: eo.gold_delta + eo.royalties + eo.heist,
-            cards_lost: eo.cards_held,
-            deck_gain: eo.upgrades + eo.growth + eo.enchant_inc,
-            extra_rewards: eo.hunt as i32 + eo.grimoire as i32 + i32::from(eo.dummy > 0),
-            lizard_used: i32::from(eo.lizard_used),
-        };
-        let mut relic_val = [-1i32; N_SETUP_RELICS];
-        for r in slot.cx.player.relics.iter() {
-            for (k, &(rid, period)) in SETUP_RELICS.iter().enumerate() {
-                if r.id == rid {
-                    relic_val[k] = if period > 1 { r.counter.rem_euclid(period) } else { i32::from(r.flag(0)) };
-                }
-            }
-        }
-        slot.last_goals = EpisodeGoals { pots_root: eo.pots_root, pots_kept: eo.pots_kept, relic_val };
+        slot.last_res = res;
+        slot.last_goals = goals;
+        slot.last_details = det;
         slot.episode += 1;
         slot.steps = 0;
         let seed = BatchEnv::episode_seed(base, env, slot.episode);
@@ -366,7 +454,7 @@ impl BatchEnv {
                     let cx = Combat::try_new_with(&sc, source.extras(i, episode).unwrap_or(&default_ex))?;
                     let hp0 = cx.cr(0).hp as f32 / cx.cr(0).max_hp.max(1) as f32;
                     let root = exact::Root::of(&cx);
-                    Ok(Slot { cx, steps: 0, episode: 0, scen: source.index(i, episode), hp0, root, last: EpisodeInfo::default(), last_res: EpisodeResources::default(), last_goals: EpisodeGoals::default() })
+                    Ok(Slot { cx, steps: 0, episode: 0, scen: source.index(i, episode), hp0, root, last: EpisodeInfo::default(), last_res: EpisodeResources::default(), last_goals: EpisodeGoals::default(), last_details: EpisodeDetails::default() })
                 })
                 .collect()
         });
@@ -404,6 +492,12 @@ impl BatchEnv {
     pub fn episode_goals(&self, out: &mut [EpisodeGoals]) {
         for (o, s) in out.iter_mut().zip(self.slots.iter()) {
             *o = s.last_goals;
+        }
+    }
+
+    pub fn episode_details(&self, out: &mut [EpisodeDetails]) {
+        for (o, s) in out.iter_mut().zip(self.slots.iter()) {
+            *o = s.last_details;
         }
     }
 

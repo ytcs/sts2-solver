@@ -130,6 +130,21 @@ impl BatchEnvPy {
         }
         Ok(())
     }
+
+    fn episode_details(&self, mut out: PyReadwriteArray2<f32>) -> PyResult<()> {
+        let o = out.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let n = self.env.len();
+        let w = sts2env::DETAILS_COLS;
+        if o.len() < n * w {
+            return Err(PyValueError::new_err("buffer shorter than n_envs * DETAILS_COLS"));
+        }
+        let mut det = vec![sts2env::EpisodeDetails::default(); n];
+        self.env.episode_details(&mut det);
+        for (k, d) in det.iter().enumerate() {
+            d.write_row(&mut o[k * w..(k + 1) * w]);
+        }
+        Ok(())
+    }
 }
 
 #[pyclass]
@@ -285,6 +300,20 @@ impl SearchEnginePy {
         for (k, j) in r.iter().enumerate() {
             let row = [j.scen as f32, j.outcome as f32, j.hp_lost, j.hp_end, j.len as f32, j.done as u8 as f32, j.hp_end_abs as f32, j.pot_kept as f32, j.dealt];
             o[k * w..k * w + w].copy_from_slice(&row[..w]);
+        }
+        Ok(())
+    }
+
+    fn job_details(&self, mut out: PyReadwriteArray2<f32>) -> PyResult<()> {
+        let w = sts2env::DETAILS_COLS;
+        let ncols = out.as_array().ncols();
+        let o = out.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let r = self.eng.results();
+        if ncols != w || o.len() < r.len() * w {
+            return Err(PyValueError::new_err("buffer must be [n_jobs, DETAILS_COLS]"));
+        }
+        for (k, j) in r.iter().enumerate() {
+            j.details.write_row(&mut o[k * w..(k + 1) * w]);
         }
         Ok(())
     }

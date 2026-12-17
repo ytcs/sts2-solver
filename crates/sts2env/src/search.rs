@@ -233,6 +233,7 @@ pub struct JobResult {
     pub hp_end_abs: i32,
     pub pot_kept: u16,
     pub dealt: f32,
+    pub details: crate::EpisodeDetails,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -346,6 +347,7 @@ struct Block {
     scen: u32,
     rng: u64,
     pot_start: [u16; POT],
+    exact_root: crate::exact::Root,
     foe_hp: [i32; sts2sim::state::MAX_CREATURES],
     dealt: i64,
     foe0: i64,
@@ -656,6 +658,7 @@ fn det_future(cx: &mut Combat, cfg: &SearchCfg, ks: &[u64], f: usize) {
 impl Block {
     fn new(sc: &Scenario, ex: &ScenarioExtras, cfg: &SearchCfg) -> Result<Block, EnvError> {
         let main = Combat::try_new_with(sc, ex)?;
+        let exact_root = crate::exact::Root::of(&main);
         let eager = if cfg.cover || cfg.futures > 0 { 0 } else { cfg.m * cfg.k };
         let sims = (0..eager).map(|_| idle_sim(&main)).collect();
         Ok(Block {
@@ -668,6 +671,7 @@ impl Block {
             scen: 0,
             rng: 0,
             pot_start: [u16::MAX; POT],
+            exact_root,
             foe_hp: [0; sts2sim::state::MAX_CREATURES],
             dealt: 0,
             foe0: 0,
@@ -711,6 +715,7 @@ impl Block {
         let me = self.main.cr(0);
         self.hp0 = me.hp as f32 / me.max_hp.max(1) as f32;
         self.pot_start = pot_ids(&self.main);
+        self.exact_root = crate::exact::Root::of(&self.main);
         self.dealt = 0;
         self.foe0 = 0;
         for i in 0..self.foe_hp.len() {
@@ -731,7 +736,8 @@ impl Block {
         let now = pot_ids(&self.main);
         let pot_kept = (0..POT).filter(|&k| self.pot_start[k] != u16::MAX && now[k] == self.pot_start[k]).fold(0u16, |b, k| b | 1 << k);
         let dealt = self.dealt as f32 / self.foe0.max(1) as f32;
-        let r = JobResult { scen: self.scen, outcome, hp_lost: self.hp0 - end_frac, hp_end: end_frac, len: self.steps, done: true, hp_end_abs, pot_kept, dealt };
+        let (details, _, _) = crate::EpisodeDetails::of(&self.main, &self.exact_root, outcome);
+        let r = JobResult { scen: self.scen, outcome, hp_lost: self.hp0 - end_frac, hp_end: end_frac, len: self.steps, done: true, hp_end_abs, pot_kept, dealt, details };
         // SAFETY: every job index is taken by exactly one block (atomic counter), so this entry is written once and by this task only.
         unsafe { *sh.results.0.add(self.job as usize) = r };
         if sh.record {

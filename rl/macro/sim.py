@@ -1735,7 +1735,10 @@ class MacroRunEnv:
     def apply_combat_result(self, won: bool, hp_end: int, pots_kept_mask: int, max_hp_delta: int = 0,
                             gold_delta: int = 0, pots_gained: int = 0, deck_gain: int = 0,
                             extra_rewards: int = 0, relic_end_vals: np.ndarray | None = None,
-                            timed_out: bool = False, cards_lost: int = 0):
+                            timed_out: bool = False, cards_lost: int = 0,
+                            upgrades: int | None = None, growth: int | None = None, enchant_inc: int | None = None,
+                            hunt: int | None = None, grimoire: int | None = None, dummy: int | None = None,
+                            lava_lamp_clean: bool | None = None, pet_hp: int | None = None):
         """Apply realized or sampled combat outcome and advance to post-combat rewards / next act."""
         assert self.pending_combat is not None
         pc = self.pending_combat
@@ -1750,7 +1753,12 @@ class MacroRunEnv:
 
         self.max_hp = max(1, self.max_hp + int(max_hp_delta))
         self.hp = max(1, min(self.max_hp, int(hp_end)))
-        self.lava_lamp_clean = ("LAVA_LAMP" in self.relics and self.hp >= hp_start)
+        if lava_lamp_clean is not None:
+            self.lava_lamp_clean = bool(lava_lamp_clean)
+        else:
+            self.lava_lamp_clean = ("LAVA_LAMP" in self.relics and self.hp >= hp_start)
+        if pet_hp is not None and "WUPPY" in self.relics and self.wuppy_max_hp > 0:
+            self.wuppy_hp = max(0, min(self.wuppy_max_hp, int(pet_hp)))
         if gold_delta >= 0:
             self._gain_gold(int(gold_delta))
         else:
@@ -1780,14 +1788,38 @@ class MacroRunEnv:
             if rems:
                 self.deck.pop(self.rng.choice(rems))
 
-        # Permanent card growth vs deck upgrades (avoid turning Scythe +5 into 5 upgrades!)
-        dg = max(0, int(deck_gain))
-        if dg > 0:
-            grow_cards = [c for c in self.deck if c.cid in PERSISTENT_CARD_GROWTH]
-            if grow_cards:
-                grow_cards[0].growth += dg
-            else:
-                self._upgrade_random_cards(min(dg, 2))
+        # Exact split: upgrades vs permanent growth (Scythe/GA/ShowOff) vs Goopy enchant_inc
+        if upgrades is not None or growth is not None or enchant_inc is not None:
+            if upgrades and upgrades > 0:
+                self._upgrade_random_cards(int(upgrades))
+            if growth and growth > 0:
+                grow_cards = [c for c in self.deck if c.cid in PERSISTENT_CARD_GROWTH]
+                if grow_cards:
+                    grow_cards[0].growth += int(growth)
+            if enchant_inc and enchant_inc > 0:
+                goopy_cards = [c for c in self.deck if c.enchant == "GOOPY"]
+                if goopy_cards:
+                    goopy_cards[0].enchant_amt += int(enchant_inc)
+        else:
+            dg = max(0, int(deck_gain))
+            if dg > 0:
+                grow_cards = [c for c in self.deck if c.cid in PERSISTENT_CARD_GROWTH]
+                if grow_cards:
+                    grow_cards[0].growth += dg
+                else:
+                    self._upgrade_random_cards(min(dg, 2))
+
+        # Forbidden Grimoire removals & Battleworn Dummy exact kill rewards (V1 potion, V2 2 upgrades, V3 relic)
+        if grimoire and grimoire > 0:
+            for _ in range(int(grimoire)):
+                self.post_combat_queue.append(("DECK_PICK", ("remove", 0)))
+        if dummy and dummy > 0:
+            if dummy == 1:
+                self._add_potion_or_queue(self._draw_potion())
+            elif dummy == 2:
+                self._upgrade_random_cards(2)
+            elif dummy == 3:
+                self._add_relic(self._draw_relic())
 
         # ---- Post-combat persistent relic & curse hooks ----
         # Countdown relics
@@ -1899,7 +1931,8 @@ class MacroRunEnv:
             self.post_combat_queue.append(("CARD_REWARD", "hallway"))
         self._roll_potion_reward(reward_kind)
         self.post_combat_queue.append(("CARD_REWARD", reward_kind))
-        for _ in range(max(0, int(extra_rewards))):
+        extra_card_rewards = int(hunt) if hunt is not None else max(0, int(extra_rewards))
+        for _ in range(extra_card_rewards):
             self.post_combat_queue.append(("CARD_REWARD", "hallway"))
         self._drain_queue_or_map()
 
@@ -2356,13 +2389,20 @@ class RealCombatBackend:
                             pot_cost=(0.0 if worth is not None else 0.06), stolen_cost=0.1, gold_cost=0.0005, maxhp_cost=0.008)
             seeds = np.array([e.pending_combat["seed"] for e in sub_envs], np.uint64)
             res = fs.run(scens, np.arange(n, dtype=np.uint32), seeds, worth=worth)
+            det = fs.details
             for i, env in enumerate(sub_envs):
                 oc = int(round(res[i, 1]))
                 won = (oc == 1)
                 timed_out = (oc == 5)
                 hp_end = int(round(res[i, 6])) if (won or timed_out) else 0
-                kept_mask = int(res[i, 7])
-                env.apply_combat_result(won=won, hp_end=hp_end, pots_kept_mask=kept_mask, timed_out=timed_out)
+                d = det[i]
+                env.apply_combat_result(
+                    won=won, timed_out=timed_out, hp_end=hp_end, pots_kept_mask=int(d[15]),
+                    pots_gained=int(d[1]), max_hp_delta=int(d[2]), gold_delta=int(d[3]),
+                    cards_lost=int(d[4]), upgrades=int(d[5]), growth=int(d[6]), enchant_inc=int(d[7]),
+                    hunt=int(d[8]), grimoire=int(d[9]), dummy=int(d[10]),
+                    lava_lamp_clean=bool(d[11] > 0.5), pet_hp=int(d[12]), relic_end_vals=d[16:].copy(),
+                )
             return
 
         vec = sts2.VecEnv(n, scens, seed=int(sub_envs[0].pending_combat["seed"]), max_steps=300, round_robin=True, turn_cap=H.TURN_CAP)
@@ -2390,16 +2430,17 @@ class RealCombatBackend:
                 newly = (~finished) & (done > 0)
                 if newly.any():
                     ei = vec.episode_info()
-                    er = vec.episode_resources()
-                    eg = vec.episode_goals()
+                    det = vec.episode_details()
                     for i in np.flatnonzero(newly):
                         oc = int(info["outcome"][i])
+                        d = det[i]
                         out_rows[i] = dict(
                             won=(oc == 1), timed_out=(oc == 5), hp_end=int(ei["hp_end_abs"][i]),
-                            pots_kept_mask=int(eg[i, 1]), max_hp_delta=int(er[i, 2]),
-                            gold_delta=int(er[i, 3]), pots_gained=int(er[i, 1]),
-                            cards_lost=int(er[i, 4]), deck_gain=int(er[i, 5]),
-                            extra_rewards=int(er[i, 6]), relic_end_vals=eg[i, 2:].copy(),
+                            pots_kept_mask=int(d[15]), pots_gained=int(d[1]), max_hp_delta=int(d[2]),
+                            gold_delta=int(d[3]), cards_lost=int(d[4]), upgrades=int(d[5]),
+                            growth=int(d[6]), enchant_inc=int(d[7]), hunt=int(d[8]), grimoire=int(d[9]),
+                            dummy=int(d[10]), lava_lamp_clean=bool(d[11] > 0.5), pet_hp=int(d[12]),
+                            relic_end_vals=d[16:].copy(),
                         )
                         finished[i] = True
         for i, env in enumerate(sub_envs):

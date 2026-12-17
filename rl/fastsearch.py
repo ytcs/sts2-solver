@@ -475,10 +475,15 @@ class FastSearch:
                 self._evaluate(G, G["n_pol"], G["n_val"])
         self._runs = [(G["idx"], G["eng"]) for G in groups]
         out = np.zeros((nj, 9), np.float32)
+        det = np.zeros((nj, sts2.DETAILS_COLS), np.float32)
         for G in groups:
             r = np.zeros((len(G["idx"]), 9), np.float32)
             G["eng"].results(r)
             out[G["idx"]] = r
+            d = np.zeros((len(G["idx"]), sts2.DETAILS_COLS), np.float32)
+            G["eng"].job_details(d)
+            det[G["idx"]] = d
+        self.details = det
         tot = collections.Counter()
         for G in groups:
             tot.update(G["eng"].stats())
