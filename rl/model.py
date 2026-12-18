@@ -11,6 +11,7 @@ DEV = torch.device(os.environ.get("STS2_DEVICE", "cpu"))
 LAY = sts2.layout()
 C = LAY["consts"]
 SEC = {n: (o, s) for n, o, s in LAY["sections"]}
+SEC_SL = {n: slice(o, o + s) for n, (o, s) in SEC.items()}
 
 
 def S(x):
@@ -797,15 +798,15 @@ class EntityTransformer(nn.Module):
         H_, Em, K, Q = C["MAX_HAND"], C["OBS_MAX_ENEMIES"], C["MAX_POTIONS"], C["OBS_MAX_CANDS"]
         P, PF, T = C["OBS_POWERS"], C["POWER_F"], C["MAX_CREATURES"]
         dev = obs.device
-        sl_ = lambda o, name: o[:, SEC[name][0]:SEC[name][0] + SEC[name][1]]  # noqa: E731
-        g, pl = sl_(obs, "global"), sl_(obs, "player")
-        relics = sl_(obs, "relics").view(B, -1, 2)
-        potions = sl_(obs, "potions").view(B, K, 2)
-        hand = sl_(obs, "hand").view(B, H_, C["CARD_F"])
-        enemies = sl_(obs, "enemies").view(B, Em, C["ENEMY_F"])
-        dec, regent, osty, orbs = sl_(obs, "decision"), sl_(obs, "regent"), sl_(obs, "osty"), sl_(obs, "orbs")
-        look = sl_(obs, "look").view(B, Em, C["LOOK_H"], C["LOOK_NODES"] + 1)
-        moves = sl_(obs, "enemy_moves").view(B, Em, C["MOVE_STATE_F"])
+        _S = SEC_SL
+        g, pl = obs[:, _S["global"]], obs[:, _S["player"]]
+        relics = obs[:, _S["relics"]].view(B, -1, 2)
+        potions = obs[:, _S["potions"]].view(B, K, 2)
+        hand = obs[:, _S["hand"]].view(B, H_, C["CARD_F"])
+        enemies = obs[:, _S["enemies"]].view(B, Em, C["ENEMY_F"])
+        dec, regent, osty, orbs = obs[:, _S["decision"]], obs[:, _S["regent"]], obs[:, _S["osty"]], obs[:, _S["orbs"]]
+        look = obs[:, _S["look"]].view(B, Em, C["LOOK_H"], C["LOOK_NODES"] + 1)
+        moves = obs[:, _S["enemy_moves"]].view(B, Em, C["MOVE_STATE_F"])
         if E is None:
             E = max(1, int((enemies[..., 0] > 0.5).any(0).nonzero().max().item() + 1)) if (enemies[..., 0] > 0.5).any() else 1
         enemies, look, moves = enemies[:, :E], look[:, :E], moves[:, :E]
@@ -822,7 +823,7 @@ class EntityTransformer(nn.Module):
         opow = self.pp_osty(pw[:, -1:], spw[:, -1:])[:, 0]
         xp_cr, xe_cr = self._v3_creatures(obs, pw, E)
         rid = relics[..., 0].long().clamp(0, C["N_RELICS"])
-        rx_raw = sl_(obs, "relic_x").view(B, -1, 2)
+        rx_raw = obs[:, _S["relic_x"]].view(B, -1, 2)
         rb = self.relic(rid, torch.stack([torch.ones_like(relics[..., 1]), S(relics[..., 1]) / 2.0], -1))
         rxb = self.relic_x(rid, S(rx_raw) / 2.0)
         pid = potions[..., 0].long().clamp(0, C["N_POTIONS"])
@@ -881,13 +882,13 @@ class EntityTransformer(nn.Module):
         # Hand & potions
         hp_ = hand[..., 0] > 0
         alive = ep & (enemies[..., 6] > 0.5)
-        tgt_raw = sl_(obs, "hand_tgt").view(B, H_, Em)[..., :E]
+        tgt_raw = obs[:, _S["hand_tgt"]].view(B, H_, Em)[..., :E]
         big = torch.where(alive.unsqueeze(1), tgt_raw, torch.full_like(tgt_raw, -1e9)).amax(-1).clamp(min=0)
         small = torch.where(alive.unsqueeze(1), tgt_raw, torch.full_like(tgt_raw, 1e9)).amin(-1).clamp(max=1e6) * alive.any(-1, keepdim=True)
         tgt_f = torch.stack([S(big) / 2.0, S(small) / 2.0], -1)
         hand_t = self.card(hand, torch.stack([regent[:, :H_], osty[:, -H_:], torch.zeros_like(osty[:, -H_:])], -1),
                            S(hand), torch.stack([sregent[:, :H_], sosty[:, -H_:]], -1),
-                           xin=self._v3_cards(sl_(obs, "hand_x").view(B, H_, C["CARDX_F"]), tgt_f))
+                           xin=self._v3_cards(obs[:, _S["hand_x"]].view(B, H_, C["CARDX_F"]), tgt_f))
         if self.entity_goals:
             pot_t = self.potion_enc(torch.cat([self.potion(pid), potions[..., 1:2], (pot_keep * 3.0).unsqueeze(-1)], -1))
         else:
@@ -907,22 +908,22 @@ class EntityTransformer(nn.Module):
             srg = sregent[rows, H_:H_ + Q]
             cand_t = self.card(cands[..., :C["CARD_F"]], torch.stack([rg, torch.zeros_like(rg), cands[..., C["CARD_F"]]], -1),
                                scands, torch.stack([srg, torch.zeros_like(srg)], -1),
-                               xin=self._v3_cards(sl_(obs, "cand_x")[rows].view(len(rows), Q, C["CARDX_F"])))
+                               xin=self._v3_cards(obs[:, _S["cand_x"]][rows].view(len(rows), Q, C["CARDX_F"])))
             cand_p = cands[..., 0] > 0
         else:
             cand_t = None
             cand_p = None
-        src = sl_(obs, "dec_source")
+        src = obs[:, _S["dec_source"]]
         kind = src[:, 0].long().clamp(0, 4)
         dh = [self.dec_src(dec[:, 1].long().clamp(0, 9)), dec[:, 0:1], sdec_head[:, 2:5], dec[:, 5:7], sdec_head[:, 7:8],
               self.src_id(((self.src_base[kind] + src[:, 1].long()) * (kind > 0)).clamp(0, self.src_id.num_embeddings - 1))]
         dec_t = self.dec_enc(torch.cat(dh, 1))
         if len(rows):
-            pc = sl_(obs, "played")
+            pc = obs[:, _S["played"]]
             spc = S(pc)
             CF = C["CARD_F"]
             pt = self.card(pc[:, None, :CF], torch.stack([pc[:, CF], pc[:, CF + 1], torch.zeros_like(pc[:, CF])], -1)[:, None],
-                           spc[:, None, :CF], spc[:, None, CF:CF + 2], xin=self._v3_cards(sl_(obs, "played_x")[:, None])).squeeze(1)
+                           spc[:, None, :CF], spc[:, None, CF:CF + 2], xin=self._v3_cards(obs[:, _S["played_x"]][:, None])).squeeze(1)
             dec_t = dec_t + self.played(pt) * (pc[:, :1] > 0).to(pt.dtype)
         if rows_w is None:
             put = lambda base, x: base.index_copy(0, rows, x.to(base.dtype))  # noqa: E731
@@ -931,8 +932,8 @@ class EntityTransformer(nn.Module):
         if len(rows):
             dec_t = dec_t + put(torch.zeros_like(dec_t), self.cand_sum((cand_t * cand_p.unsqueeze(-1)).sum(1) / 4.0))
         # Piles: batched 3-pile encoding + eval-time (pile, pile_x) weight-concat fusion (6 embedding_bags -> 1!)
-        sizes = S(sl_(obs, "pile_sizes")) / 3.0
-        pv_list = [sl_(obs, nm).view(B, -1, 2) for nm in ("draw", "discard", "exhaust")]
+        sizes = S(obs[:, _S["pile_sizes"]]) / 3.0
+        pv_list = [obs[:, _S["draw"]].view(B, -1, 2), obs[:, _S["discard"]].view(B, -1, 2), obs[:, _S["exhaust"]].view(B, -1, 2)]
         if L is not None:
             L_max = max(L) if isinstance(L, (tuple, list)) else int(L)
         else:
@@ -958,7 +959,7 @@ class EntityTransformer(nn.Module):
         else:
             p_sum_all = self.pile(p_ids, p_w)
             px_sum_all = self.pile_x(p_ids, p_w)
-        p_ex_all = self._pile_extras(torch.cat([sl_(obs, nm + "_x") for nm in ("draw", "discard", "exhaust")], dim=0))
+        p_ex_all = self._pile_extras(torch.cat([obs[:, _S["draw_x"]], obs[:, _S["discard_x"]], obs[:, _S["exhaust_x"]]], dim=0))
         nz_all = (p_ids > 0).to(obs.dtype)
         cnt_all = nz_all.sum(1, keepdim=True)
         inv_cnt_all = (cnt_all > 0).to(obs.dtype) / cnt_all.clamp(min=1.0)
@@ -1198,14 +1199,14 @@ class FastRollNet(nn.Module):
         H_, Em, K, Q = C["MAX_HAND"], C["OBS_MAX_ENEMIES"], C["MAX_POTIONS"], C["OBS_MAX_CANDS"]
         P, PF, T = C["OBS_POWERS"], C["POWER_F"], C["MAX_CREATURES"]
         dev = obs.device
-        sl_ = lambda o, name: o[:, SEC[name][0]:SEC[name][0] + SEC[name][1]]  # noqa: E731
+        _S = SEC_SL
 
-        g, pl = sl_(obs, "global"), sl_(obs, "player")
-        relics = sl_(obs, "relics").view(B, -1, 2)
-        potions = sl_(obs, "potions").view(B, K, 2)
-        hand = sl_(obs, "hand").view(B, H_, C["CARD_F"])
-        enemies = sl_(obs, "enemies").view(B, Em, C["ENEMY_F"])
-        dec, regent, osty, orbs = sl_(obs, "decision"), sl_(obs, "regent"), sl_(obs, "osty"), sl_(obs, "orbs")
+        g, pl = obs[:, _S["global"]], obs[:, _S["player"]]
+        relics = obs[:, _S["relics"]].view(B, -1, 2)
+        potions = obs[:, _S["potions"]].view(B, K, 2)
+        hand = obs[:, _S["hand"]].view(B, H_, C["CARD_F"])
+        enemies = obs[:, _S["enemies"]].view(B, Em, C["ENEMY_F"])
+        dec, regent, osty, orbs = obs[:, _S["decision"]], obs[:, _S["regent"]], obs[:, _S["osty"]], obs[:, _S["orbs"]]
         if E is None:
             E = max(1, int((enemies[..., 0] > 0.5).any(0).nonzero().max().item() + 1)) if (enemies[..., 0] > 0.5).any() else 1
         enemies = enemies[:, :E]
@@ -1251,7 +1252,7 @@ class FastRollNet(nn.Module):
 
         hp_ = hand[..., 0] > 0
         alive = ep & (enemies[..., 6] > 0.5)
-        tgt_raw = sl_(obs, "hand_tgt").view(B, H_, Em)[..., :E]
+        tgt_raw = obs[:, _S["hand_tgt"]].view(B, H_, Em)[..., :E]
         big = torch.where(alive.unsqueeze(1), tgt_raw, torch.full_like(tgt_raw, -1e9)).amax(-1).clamp(min=0)
         small = torch.where(alive.unsqueeze(1), tgt_raw, torch.full_like(tgt_raw, 1e9)).amin(-1).clamp(max=1e6) * alive.any(-1, keepdim=True)
         tgt_f = torch.stack([S(big) / 2.0, S(small) / 2.0], -1)
@@ -1284,8 +1285,8 @@ class FastRollNet(nn.Module):
             dec_t = dec_t + put(torch.zeros_like(dec_t), self.cand_sum((cand_t * cand_p.unsqueeze(-1)).sum(1) / 4.0))
 
         # Single combined pile summary token (1 batched embedding_bag for all 3 piles!)
-        sizes = S(sl_(obs, "pile_sizes")) / 3.0
-        pv_list = [sl_(obs, nm).view(B, -1, 2) for nm in ("draw", "discard", "exhaust")]
+        sizes = S(obs[:, _S["pile_sizes"]]) / 3.0
+        pv_list = [obs[:, _S["draw"]].view(B, -1, 2), obs[:, _S["discard"]].view(B, -1, 2), obs[:, _S["exhaust"]].view(B, -1, 2)]
         L_max = (max(L) if isinstance(L, (tuple, list)) else int(L)) if L is not None else 32
         pv_all = torch.cat([p[:, :L_max] for p in pv_list], dim=0)
         p_ids = pv_all[..., 0].long().clamp(0, C["N_CARDS"])
