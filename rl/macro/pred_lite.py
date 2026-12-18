@@ -272,14 +272,15 @@ def encode_scenarios_lite(scens: list[dict]) -> dict[str, np.ndarray]:
 
 
 class _ResMLP(nn.Module):
-    def __init__(self, d: int):
+    def __init__(self, d: int, dropout: float = 0.0):
         super().__init__()
         self.norm = nn.LayerNorm(d)
         self.fc1 = nn.Linear(d, d * 2)
         self.fc2 = nn.Linear(d * 2, d)
+        self.drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.fc2(F.gelu(self.fc1(self.norm(x))))
+        return x + self.drop(self.fc2(self.drop(F.gelu(self.fc1(self.norm(x))))))
 
 
 class _QueryCrossAttn(nn.Module):
@@ -319,12 +320,13 @@ class _QueryCrossAttn(nn.Module):
 class PredLiteNet(nn.Module):
     """Fast DeepSet + optional v2 Static-Metadata & K-Query Synergy Cross-Attention combat surrogate."""
 
-    def __init__(self, d: int = 256, e: int = 48, n_blocks: int = 3, version: int = 1):
+    def __init__(self, d: int = 256, e: int = 48, n_blocks: int = 3, version: int = 1, dropout: float = 0.0):
         super().__init__()
         self.d = d
         self.e = e
         self.n_blocks = n_blocks
         self.version = int(version)
+        self.dropout = float(dropout)
         self.n_sr = len(SETUP_RELICS)
         self.card_emb = nn.Embedding(len(CARD_ID) + 1, e, padding_idx=0)
         self.upg_emb = nn.Embedding(4, 12)
@@ -360,7 +362,7 @@ class PredLiteNet(nn.Module):
         in_dim = 5 * (d // 2) + 64 + 64 + 24 + SCALAR_DIM + 16 + extra_in
         self.goal_proj = nn.Sequential(nn.Linear(H.HP_KNOTS + H.N_GLOBAL_W + MAX_POTIONS, 32), nn.GELU(), nn.Linear(32, 16))
         self.in_proj = nn.Sequential(nn.Linear(in_dim, d), nn.GELU())
-        self.blocks = nn.ModuleList([_ResMLP(d) for _ in range(n_blocks)])
+        self.blocks = nn.ModuleList([_ResMLP(d, dropout=self.dropout) for _ in range(n_blocks)])
         self.final_norm = nn.LayerNorm(d)
 
         self.outcome_head = nn.Linear(d, H.NC)
@@ -475,6 +477,7 @@ def load_pred_lite(path: str, dev=DEV) -> PredLiteNet:
         e=int(a.get("e", 48)),
         n_blocks=int(a.get("n_blocks", 3)),
         version=int(a.get("version", 1)),
+        dropout=float(a.get("dropout", 0.0)),
     )
     net.load_state_dict(ck["net"], strict=True)
     return net.to(dev).eval()

@@ -97,6 +97,8 @@ def main():
     ap.add_argument("--e", type=int, default=48)
     ap.add_argument("--blocks", type=int, default=3)
     ap.add_argument("--version", type=int, default=1, help="1=DeepSet MLP, 2=+static card/relic metadata + K-query synergy cross-attn")
+    ap.add_argument("--dropout", type=float, default=0.0, help="dropout in ResMLP blocks (recommended 0.10 for v2)")
+    ap.add_argument("--wd", type=float, default=2e-4, help="AdamW weight decay (recommended 1e-3 for v2)")
     ap.add_argument("--file-weights", type=float, nargs="+", default=None, help="optional per-file loss weights matching --combats")
     ap.add_argument("--boss-weight", type=float, default=2.5)
     ap.add_argument("--elite-weight", type=float, default=1.5)
@@ -213,7 +215,7 @@ def main():
     if a.init:
         student = load_pred_lite(a.init, dev=DEV).train()
     else:
-        student = PredLiteNet(d=a.d, e=a.e, n_blocks=a.blocks, version=a.version).to(DEV)
+        student = PredLiteNet(d=a.d, e=a.e, n_blocks=a.blocks, version=a.version, dropout=a.dropout).to(DEV)
         _init_from_teacher(student, teacher)
     n_p = sum(p.numel() for p in student.parameters())
     print(f"Training PredLiteNet v{student.version} ({n_p:,} params) for {a.epochs} ep...", flush=True)
@@ -229,7 +231,7 @@ def main():
     g_w = torch.from_numpy(row_w).to(DEV)
     ho_t = torch.from_numpy(ho_i).to(DEV)
 
-    opt = torch.optim.AdamW(student.parameters(), lr=a.lr, weight_decay=2e-4, fused=(DEV.type == "cuda"))
+    opt = torch.optim.AdamW(student.parameters(), lr=a.lr, weight_decay=a.wd, fused=(DEV.type == "cuda"))
     use_amp = (DEV.type == "cuda")
     best_brier = 1e9
     best_sd = None
@@ -295,7 +297,7 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     torch.save({
         "net": best_sd,
-        "args": dict(d=student.d, e=student.e, n_blocks=student.n_blocks, version=student.version),
+        "args": dict(d=student.d, e=student.e, n_blocks=student.n_blocks, version=student.version, dropout=student.dropout),
         "train": vars(a),
         "brier": best_brier,
         "brier_teacher": brier_teacher,
