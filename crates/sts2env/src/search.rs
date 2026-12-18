@@ -217,6 +217,8 @@ pub struct SearchCfg {
     pub greedy_from: u32,
     // if < 1.0 and top-1 root policy prob >= conf_skip, skip search rollouts and play top-1 immediately
     pub conf_skip: f32,
+    // 2-stage Sequential Halving (CRN paired-world racing + Round-1 leaf_turns=1) + exact_turn safe-win guard
+    pub sh: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -258,6 +260,7 @@ impl Default for SearchCfg {
             maxhp_cost: 0.0,
             greedy_from: u32::MAX,
             conf_skip: 1.0,
+            sh: false,
         }
     }
 }
@@ -411,6 +414,9 @@ struct Block {
     look: Option<Box<LookCache>>,
     ex: Option<Box<Exact>>,
     gain: Option<i32>,
+    sh_stage: u8,
+    sh_active: [bool; MAX_M],
+    sh_k2: usize,
 }
 
 struct SendPtr<T>(*mut T);
@@ -745,6 +751,9 @@ impl Block {
             look: Some(Box::new(LookCache::new(LOOK_CACHE_ENTRIES))),
             ex: None,
             gain: None,
+            sh_stage: 0,
+            sh_active: [true; MAX_M],
+            sh_k2: 0,
         })
     }
 
@@ -938,7 +947,22 @@ impl Block {
             self.stats.cap_roots += self.gain.is_some() as u64;
             self.stats.cap_skipped += self.gain.is_none() as u64;
         }
-        let k = if cfg.futures > 0 { (cfg.futures / n_legal).clamp(1, cfg.k) } else { cfg.k };
+        let k_full = if cfg.futures > 0 { (cfg.futures / n_legal).clamp(1, cfg.k) } else { cfg.k };
+        let use_sh = cfg.sh && n_legal >= 4 && k_full >= 4;
+        let (k, run_cfg) = if use_sh {
+            let k1 = (k_full / 2).clamp(2, 3);
+            let n_keep = ((n_legal + 1) / 2).clamp(2, 4);
+            let s2_budget = if cfg.futures > 0 { (cfg.futures / 2).max(n_keep * (k1 + 2)) } else { n_keep * cfg.k };
+            self.sh_stage = 1;
+            self.sh_active = self.ok;
+            self.sh_k2 = (s2_budget / n_keep).clamp(k1 + 2, cfg.k);
+            (k1, SearchCfg { leaf_turns: 1.min(cfg.leaf_turns), ..*cfg })
+        } else {
+            self.sh_stage = 0;
+            self.sh_active = self.ok;
+            self.sh_k2 = k_full;
+            (k_full, *cfg)
+        };
         self.kc = k;
         let need = (0..m).filter(|&j| self.ok[j]).last().map_or(0, |j| j + 1) * k;
         while self.sims.len() < need {
@@ -975,11 +999,11 @@ impl Block {
                 for kk in 0..k {
                     let sim = &mut self.sims[j * k + kk];
                     sim.st = SimSt::Done;
-                    sim.est = cfg.loss;
+                    sim.est = run_cfg.loss;
                 }
                 continue;
             };
-            self.start_option(j, first, lead, cfg, w, out, turn);
+            self.start_option(j, first, lead, &run_cfg, w, out, turn);
         }
         self.st = RootSt::Searching;
         self.try_finish_search(sh, out);
@@ -1107,11 +1131,110 @@ impl Block {
             return;
         }
         let (m, k) = (cfg.m, self.kc);
+        if self.sh_stage == 1 {
+            // Stage-1 Sequential Halving screening finished: score all options on shared CRN worlds, prune losers, expand top half!
+            let mut scored: ArrayVec<(usize, f32), MAX_M> = ArrayVec::new();
+            for j in 0..m {
+                if !self.ok[j] {
+                    continue;
+                }
+                let q = if self.known[j] { self.qs[j] } else { self.sims[j * k..(j + 1) * k].iter().map(|s| s.est).sum::<f32>() / k as f32 };
+                self.qs[j] = q;
+                scored.push((j, q));
+            }
+            scored.as_mut_slice().sort_by(|a, b| b.1.total_cmp(&a.1));
+            let best1 = scored[0].0;
+            // Conservative paired-world early stop: if top-1 prior dominates every alternative uniformly on all k1 worlds
+            let mut early_done = best1 == 0 && self.probs[0] >= 0.65 && !self.known[best1];
+            if early_done {
+                for &(j, _) in scored.iter().skip(1) {
+                    if self.known[j] {
+                        if self.qs[best1] - self.qs[j] <= 0.45 {
+                            early_done = false;
+                            break;
+                        }
+                    } else {
+                        for f in 0..k {
+                            if self.sims[best1 * k + f].est - self.sims[j * k + f].est <= 0.45 {
+                                early_done = false;
+                                break;
+                            }
+                        }
+                        if !early_done {
+                            break;
+                        }
+                    }
+                }
+            }
+            if early_done {
+                self.sh_stage = 0;
+                for s in self.sims.iter_mut() {
+                    s.st = SimSt::Idle;
+                }
+                if cfg.exact.on && self.blind(best1, &sh.cfg, &sh.worth[self.scen as usize]) {
+                    self.ex_start(best1, sh, out);
+                    return;
+                }
+                self.play_searched(best1, sh, out);
+                return;
+            }
+            let n_keep = ((scored.len() + 1) / 2).clamp(2, 4);
+            self.sh_active = [false; MAX_M];
+            for &(j, _) in scored.iter().take(n_keep) {
+                self.sh_active[j] = true;
+            }
+            if self.ok[0] {
+                self.sh_active[0] = true; // always protect top-1 policy prior into Stage 2
+            }
+            let n_surv = (0..m).filter(|&j| self.sh_active[j] && !self.known[j]).count().max(1);
+            let k2 = self.sh_k2.min(slots(cfg) / n_surv).max(2);
+            self.sh_stage = 2;
+            self.kc = k2;
+            let need = (0..m).filter(|&j| self.sh_active[j]).last().map_or(0, |j| j + 1) * k2;
+            while self.sims.len() < need {
+                self.sims.push(idle_sim(&self.main));
+            }
+            for s in self.sims.iter_mut() {
+                s.st = SimSt::Idle;
+            }
+            self.ks.clear();
+            for _ in 0..k2 {
+                let x = splitmix(&mut self.rng);
+                self.ks.push(x);
+            }
+            let turn = self.main.player.turn_number;
+            let lead = k2 >= 2;
+            let w = &sh.worth[self.scen as usize];
+            for j in 0..m {
+                self.lead[j] = false;
+                self.lead_acts[j].clear();
+                if !self.sh_active[j] || self.known[j] {
+                    continue;
+                }
+                let Some(first) = Action::from_index(self.opts[j] as usize) else {
+                    for kk in 0..k2 {
+                        let sim = &mut self.sims[j * k2 + kk];
+                        sim.st = SimSt::Done;
+                        sim.est = cfg.loss;
+                    }
+                    continue;
+                };
+                self.start_option(j, first, lead, cfg, w, out, turn);
+            }
+            // Recurse once in case all Stage-2 sims terminated immediately without needing GPU rows
+            self.try_finish_search(sh, out);
+            return;
+        }
         let mut best = 0usize;
         let mut best_q = f32::NEG_INFINITY;
-        let mut q0 = 0.0f32;
+        let mut q0 = f32::NEG_INFINITY;
+        let stage2 = self.sh_stage == 2;
+        self.sh_stage = 0;
         for j in 0..m {
             if !self.ok[j] {
+                continue;
+            }
+            if stage2 && !self.sh_active[j] {
                 continue;
             }
             let q = if self.known[j] { self.qs[j] } else { self.sims[j * k..(j + 1) * k].iter().map(|s| s.est).sum::<f32>() / k as f32 };
@@ -1124,7 +1247,7 @@ impl Block {
                 best = j;
             }
         }
-        if best != 0 && best_q - q0 <= 0.0 {
+        if best != 0 && self.sh_active[0] && best_q - q0 <= 0.0 {
             best = 0;
         }
         for s in self.sims.iter_mut() {
@@ -1199,7 +1322,11 @@ impl Block {
             }
             RootSt::Searching => {
                 let Some(inp) = inp else { return };
-                let cfg = sh.cfg;
+                let cfg = if self.sh_stage == 1 {
+                    SearchCfg { leaf_turns: 1.min(sh.cfg.leaf_turns), ..sh.cfg }
+                } else {
+                    sh.cfg
+                };
                 let w = &sh.worth[self.scen as usize];
                 let (vw, k, gain) = (cfg.val_w, self.kc, self.gain);
                 let mut todo = std::mem::take(&mut self.todo);
@@ -1966,7 +2093,13 @@ impl Block {
         } else {
             (cfg.loss, 1.0)
         };
-        n >= 2 && (b <= lo + (cfg.exact.loss - cfg.loss) * scale || b - second <= cfg.exact.tie * scale)
+        let tie_ok = if cfg.sh {
+            let safe_win = lo + (cfg.win + 0.35 * cfg.hp_bonus - cfg.loss) * scale;
+            b < safe_win && (b - second <= cfg.exact.tie * scale)
+        } else {
+            b - second <= cfg.exact.tie * scale
+        };
+        n >= 2 && (b <= lo + (cfg.exact.loss - cfg.loss) * scale || tie_ok)
     }
 
     fn ex_start(&mut self, best: usize, sh: &Shared, out: &Out) {

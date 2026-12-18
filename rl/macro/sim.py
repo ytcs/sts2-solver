@@ -2557,7 +2557,7 @@ class RealCombatBackend:
     def __init__(self, net, device=None, use_search: bool = False, M: int = 3, K: int = 8, cover: bool = False,
                  exact_turn: bool = False, batch: int = 256, record: bool = False,
                  adaptive_search: bool = False, deep_K: int = 32, futures: int = 0,
-                 roll_net=None, conf_skip: float = 1.0, pred_net=None, record_exit: bool = False):
+                 roll_net=None, conf_skip: float = 1.0, pred_net=None, record_exit: bool = False, sh: bool = False):
         from model import DEV, EntityTransformer
         self.net = net.eval()
         self.roll_net = roll_net.eval() if roll_net is not None else None
@@ -2568,6 +2568,7 @@ class RealCombatBackend:
         self.deep_K = int(deep_K)
         self.futures = int(futures)
         self.conf_skip = float(conf_skip)
+        self.sh = bool(sh)
         self.pred_backend = PredictorBackend(pred_net, device=self.device, shuffles=1) if pred_net is not None else None
         self.batch = batch
         self.record = record
@@ -2579,16 +2580,17 @@ class RealCombatBackend:
         self.exit_D = dict(fight=[], step=[], opts=[], q=[])
         self._fs_cache: dict[tuple, Any] = {}
 
-    def _get_fs(self, no_w: bool, M: int, K: int, cover: bool, exact_turn: bool, futures: int | None = None, conf_skip: float | None = None, groups: int = 2, record: bool = False):
+    def _get_fs(self, no_w: bool, M: int, K: int, cover: bool, exact_turn: bool, futures: int | None = None, conf_skip: float | None = None, groups: int = 2, record: bool = False, sh: bool | None = None):
         from fastsearch import FastSearch
         fut = self.futures if futures is None else int(futures)
         cs = self.conf_skip if conf_skip is None else float(conf_skip)
-        key = (no_w, M, K, cover, exact_turn, fut, round(cs, 4), int(groups), bool(record))
+        use_sh = self.sh if sh is None else bool(sh)
+        key = (no_w, M, K, cover, exact_turn, fut, round(cs, 4), int(groups), bool(record), use_sh)
         fs = self._fs_cache.get(key)
         if fs is None:
             fs = FastSearch(
                 self.net, roll_net=self.roll_net, M=M, K=K, cover=cover, exact_turn=exact_turn, futures=fut, hp_cap=True,
-                roots=256, groups=int(groups), amp=(self.device.type == "cuda"), conf_skip=cs, record=bool(record),
+                roots=256, groups=int(groups), amp=(self.device.type == "cuda"), conf_skip=cs, record=bool(record), sh=use_sh,
                 pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
                 gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0),
             )

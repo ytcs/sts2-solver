@@ -58,7 +58,7 @@ def collect(a):
         del pb, pnet
     roll_net = load(a.roll_ckpt) if a.roll_ckpt else None
     fs = FastSearch(load(a.ckpt), roll_net=roll_net, M=a.M, K=a.K, record=True, roots=a.roots, amp=True,
-                    cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, conf_skip=a.conf_skip)
+                    cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, conf_skip=a.conf_skip, sh=a.sh)
     W = fs.M
     fs.warm()
     jobs = [(i, att) for att in range(a.attempts) for i in range(len(scen))]
@@ -410,6 +410,7 @@ def main():
     c.add_argument("--save-cal-meta", action="store_true", help="also emit <stem>_NNN_cal.json + _cal_meta.npz for zero-cost Stage 5 predictor calibration")
     c.add_argument("--roll-ckpt", default=None, help="optional lightweight rollout policy checkpoint for FastSearch roll_net")
     c.add_argument("--conf-skip", type=float, default=1.0, help="skip root search when top-1 policy prob >= conf_skip (1.0 = disabled)")
+    c.add_argument("--sh", action="store_true", help="enable 2-stage Sequential Halving (CRN paired-world racing + Round-1 leaf_turns=1)")
     c.add_argument("--pred-ckpt", default=None, help="optional pred_fs checkpoint for --win-band difficulty pre-filtering")
     c.add_argument("--win-band", type=float, nargs=2, default=None, metavar=("LO", "HI"), help="keep scenarios with pred_win in [LO, HI]")
     t = sub.add_parser("train")

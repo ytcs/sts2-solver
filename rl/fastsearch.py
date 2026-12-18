@@ -290,13 +290,14 @@ class HostBuffers:
 
 class FastSearch:
     def __init__(self, net, M=3, K=8, max_steps=300, roots=512, groups=2, threads=None, roll_net=None, amp=False, record=False,
-                 leaf_turns=None, clairvoyant=False, cover=False, futures=0, exact_turn=None, hp_cap=False, pot_cost=0.0, greedy_from=None, stolen_cost=0.0, gold_cost=0.0, maxhp_cost=0.0, conf_skip=1.0):
+                 leaf_turns=None, clairvoyant=False, cover=False, futures=0, exact_turn=None, hp_cap=False, pot_cost=0.0, greedy_from=None, stolen_cost=0.0, gold_cost=0.0, maxhp_cost=0.0, conf_skip=1.0, sh=False):
         self.net = net
         self.roll_net = roll_net if roll_net is not None else net
         self.cover, self.futures, self.hp_cap, self.pot_cost = bool(cover), int(futures), bool(hp_cap), float(pot_cost)
         self.stolen_cost, self.gold_cost, self.maxhp_cost = float(stolen_cost), float(gold_cost), float(maxhp_cost)
         self.greedy_from = 1 << 30 if greedy_from is None else int(greedy_from)
         self.conf_skip = float(conf_skip)
+        self.sh = bool(sh)
         self.exact = None if not exact_turn else {**EXACT_TURN, **(exact_turn if isinstance(exact_turn, dict) else {})}
         self.M, self.K = (sts2.names()["max_m"] if self.cover else M), K
         self.leaf_turns = LEAF_TURNS if leaf_turns is None else leaf_turns
@@ -674,7 +675,7 @@ class FastSearch:
                                      record=self.record, starts=starts, leaf_turns=self.leaf_turns,
                                      turn_cap=heads.TURN_CAP, val_w=run_val_w, worth=wt, clairvoyant=self.clairvoyant,
                                      cover=self.cover, futures=self.futures, hp_cap=self.hp_cap, pot_cost=self.pot_cost, greedy_from=self.greedy_from, stolen_cost=self.stolen_cost, gold_cost=self.gold_cost,
-                                     maxhp_cost=self.maxhp_cost, conf_skip=self.conf_skip,
+                                     maxhp_cost=self.maxhp_cost, conf_skip=self.conf_skip, sh=self.sh,
                                      **({} if self.exact is None else {"exact": True, **{"ex_" + k: v for k, v in self.exact.items()}}))
             shared = eng.shared_rows()
             while len(self._bufs) <= gi:

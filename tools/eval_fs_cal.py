@@ -32,6 +32,7 @@ def main():
     ap.add_argument("--futures", type=int, default=0, help="total futures cap per decision (e.g. 128 -> ~2.5x faster with cover)")
     ap.add_argument("--roots", type=int, default=512)
     ap.add_argument("--conf-skip", type=float, default=0.96, help="skip root search when top-1 policy prob >= conf_skip")
+    ap.add_argument("--sh", action="store_true", help="enable 2-stage Sequential Halving CRN racing")
     ap.add_argument("--cover", action="store_true", default=True)
     ap.add_argument("--exact-turn", action="store_true", default=True)
     ap.add_argument("--seed", type=int, default=42000)
@@ -43,7 +44,7 @@ def main():
     net = load_combat(a.combat_ckpt).to(DEV).eval()
     rnet = load_combat(a.roll_ckpt).to(DEV).eval() if a.roll_ckpt else None
     fs = FastSearch(net, roll_net=rnet, M=a.M, K=a.K, cover=a.cover, exact_turn=a.exact_turn, futures=a.futures,
-                    roots=a.roots, conf_skip=a.conf_skip, amp=(DEV.type == "cuda"), groups=2)
+                    roots=a.roots, conf_skip=a.conf_skip, sh=a.sh, amp=(DEV.type == "cuda"), groups=2)
 
     oc_all = np.zeros(n, np.int8)
     hp_all = np.zeros(n, np.int32)
