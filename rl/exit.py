@@ -5,7 +5,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_RL_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(_RL_DIR))
+sys.path.insert(0, _RL_DIR)
 import sts2  # noqa: E402
 import heads as H  # noqa: E402
 
@@ -45,7 +47,7 @@ def collect(a):
     starts = json.load(open(a.starts)) if a.starts else [None] * len(scen)
     assert len(starts) == len(scen), f"--starts lists {len(starts)} states for {len(scen)} scenarios"
     if a.pred_ckpt and a.win_band is not None:
-        from rl.macro.sim import PredictorBackend
+        from macro.sim import PredictorBackend
         lo, hi = float(a.win_band[0]), float(a.win_band[1])
         pnet = load(a.pred_ckpt)
         pb = PredictorBackend(pnet, shuffles=1)
