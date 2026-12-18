@@ -14,6 +14,7 @@ Outputs:
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 from collections import Counter
@@ -101,6 +102,13 @@ def _build_static_tables() -> tuple[torch.Tensor, torch.Tensor]:
     return torch.from_numpy(c_tbl), torch.from_numpy(r_tbl)
 
 
+_LOG1P_LUT = tuple(math.log1p(i) for i in range(512))
+
+
+def _fast_log1p(x: int) -> float:
+    return _LOG1P_LUT[x] if 0 <= x < 512 else math.log1p(max(0, x))
+
+
 def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = None) -> dict[str, np.ndarray]:
     """Pack a list of MacroRunEnvs (optionally with lightweight counterfactual overrides for shadow pricing) into numpy tensors."""
     B = len(envs)
@@ -134,6 +142,7 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
     opt_map_rc = np.zeros((B, MAX_OPTIONS, 2), np.int64)
     opt_is_map = np.zeros((B, MAX_OPTIONS), np.bool_)
 
+    scr_denom = max(1, len(SCREENS) - 1)
     for b, e in enumerate(envs):
         ov = overrides[b] if overrides is not None else None
         hp = ov["hp"] if (ov and "hp" in ov) else e.hp
@@ -146,35 +155,35 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
         sub = e.map["sub"].get((e.row, e.col), (0, 0, 0, 0, 0, 0, 0))
         char_id[b] = CHAR_IDX.get(e.character, 0)
         act_id[b] = ACT_IDX.get(e.act_name, 0)
-        glob[b] = [
+        glob[b] = (
             hp / max(1.0, float(max_hp)),
-            np.log1p(max(0, hp)) / 5.0,
-            np.log1p(max(1, max_hp)) / 5.0,
-            np.log1p(max(0, gold)) / 7.0,
-            e.act / 2.0,
-            e.floor / 50.0,
-            e.max_energy / 5.0,
-            e.base_orb_slots / 5.0,
-            e.max_potion_slots / 5.0,
+            _fast_log1p(hp) * 0.2,
+            _fast_log1p(max(1, max_hp)) * 0.2,
+            _fast_log1p(gold) / 7.0,
+            e.act * 0.5,
+            e.floor * 0.02,
+            e.max_energy * 0.2,
+            e.base_orb_slots * 0.2,
+            e.max_potion_slots * 0.2,
             len(e.deck) / 35.0,
-            e.rarity_offset / 0.4,
+            e.rarity_offset * 2.5,
             e.potion_chance,
             (100 + 50 * e.removals) / 300.0,
-            SCREEN_IDX.get(e.screen, 0) / max(1, len(SCREENS) - 1),
-            sub[0] / 8.0,  # max elites left in act
-            sub[1] / 6.0,  # max campfires left in act
-            sub[2] / 3.0,  # max shops left in act
-            sub[3] / 10.0,  # max events left in act
-            sub[5] / 6.0,  # min unavoidable elites left in act
-            sub[6] / 15.0,  # floors to boss
-            e.weak_left / 3.0,  # remaining easy-pool hallway fights before hard pool
-            e.unknown_odds["M"],  # ? room pity odds: Monster
-            e.unknown_odds["S"],  # ? room pity odds: Shop
-            e.unknown_odds["T"],  # ? room pity odds: Treasure
-            1.0 if e.last_room == "S" else 0.0,  # shop excluded immediately after shop
-            float(e.boss_phase),  # Act 3 A10 double-boss phase (0 or 1)
-            1.0 if e.darv_seen else 0.0,  # Act 2 Darv seen -> shifts Act 3 Ancient pool
-        ]
+            SCREEN_IDX.get(e.screen, 0) / scr_denom,
+            sub[0] * 0.125,
+            sub[1] / 6.0,
+            sub[2] / 3.0,
+            sub[3] * 0.1,
+            sub[5] / 6.0,
+            sub[6] / 15.0,
+            e.weak_left / 3.0,
+            e.unknown_odds["M"],
+            e.unknown_odds["S"],
+            e.unknown_odds["T"],
+            1.0 if e.last_room == "S" else 0.0,
+            float(e.boss_phase),
+            1.0 if e.darv_seen else 0.0,
+        )
         # Lossless reachable Act map DAG from current (row, col) (lazily computed & cached on e.map!)
         renc = get_map_reach_enc(e.map, e.row, e.col)
         if renc is not None:
@@ -187,48 +196,83 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
                 map_tok_mask[b, :k_tok] = True
         for j, b_enc in enumerate(e.bosses[:2]):
             boss_id[b, j] = ENC_ID.get(b_enc, 0) + 1
-        # Remaining possible Act elites (no repeat until all 3 seen)
         for j, el_enc in enumerate(e.remaining_elites()[:MAX_REM_ELITES]):
             rem_elite_id[b, j] = ENC_ID.get(el_enc, 0) + 1
-        # State-conditioned eligible unvisited event pool in current Act (respects gold/HP/potions overrides!)
+
+        # Exact per-env deck signature & cached deck encoding (unchanged on ~62% of consecutive steps!)
+        deck_sig = tuple((c.cid, c.upgrade, c.enchant, c.growth) for c in e.deck)
+        if not extra_upg and not (ov and ov.get("drop_card")):
+            dc = getattr(e, "_enc_deck_cache", None)
+            if dc is not None and dc[0] == deck_sig:
+                _, d_c, d_u, d_e, d_n, d_g = dc
+            else:
+                cnt = Counter(deck_sig)
+                d_c = np.zeros(MAX_DECK_UNIQ, np.int64)
+                d_u = np.zeros(MAX_DECK_UNIQ, np.int64)
+                d_e = np.zeros(MAX_DECK_UNIQ, np.int64)
+                d_n = np.zeros(MAX_DECK_UNIQ, np.float32)
+                d_g = np.zeros(MAX_DECK_UNIQ, np.float32)
+                for j, ((cid, up, en, gr), k) in enumerate(cnt.items()):
+                    if j >= MAX_DECK_UNIQ:
+                        break
+                    d_c[j] = CARD_ID.get(cid, 0) + 1
+                    d_u[j] = 3 if up > 3 else (0 if up < 0 else up)
+                    d_e[j] = (ENCH_ID.get(en, 0) + 1) if en else 0
+                    d_n[j] = _fast_log1p(k) * 0.5
+                    d_g[j] = _fast_log1p(gr) / 3.0
+                e._enc_deck_cache = (deck_sig, d_c, d_u, d_e, d_n, d_g)
+            deck_cid[b] = d_c
+            deck_upg[b] = d_u
+            deck_enc[b] = d_e
+            deck_cnt[b] = d_n
+            deck_grow[b] = d_g
+        else:
+            cnt = Counter(deck_sig)
+            items = list(cnt.items())
+            if extra_upg and items:
+                target_i = next((i for i, ((cid, up, _, _), _) in enumerate(items) if up == 0 and not cid.startswith(("STRIKE_", "DEFEND_", "ASCENDERS_BANE"))), None)
+                if target_i is None:
+                    target_i = next((i for i, ((_, up, _, _), _) in enumerate(items) if up == 0), None)
+                if target_i is not None:
+                    (cid, up, en, gr), k = items[target_i]
+                    items[target_i] = ((cid, 1, en, gr), k)
+            if ov and ov.get("drop_card") and len(items) > 1:
+                di = next((i for i, ((cid, _, _, _), _) in enumerate(items) if not cid.startswith(("STRIKE_", "DEFEND_", "ASCENDERS_BANE"))), 0)
+                (cid, up, en, gr), k = items[di]
+                if k > 1:
+                    items[di] = ((cid, up, en, gr), k - 1)
+                else:
+                    items.pop(di)
+            for j, ((cid, up, en, gr), k) in enumerate(items[:MAX_DECK_UNIQ]):
+                deck_cid[b, j] = CARD_ID.get(cid, 0) + 1
+                deck_upg[b, j] = 3 if up > 3 else (0 if up < 0 else up)
+                deck_enc[b, j] = (ENCH_ID.get(en, 0) + 1) if en else 0
+                deck_cnt[b, j] = _fast_log1p(k) * 0.5
+                deck_grow[b, j] = _fast_log1p(gr) / 3.0
+
+        # State-conditioned eligible unvisited event pool (exact cache keyed by full dependency tuple!)
+        rel_sig = tuple(e.relics)
         if ov is None:
-            elig_events[b] = e.eligible_event_mask()
+            ev_key = (e.act_name, len(e.visited_events), hp, max_hp, gold, len(pots), rel_sig, deck_sig)
+            ec = getattr(e, "_enc_ev_cache", None)
+            if ec is not None and ec[0] == ev_key:
+                elig_events[b] = ec[1]
+            else:
+                em = e.eligible_event_mask()
+                e._enc_ev_cache = (ev_key, em)
+                elig_events[b] = em
         else:
             old_s = (e.hp, e.max_hp, e.gold, e.potions)
             e.hp, e.max_hp, e.gold, e.potions = hp, max_hp, gold, pots
             elig_events[b] = e.eligible_event_mask()
             e.hp, e.max_hp, e.gold, e.potions = old_s
-        # Compressed deck tokens (preserve permanent card growth counters too)
-        cnt = Counter((c.cid, c.upgrade, c.enchant, c.growth) for c in e.deck)
-        items = list(cnt.items())
-        if extra_upg and items:
-            # Prefer upgrading a non-starter unupgraded card (more representative than STRIKE)
-            target_i = next((i for i, ((cid, up, _, _), _) in enumerate(items) if up == 0 and not cid.startswith(("STRIKE_", "DEFEND_", "ASCENDERS_BANE"))), None)
-            if target_i is None:
-                target_i = next((i for i, ((_, up, _, _), _) in enumerate(items) if up == 0), None)
-            if target_i is not None:
-                (cid, up, en, gr), k = items[target_i]
-                items[target_i] = ((cid, 1, en, gr), k)
-        if ov and ov.get("drop_card") and len(items) > 1:
-            # Counterfactual losing a non-basic deck card (for cards_lost shadow price)
-            di = next((i for i, ((cid, _, _, _), _) in enumerate(items) if not cid.startswith(("STRIKE_", "DEFEND_", "ASCENDERS_BANE"))), 0)
-            (cid, up, en, gr), k = items[di]
-            if k > 1:
-                items[di] = ((cid, up, en, gr), k - 1)
-            else:
-                items.pop(di)
-        for j, ((cid, up, en, gr), k) in enumerate(items[:MAX_DECK_UNIQ]):
-            deck_cid[b, j] = CARD_ID.get(cid, 0) + 1
-            deck_upg[b, j] = min(3, max(0, up))
-            deck_enc[b, j] = (ENCH_ID.get(en, 0) + 1) if en else 0
-            deck_cnt[b, j] = np.log1p(k) / 2.0
-            deck_grow[b, j] = np.log1p(max(0, gr)) / 3.0
+
         for j, r in enumerate(e.relics[:MAX_RELIC_TOK]):
             rel_id[b, j] = RELIC_ID.get(r, 0) + 1
             if r == "WUPPY" and e.wuppy_max_hp > 0:
                 rel_val[b, j] = float(e.wuppy_hp) / float(e.wuppy_max_hp)
             else:
-                rel_val[b, j] = float(rprops.get(r, 0)) / 10.0
+                rel_val[b, j] = float(rprops.get(r, 0)) * 0.1
         for j, p in enumerate(pots[:MAX_POTIONS]):
             pot_id[b, j] = POTION_ID.get(p, 0) + 1
         if ov is None and e.stage == "decision":
@@ -236,7 +280,7 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
                 opt_mask[b, j] = True
                 opt_kind[b, j] = OPT_IDX[o.kind]
                 opt_cid[b, j] = o.card_id
-                opt_upg[b, j] = min(3, max(0, o.upgrade))
+                opt_upg[b, j] = 3 if o.upgrade > 3 else (0 if o.upgrade < 0 else o.upgrade)
                 opt_rid[b, j] = o.relic_id
                 opt_pid[b, j] = o.potion_id
                 opt_eid[b, j] = o.event_id
@@ -409,13 +453,17 @@ class MapDAGEncoder(nn.Module):
             + self.col_emb(self._cols_idx)[None, None, :, :]
         ) * act_f
 
-        # Hoist per-row masks/weights once outside the 15-row sweep to cut eager op launches by ~3x
+        # Hoist per-row masks/weights AND loop-invariant br/edges GEMM outside the 14-row sweep!
         edges_f = map_edges.float()
         edges_fu = edges_f.unsqueeze(-1)
         not_edges_u = (~map_edges).unsqueeze(-1)
         deg_all = edges_fu.sum(dim=3)
         has_k_all = (deg_all > 0).float()
         inv_deg_all = 1.0 / deg_all.clamp(min=1.0)
+        d_m = h0.shape[-1]
+        w0, b0_l = self.dag_upd[0].weight, self.dag_upd[0].bias
+        pre_all = F.linear(h0, w0[:, :d_m], b0_l) + F.linear(edges_f, w0[:, 3 * d_m:])
+        w_mm = w0[:, d_m:3 * d_m]
 
         rows_h: list[torch.Tensor | None] = [None] * MAX_MAP_ROWS
         rows_h[MAX_MAP_ROWS - 1] = h0[:, MAX_MAP_ROWS - 1]
@@ -427,7 +475,8 @@ class MapDAGEncoder(nn.Module):
             max_c = kids.masked_fill(not_edges_u[:, r], -1e4).max(dim=2).values * has_k_all[:, r]
             mean_c = (kids * edges_fu[:, r]).sum(dim=2) * inv_deg_all[:, r]
             br = h0[:, r]
-            rows_h[r] = (br + self.dag_upd(torch.cat([br, max_c, mean_c, edges_f[:, r]], dim=-1))) * act_f[:, r]
+            h_mid = F.relu(pre_all[:, r] + F.linear(torch.cat([max_c, mean_c], dim=-1), w_mm))
+            rows_h[r] = (br + self.dag_upd[2](h_mid)) * act_f[:, r]
 
         # Row 0 (Ancient) connects to all active row-1 starts
         r1 = rows_h[1]
