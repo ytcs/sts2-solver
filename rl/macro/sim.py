@@ -2557,7 +2557,7 @@ class RealCombatBackend:
     def __init__(self, net, device=None, use_search: bool = False, M: int = 3, K: int = 8, cover: bool = False,
                  exact_turn: bool = False, batch: int = 256, record: bool = False,
                  adaptive_search: bool = False, deep_K: int = 32, futures: int = 0,
-                 roll_net=None, conf_skip: float = 1.0, pred_net=None):
+                 roll_net=None, conf_skip: float = 1.0, pred_net=None, record_exit: bool = False):
         from model import DEV, EntityTransformer
         self.net = net.eval()
         self.roll_net = roll_net.eval() if roll_net is not None else None
@@ -2571,20 +2571,24 @@ class RealCombatBackend:
         self.pred_backend = PredictorBackend(pred_net, device=self.device, shuffles=1) if pred_net is not None else None
         self.batch = batch
         self.record = record
+        self.record_exit = bool(record_exit)
         self.is_eg = isinstance(net, EntityTransformer) and net.entity_goals
         self.recorded_scenarios: list[dict] = []
+        self.exit_scen: list[dict] = []
+        self.exit_F = dict(scen=[], seed=[], cls=[], off=[0], acts=[])
+        self.exit_D = dict(fight=[], step=[], opts=[], q=[])
         self._fs_cache: dict[tuple, Any] = {}
 
-    def _get_fs(self, no_w: bool, M: int, K: int, cover: bool, exact_turn: bool, futures: int | None = None, conf_skip: float | None = None, groups: int = 2):
+    def _get_fs(self, no_w: bool, M: int, K: int, cover: bool, exact_turn: bool, futures: int | None = None, conf_skip: float | None = None, groups: int = 2, record: bool = False):
         from fastsearch import FastSearch
         fut = self.futures if futures is None else int(futures)
         cs = self.conf_skip if conf_skip is None else float(conf_skip)
-        key = (no_w, M, K, cover, exact_turn, fut, round(cs, 4), int(groups))
+        key = (no_w, M, K, cover, exact_turn, fut, round(cs, 4), int(groups), bool(record))
         fs = self._fs_cache.get(key)
         if fs is None:
             fs = FastSearch(
                 self.net, roll_net=self.roll_net, M=M, K=K, cover=cover, exact_turn=exact_turn, futures=fut, hp_cap=True,
-                roots=256, groups=int(groups), amp=(self.device.type == "cuda"), conf_skip=cs,
+                roots=256, groups=int(groups), amp=(self.device.type == "cuda"), conf_skip=cs, record=bool(record),
                 pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
                 gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0),
             )
@@ -2695,9 +2699,9 @@ class RealCombatBackend:
                     parts.append((fast_i, self._get_fs(no_w, min(self.M, 3), fast_k, False, False, futures=fast_fut, conf_skip=fast_cs, groups=(1 if len(fast_i) < 64 else 2))))
                 if deep_i:
                     deep_cs = min(self.conf_skip, 0.98) if self.conf_skip < 1.0 else 1.0
-                    parts.append((deep_i, self._get_fs(no_w, self.M, self.deep_K, True, True, futures=self.futures, conf_skip=deep_cs, groups=(1 if len(deep_i) < 64 else 2))))
+                    parts.append((deep_i, self._get_fs(no_w, self.M, self.deep_K, True, True, futures=self.futures, conf_skip=deep_cs, groups=(1 if len(deep_i) < 64 else 2), record=self.record_exit)))
             else:
-                parts = [(list(range(n)), self._get_fs(no_w, self.M, self.K, self.cover, self.exact_turn, groups=(1 if n < 64 else 2)))]
+                parts = [(list(range(n)), self._get_fs(no_w, self.M, self.K, self.cover, self.exact_turn, groups=(1 if n < 64 else 2), record=(self.record_exit and self.cover)))]
             for idxs, fs in parts:
                 p_sc = [scens[i] for i in idxs]
                 p_sd = seeds[idxs]
@@ -2706,6 +2710,31 @@ class RealCombatBackend:
                 p_res = fs.run(p_sc, np.arange(len(idxs), dtype=np.uint32), p_sd, worth=p_w, goals=p_g)
                 res[idxs] = p_res
                 det[idxs] = fs.details
+                if fs.record and self.record_exit:
+                    W_ex = fs.M
+                    for r_idx, eng in fs._runs:
+                        for jl, j in enumerate(r_idx):
+                            oc_e, hp_e = p_res[j, 1], p_res[j, 6]
+                            if oc_e not in (1, -1, 2):
+                                continue
+                            acts_e, searched_e, opts_e, _pe, q_e, legal_e, _xe = eng.moves(jl)
+                            sc_i = len(self.exit_scen)
+                            self.exit_scen.append(p_sc[j])
+                            f_i = len(self.exit_F["scen"])
+                            self.exit_F["scen"].append(sc_i)
+                            self.exit_F["seed"].append(int(p_sd[j]))
+                            self.exit_F["cls"].append(int(H.end_class(oc_e == 1, hp_e)))
+                            self.exit_F["acts"].extend(int(x) for x in acts_e)
+                            self.exit_F["off"].append(len(self.exit_F["acts"]))
+                            for t_e in np.nonzero(searched_e)[0]:
+                                ok_e = legal_e[t_e, :W_ex].astype(bool) & np.isfinite(q_e[t_e, :W_ex])
+                                if ok_e.sum() < 2:
+                                    continue
+                                self.exit_D["fight"].append(f_i)
+                                self.exit_D["step"].append(int(t_e))
+                                self.exit_D["opts"].append(np.where(ok_e, opts_e[t_e, :W_ex], -1).astype(np.int16))
+                                self.exit_D["q"].append(np.where(ok_e, q_e[t_e, :W_ex], np.nan).astype(np.float32))
+                    fs._runs = []
             n_sr = len(SETUP_RELICS)
             off_pot = 16 + n_sr
             off_lost = off_pot + MAX_POTIONS

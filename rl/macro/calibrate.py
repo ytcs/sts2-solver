@@ -40,14 +40,17 @@ def hl_gauss(cls: torch.Tensor, sigma: float = 0.75) -> torch.Tensor:
     return t
 
 
-def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
-    all_obs, all_cls, all_res, all_p_root, all_p_kept, all_sr, all_fid, all_kind = [], [], [], [], [], [], [], []
+def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42, file_weights: list[float] | None = None):
+    all_obs, all_cls, all_res, all_p_root, all_p_kept, all_sr, all_fid, all_kind, all_fw = [], [], [], [], [], [], [], [], []
     all_goals = {k: [] for k in ("hp_knots", "global_w", "pot_keep", "relic_goals")}
     has_goals = True
     n_sr = len(sts2.SETUP_RELICS)
     fid_off = 0
+    if file_weights is not None and len(file_weights) != len(combat_paths):
+        raise ValueError(f"--file-weights has {len(file_weights)} entries for {len(combat_paths)} --combats files")
 
-    for path in combat_paths:
+    for fi, path in enumerate(combat_paths):
+        fw_val = float(file_weights[fi]) if file_weights is not None else 1.0
         scens = json.load(open(path))
         stem = path[:-5] if path.endswith(".json") else path
         meta_path = f"{stem}_meta.npz"
@@ -82,8 +85,15 @@ def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
         kinds = np.array([2 if "BOSS" in sc["encounter"] else (1 if "ELITE" in sc["encounter"] else 0) for sc in sub_scens], dtype=np.int8)
 
         starts = sts2.FightStarts(sub_scens)
-        for s in range(shuffles):
-            obs_s = starts.observe(seed + s * 1009 + len(all_obs))[0].copy()
+        seeds_s = [seed + s * 1009 + len(all_obs) for s in range(shuffles)]
+        if hasattr(starts, "observe_shuffles_into"):
+            obs_all_s = np.empty((shuffles * len(sub_scens), sts2.OBS_SIZE), np.float32)
+            starts.observe_shuffles_into(seeds_s, obs_all_s)
+            obs_chunks = [obs_all_s[s * len(sub_scens):(s + 1) * len(sub_scens)] for s in range(shuffles)]
+        else:
+            obs_chunks = [starts.observe(sd)[0].copy() for sd in seeds_s]
+        fw_arr = np.full(len(sub_scens), fw_val, np.float32)
+        for obs_s in obs_chunks:
             all_obs.append(obs_s)
             all_cls.append(cls)
             all_res.append(g_res)
@@ -92,6 +102,7 @@ def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
             all_sr.append(sr_end)
             all_fid.append(fids)
             all_kind.append(kinds)
+            all_fw.append(fw_arr)
             if all(k in z.files for k in all_goals):
                 for k in all_goals:
                     all_goals[k].append(z[k][keep].astype(np.float32))
@@ -106,8 +117,9 @@ def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42):
     sr_end = np.concatenate(all_sr, axis=0)
     fid = np.concatenate(all_fid, axis=0)
     kind = np.concatenate(all_kind, axis=0)
+    fw = np.concatenate(all_fw, axis=0)
     goals = {k: np.concatenate(v, axis=0) for k, v in all_goals.items()} if has_goals else None
-    return obs, cls, g_res, p_root, p_kept, sr_end, goals, fid, kind
+    return obs, cls, g_res, p_root, p_kept, sr_end, goals, fid, kind, fw
 
 
 @torch.no_grad()
@@ -167,6 +179,7 @@ def main():
     ap.add_argument("--heads-only", action="store_true", help="freeze transformer backbone and tune only prediction heads")
     ap.add_argument("--boss-weight", type=float, default=2.5, help="loss weight multiplier for Boss fights")
     ap.add_argument("--elite-weight", type=float, default=1.5, help="loss weight multiplier for Elite fights")
+    ap.add_argument("--file-weights", type=float, nargs="+", default=None, help="optional recency/source weight per --combats file")
     ap.add_argument("--holdout", type=float, default=0.15)
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
@@ -182,9 +195,9 @@ def main():
     is_eg = isinstance(net, EntityTransformer) and net.entity_goals
 
     t0 = time.time()
-    obs, cls, g_res, p_root, p_kept, sr_end, goals, fid, kind = load_dataset(a.combats, shuffles=a.shuffles, seed=a.seed)
+    obs, cls, g_res, p_root, p_kept, sr_end, goals, fid, kind, fw = load_dataset(a.combats, shuffles=a.shuffles, seed=a.seed, file_weights=a.file_weights)
     N = len(obs)
-    row_w = np.where(kind == 2, a.boss_weight, np.where(kind == 1, a.elite_weight, 1.0)).astype(np.float32)
+    row_w = (np.where(kind == 2, a.boss_weight, np.where(kind == 1, a.elite_weight, 1.0)).astype(np.float32) * fw)
     row_w /= row_w.mean()
     n_base = int(fid.max()) + 1
     perm_base = rng.permutation(n_base)

@@ -132,11 +132,11 @@ def eval_all_chars(macro_net, combat_net, runs_per_char: int = 20, seed: int = 5
                    use_shadow: bool = True, use_search: bool = False, M: int = 3, K: int = 8,
                    cover: bool = False, exact_turn: bool = False, record: bool = False,
                    macro_lookahead: float = 0.0, adaptive_search: bool = False, deep_K: int = 32, futures: int = 0,
-                   roll_net=None, conf_skip: float = 1.0, pred_net=None):
+                   roll_net=None, conf_skip: float = 1.0, pred_net=None, record_exit: bool = False):
     backend = RealCombatBackend(
         combat_net, device=DEV, use_search=use_search, M=M, K=K, cover=cover, exact_turn=exact_turn,
         record=record, adaptive_search=adaptive_search, deep_K=deep_K, futures=futures,
-        roll_net=roll_net, conf_skip=conf_skip, pred_net=pred_net,
+        roll_net=roll_net, conf_skip=conf_skip, pred_net=pred_net, record_exit=record_exit,
     )
     rng = np.random.default_rng(seed)
     envs: list[MacroRunEnv] = []
@@ -199,6 +199,7 @@ def eval_all_chars(macro_net, combat_net, runs_per_char: int = 20, seed: int = 5
     return dict(
         overall=overall, min_char=min_char, n=n, dt=dt, by_char=by_char,
         top_deaths=death_enc.most_common(10), recorded=backend.recorded_scenarios,
+        exit_pack=(backend.exit_scen, backend.exit_F, backend.exit_D) if record_exit else None,
     )
 
 
@@ -222,6 +223,7 @@ def main():
     ap.add_argument("--pred-ckpt", default=None, help="optional pred_fs checkpoint for difficulty-routed adaptive search")
     ap.add_argument("--macro-lookahead", type=float, default=0.0, help="weight on zero-leak 1-step V_macro(s_next) lookahead")
     ap.add_argument("--save-combats", default=None)
+    ap.add_argument("--save-exit", default=None, help="also harvest deep_i FastSearch Boss/Elite trees directly into an exit.py train .npz")
     a = ap.parse_args()
 
     mnet = load_macro(a.macro_ckpt, dev=DEV)
@@ -233,7 +235,7 @@ def main():
         use_shadow=a.use_shadow, use_search=a.use_search, M=a.M, K=a.K,
         cover=a.cover, exact_turn=a.exact_turn, record=bool(a.save_combats),
         macro_lookahead=a.macro_lookahead, adaptive_search=a.adaptive_search, deep_K=a.deep_K, futures=a.futures,
-        roll_net=rnet, conf_skip=a.conf_skip, pred_net=pnet,
+        roll_net=rnet, conf_skip=a.conf_skip, pred_net=pnet, record_exit=bool(a.save_exit),
     )
     print(f"=== REAL A10 FULL-RUN BENCHMARK (n={res['n']} = {a.runs_per_char}/char, {res['dt']:.1f}s, "
           f"shadow={a.use_shadow}, search={a.use_search}) ===", flush=True)
@@ -264,6 +266,21 @@ def main():
             print(f"  Saved {len(clean)} real-run combat scenarios -> {a.save_combats} (+ {len(meta_rows)} calibration rows -> {meta_path})", flush=True)
         else:
             print(f"  Saved {len(clean)} real-run combat scenarios -> {a.save_combats}", flush=True)
+    if a.save_exit and res.get("exit_pack") is not None:
+        ex_sc, ex_F, ex_D = res["exit_pack"]
+        if ex_D["fight"]:
+            os.makedirs(os.path.dirname(os.path.abspath(a.save_exit)), exist_ok=True)
+            np.savez_compressed(
+                a.save_exit,
+                scenarios=np.array(json.dumps(ex_sc)),
+                f_scen=np.array(ex_F["scen"], np.int32), f_seed=np.array(ex_F["seed"], np.uint64),
+                f_cls=np.array(ex_F["cls"], np.int16), f_off=np.array(ex_F["off"], np.int64),
+                acts=np.array(ex_F["acts"], np.int16),
+                d_fight=np.array(ex_D["fight"], np.int32), d_step=np.array(ex_D["step"], np.int32),
+                d_opts=np.array(ex_D["opts"], np.int16), d_q=np.array(ex_D["q"], np.float32),
+                cover=np.array(1),
+            )
+            print(f"  Harvested {len(ex_F['scen'])} Boss/Elite ExIt fights ({len(ex_D['fight'])} decisions) -> {a.save_exit}", flush=True)
 
 
 if __name__ == "__main__":
