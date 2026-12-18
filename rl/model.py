@@ -85,7 +85,7 @@ class Bag(nn.Module):
         w = w.reshape(-1, L, self.k)
         nz = ids > 0
         full = (ids.unsqueeze(-1) + self.offs * nz.unsqueeze(-1)).reshape(-1, L * self.k)
-        psw = w.reshape(-1, L * self.k) * nz.repeat_interleave(self.k, 1)
+        psw = (w * nz.unsqueeze(-1)).reshape(-1, L * self.k)
         if L == 1:
             # Direct embedding lookup + weighted sum for L=1 bags (e.g. _v3_cards) avoids embedding_bag overhead!
             emb = F.embedding(full, self.emb.weight, padding_idx=0)
@@ -228,6 +228,11 @@ class Net(nn.Module):
         self.register_buffer("inum_div", torch.tensor([2.0, 1.0]), persistent=False)
         for k in ("sc", "esc", "inum"):
             self.register_buffer(f"{k}_rec", getattr(self, f"{k}_div").reciprocal(), persistent=False)
+        self._pile_fused_w = None
+
+    def train(self, mode: bool = True):
+        self._pile_fused_w = None
+        return super().train(mode)
 
     def encode(self, obs, E=None, L=None, has_dec=None, rows=None, rows_w=None):
         B = obs.shape[0]
@@ -686,6 +691,11 @@ class EntityTransformer(nn.Module):
         self.register_buffer("inum_div", torch.tensor([2.0, 1.0]), persistent=False)
         for k in ("sc", "esc", "inum"):
             self.register_buffer(f"{k}_rec", getattr(self, f"{k}_div").reciprocal(), persistent=False)
+        self._pile_fused_w = None
+
+    def train(self, mode: bool = True):
+        self._pile_fused_w = None
+        return super().train(mode)
 
     def _v3_creatures(self, obs, pw, E):
         B, P = obs.shape[0], self.C["OBS_POWERS"]
@@ -903,39 +913,57 @@ class EntityTransformer(nn.Module):
         dh = [self.dec_src(dec[:, 1].long().clamp(0, 9)), dec[:, 0:1], sdec_head[:, 2:5], dec[:, 5:7], sdec_head[:, 7:8],
               self.src_id(((self.src_base[kind] + src[:, 1].long()) * (kind > 0)).clamp(0, self.src_id.num_embeddings - 1))]
         dec_t = self.dec_enc(torch.cat(dh, 1))
-        pc = sl_(obs, "played")
-        spc = S(pc)
-        CF = C["CARD_F"]
-        pt = self.card(pc[:, None, :CF], torch.stack([pc[:, CF], pc[:, CF + 1], torch.zeros_like(pc[:, CF])], -1)[:, None],
-                       spc[:, None, :CF], spc[:, None, CF:CF + 2], xin=self._v3_cards(sl_(obs, "played_x")[:, None])).squeeze(1)
-        dec_t = dec_t + self.played(pt) * (pc[:, :1] > 0).to(pt.dtype)
+        if len(rows):
+            pc = sl_(obs, "played")
+            spc = S(pc)
+            CF = C["CARD_F"]
+            pt = self.card(pc[:, None, :CF], torch.stack([pc[:, CF], pc[:, CF + 1], torch.zeros_like(pc[:, CF])], -1)[:, None],
+                           spc[:, None, :CF], spc[:, None, CF:CF + 2], xin=self._v3_cards(sl_(obs, "played_x")[:, None])).squeeze(1)
+            dec_t = dec_t + self.played(pt) * (pc[:, :1] > 0).to(pt.dtype)
         if rows_w is None:
             put = lambda base, x: base.index_copy(0, rows, x.to(base.dtype))  # noqa: E731
         else:
             put = lambda base, x: base.index_add(0, rows, (x * rows_w.view(-1, *[1] * (x.dim() - 1)).to(x.dtype)).to(base.dtype))  # noqa: E731
         if len(rows):
             dec_t = dec_t + put(torch.zeros_like(dec_t), self.cand_sum((cand_t * cand_p.unsqueeze(-1)).sum(1) / 4.0))
-        # Piles: count-scaled sum + exact draw-density (1/N) mean residual
+        # Piles: batched 3-pile encoding + eval-time (pile, pile_x) weight-concat fusion (6 embedding_bags -> 1!)
         sizes = S(sl_(obs, "pile_sizes")) / 3.0
+        pv_list = [sl_(obs, nm).view(B, -1, 2) for nm in ("draw", "discard", "exhaust")]
+        if L is not None:
+            L_max = max(L) if isinstance(L, (tuple, list)) else int(L)
+        else:
+            L_max = max(1, max(int((p[..., 0] > 0).sum(1).max().item()) for p in pv_list))
+        pv_all = torch.cat([p[:, :L_max] for p in pv_list], dim=0)  # (3*B, L_max, 2)
+        p_ids = pv_all[..., 0].long().clamp(0, C["N_CARDS"])
+        p_up = (pv_all[..., 1] > 0).to(obs.dtype)
+        p_w = torch.stack([1.0 - p_up, p_up], -1) / 4.0
+        if not self.training:
+            fw = self._pile_fused_w
+            if fw is None or fw.device != self.pile.emb.weight.device or fw.dtype != self.pile.emb.weight.dtype:
+                fw = torch.cat([self.pile.emb.weight, self.pile_x.emb.weight], dim=-1).contiguous()
+                self._pile_fused_w = fw
+            nz_b = p_ids > 0
+            full_p = (p_ids.unsqueeze(-1) + self.pile.offs * nz_b.unsqueeze(-1)).reshape(-1, L_max * 2)
+            psw_p = (p_w * nz_b.unsqueeze(-1)).reshape(-1, L_max * 2)
+            both_p = F.embedding_bag(full_p, fw, per_sample_weights=psw_p, mode="sum", padding_idx=0)
+            e_p = self.pile.emb.embedding_dim
+            p_sum_all, px_sum_all = both_p[:, :e_p], both_p[:, e_p:]
+        else:
+            p_sum_all = self.pile(p_ids, p_w)
+            px_sum_all = self.pile_x(p_ids, p_w)
+        p_ex_all = self._pile_extras(torch.cat([sl_(obs, nm + "_x") for nm in ("draw", "discard", "exhaust")], dim=0))
+        nz_all = (p_ids > 0).to(obs.dtype)
+        cnt_all = nz_all.sum(1, keepdim=True)
+        inv_cnt_all = (cnt_all > 0).to(obs.dtype) / cnt_all.clamp(min=1.0)
+        scale_m_all = 4.0 * inv_cnt_all
+        up_frac_all = (nz_all * p_up).sum(1, keepdim=True) * inv_cnt_all
+        m_in_all = torch.cat([p_sum_all * scale_m_all, px_sum_all * scale_m_all, inv_cnt_all, up_frac_all], 1)
         piles = []
-        for k, nm in enumerate(("draw", "discard", "exhaust")):
-            pv_ = sl_(obs, nm).view(B, -1, 2)
-            Lk = (L[k] if isinstance(L, (tuple, list)) else L) if L is not None else max(1, int((pv_[..., 0] > 0).sum(1).max().item()))
-            pv_ = pv_[:, :Lk]
-            ids = pv_[..., 0].long().clamp(0, C["N_CARDS"])
-            up = (pv_[..., 1] > 0).to(obs.dtype)
-            w = torch.stack([1.0 - up, up], -1) / 4.0
-            p_sum = self.pile(ids, w)
-            px_sum = self.pile_x(ids, w)
-            nz = (ids > 0).to(obs.dtype)
-            cnt = nz.sum(1, keepdim=True)
-            inv_cnt = (cnt > 0).to(obs.dtype) / cnt.clamp(min=1.0)
-            scale_m = 4.0 * inv_cnt
-            up_frac = (nz * up).sum(1, keepdim=True) * inv_cnt
-            m_in = torch.cat([p_sum * scale_m, px_sum * scale_m, inv_cnt, up_frac], 1)
+        for k in range(3):
+            sl_k = slice(k * B, (k + 1) * B)
             piles.append(
-                self.pile_enc[k](torch.cat([p_sum, sizes[:, k:k + 1], px_sum, self._pile_extras(sl_(obs, nm + "_x"))], 1))
-                + self.pile_mean_enc[k](m_in)
+                self.pile_enc[k](torch.cat([p_sum_all[sl_k], sizes[:, k:k + 1], px_sum_all[sl_k], p_ex_all[sl_k]], 1))
+                + self.pile_mean_enc[k](m_in_all[sl_k])
             )
         # Assemble entity sequence: [player, price, draw, discard, exhaust, dec, enemies(E), hand(H_), potions(K), (setup_relics(R))]
         tw = self.tok_type.weight
@@ -1093,11 +1121,255 @@ class EntityTransformer(nn.Module):
         return H.priced_value(ol, sl(obs, "player", self.SEC)[:, 1], price=price, res_norm=rn)
 
 
+class FastRollNet(nn.Module):
+    """Slim distilled rollout policy (`d=96, L=1..2`) for FastSearch play-outs (~85-90% of search rows).
+
+    Reads only core combat slices (player, enemies, hand+targets, potions, pile_sizes+pile_bag, decision,
+    and optional entity goals) — skipping heavy v3/v4 tail bags (`px_*`, `pile_x`, `pile_extras`, `relic_x`,
+    `relic_status`, `pets`, `arrows`, `known_top`, `look`, `enemy_death_x`) for ~2.5-3x faster CUDA graph replay!
+    """
+
+    def __init__(self, d=96, e=24, layers=1, nhead=4, ffn_mult=2, obs=4, entity_goals=True):
+        super().__init__()
+        self.d, self.e, self.layers, self.nhead, self.ffn_mult = d, e, layers, nhead, ffn_mult
+        self.C, self.SEC = C, SEC
+        self.heads = False
+        self.obs = obs
+        self.entity_goals = bool(entity_goals)
+        self.pp_player = PowerPool(C["N_POWERS"], e)
+        self.pp_enemy = PowerPool(C["N_POWERS"], e)
+        self.relic = Bag(C["N_RELICS"], e, 2)
+        self.potion = nn.Embedding(C["N_POTIONS"] + 1, e, padding_idx=0)
+        self.orb = nn.Embedding(C["N_ORBS"] + 2, 4, padding_idx=0)
+        self.pile = Bag(C["N_CARDS"], e, 2)
+        self.mon = nn.Embedding(C["N_MONSTERS"] + 1, e, padding_idx=0)
+        self.kind = nn.Embedding(16, 8)
+        self.card = CardEnc(d, e, nx=2, x4=0)
+        self.dec_src = nn.Embedding(10, 8)
+
+        n_player_in = 8 + 5 + 3 + 3 * e + C["MAX_ORBS"] * 4 + C["MAX_ORBS"] * 2 + 1 + 4
+        self.player_enc = mlp(n_player_in, d, d)
+        self.price_enc = mlp(H.HP_KNOTS + H.N_GLOBAL_W, d, d) if self.entity_goals else None
+        n_enemy_in = e + e + 7 + 3 * (8 + 3)
+        self.enemy_enc = mlp(n_enemy_in, d, d)
+        self.potion_enc = mlp(e + (2 if self.entity_goals else 1), d, d)
+        self.pile_enc = mlp(3 * e + 3, d, d)
+        self.dec_enc = mlp(8 + 7, d, d)
+        self.cand_sum = nn.Linear(d, d)
+        self.tok_type = nn.Embedding(7, d)
+
+        self.blocks = nn.ModuleList([TxBlock(d, nhead=nhead, ffn_mult=ffn_mult) for _ in range(layers)])
+        self.final_norm = nn.LayerNorm(d)
+        self.cand_cross = CrossBlock(d, nhead=nhead, ffn_mult=ffn_mult)
+
+        self.u_card = mlp(d, d, d)
+        self.v_tgt = mlp(d, d, d)
+        self.v_none = nn.Parameter(torch.zeros(d))
+        self.b_card = mlp(d, d, 1)
+        self.x_tgt = nn.Linear(2, 1, bias=False)
+        self.u_pot = mlp(d, d, d)
+        self.b_pot = mlp(2 * d + 1, d, 1) if self.entity_goals else mlp(d, d, 1)
+        self.disc_pot = mlp(2 * d + 1, d, 1) if self.entity_goals else mlp(d, d, 1)
+        self.pick = mlp(2 * d, d, 1)
+        self.confirm = mlp(2 * d, d, 1)
+        self.end = mlp(2 * d, d, 1)
+
+        if self.entity_goals:
+            self.n_sr = len(sts2.names()["setup_relics"])
+            self.register_buffer("default_hp_knots", torch.tensor(H.DEFAULT_HP_KNOTS.tolist()), persistent=False)
+            self.register_buffer("default_global_w", torch.tensor(H.DEFAULT_GLOBAL_W.tolist()), persistent=False)
+            self.register_buffer("global_scale", torch.tensor(H.GLOBAL_SCALE.tolist()), persistent=False)
+        self.register_buffer("sc_div", torch.tensor([3.0, 1.0, 3.0, 1.0, 1.0, 1.0, 1.0, 1.0]), persistent=False)
+        self.register_buffer("esc_div", torch.tensor([3.0, 1.0, 3.0, 3.0, 1.0, 1.0, 1.0]), persistent=False)
+        self.register_buffer("inum_div", torch.tensor([2.0, 1.0]), persistent=False)
+        for k in ("sc", "esc", "inum"):
+            self.register_buffer(f"{k}_rec", getattr(self, f"{k}_div").reciprocal(), persistent=False)
+
+    def forward(self, obs, mask, policy=True, value=False, goals=None, E=None, L=None, has_dec=None, rows=None, rows_w=None, **_kw):
+        B = obs.shape[0]
+        C, SEC = self.C, self.SEC
+        H_, Em, K, Q = C["MAX_HAND"], C["OBS_MAX_ENEMIES"], C["MAX_POTIONS"], C["OBS_MAX_CANDS"]
+        P, PF, T = C["OBS_POWERS"], C["POWER_F"], C["MAX_CREATURES"]
+        dev = obs.device
+        sl_ = lambda o, name: o[:, SEC[name][0]:SEC[name][0] + SEC[name][1]]  # noqa: E731
+
+        g, pl = sl_(obs, "global"), sl_(obs, "player")
+        relics = sl_(obs, "relics").view(B, -1, 2)
+        potions = sl_(obs, "potions").view(B, K, 2)
+        hand = sl_(obs, "hand").view(B, H_, C["CARD_F"])
+        enemies = sl_(obs, "enemies").view(B, Em, C["ENEMY_F"])
+        dec, regent, osty, orbs = sl_(obs, "decision"), sl_(obs, "regent"), sl_(obs, "osty"), sl_(obs, "orbs")
+        if E is None:
+            E = max(1, int((enemies[..., 0] > 0.5).any(0).nonzero().max().item() + 1)) if (enemies[..., 0] > 0.5).any() else 1
+        enemies = enemies[:, :E]
+        sg, spl, senemies, sosty, sorbs, sregent = S(g), S(pl), S(enemies), S(osty), S(orbs), S(regent)
+
+        gsc = torch.cat([sg[:, 0:2], sg[:, 6:9]], 1) / 2.0
+        sc = scale(torch.cat([spl[:, 0:1], (pl[:, 0] / pl[:, 1].clamp(min=1)).unsqueeze(1), spl[:, 2:8]], 1), self.sc_div, self.sc_rec)
+        ppow = self.pp_player(pl[:, 8:8 + PF * P].view(B, 1, P, PF), spl[:, 8:8 + PF * P].view(B, 1, P, PF))[:, 0]
+        epow = self.pp_enemy(enemies[..., 8:8 + PF * P].reshape(B, E, P, PF), senemies[..., 8:8 + PF * P].reshape(B, E, P, PF))
+        rid = relics[..., 0].long().clamp(0, C["N_RELICS"])
+        rb = self.relic(rid, torch.stack([torch.ones_like(relics[..., 1]), S(relics[..., 1]) / 2.0], -1))
+        pid = potions[..., 0].long().clamp(0, C["N_POTIONS"])
+        pb = self.potion(pid).sum(1)
+        orb_kind = orbs[:, :C["MAX_ORBS"] * 3].view(B, C["MAX_ORBS"], 3)
+        orb_e = self.orb(orb_kind[..., 0].long().clamp(0, C["N_ORBS"] + 1)).flatten(1)
+        orb_v = torch.cat([sorbs[:, :C["MAX_ORBS"] * 3].view(B, C["MAX_ORBS"], 3)[..., 1:3].flatten(1) / 2.0, sorbs[:, -1:]], 1)
+        osty_f = torch.cat([osty[:, :2], sosty[:, 2:4] / 3.0], 1)
+        player = self.player_enc(torch.cat([sc, gsc, g[:, 2:5], ppow, rb, pb, orb_e, orb_v, osty_f], 1))
+
+        if self.entity_goals:
+            if goals is None:
+                hp_knots = self.default_hp_knots.to(device=dev, dtype=obs.dtype).expand(B, H.HP_KNOTS)
+                global_w = self.default_global_w.to(device=dev, dtype=obs.dtype).expand(B, H.N_GLOBAL_W)
+                pot_keep = torch.zeros(B, K, device=dev, dtype=obs.dtype)
+            else:
+                hp_knots = goals["hp_knots"].to(device=dev, dtype=obs.dtype)
+                global_w = goals["global_w"].to(device=dev, dtype=obs.dtype)
+                pot_keep = goals["pot_keep"].to(device=dev, dtype=obs.dtype)
+            price_tok = self.price_enc(torch.cat([hp_knots, global_w * self.global_scale.to(device=dev, dtype=obs.dtype)], 1))
+        else:
+            price_tok = None
+
+        ep = enemies[..., 0] > 0.5
+        mon = self.mon(enemies[..., 2].long().clamp(0, C["N_MONSTERS"]))
+        esc = scale(torch.cat([senemies[..., 3:4], (enemies[..., 3] / enemies[..., 4].clamp(min=1)).unsqueeze(-1), senemies[..., 5:6], senemies[..., 4:5],
+                               enemies[..., 6:8], ep.float().unsqueeze(-1)], -1), self.esc_div, self.esc_rec)
+        iv = enemies[..., 8 + PF * P:8 + PF * P + 9].reshape(B, E, 3, 3)
+        siv = senemies[..., 8 + PF * P:8 + PF * P + 9].reshape(B, E, 3, 3)
+        ie = self.kind(iv[..., 0].long().clamp(0, 15))
+        inum = torch.cat([scale(siv[..., 1:3], self.inum_div, self.inum_rec), (S(iv[..., 1] * iv[..., 2]) / 3.0).unsqueeze(-1)], -1)
+        enemy = self.enemy_enc(torch.cat([mon, epow, esc, torch.cat([ie, inum], -1).flatten(2)], -1))
+        cid = enemies[..., 1].long().clamp(0, T - 1)
+
+        hp_ = hand[..., 0] > 0
+        alive = ep & (enemies[..., 6] > 0.5)
+        tgt_raw = sl_(obs, "hand_tgt").view(B, H_, Em)[..., :E]
+        big = torch.where(alive.unsqueeze(1), tgt_raw, torch.full_like(tgt_raw, -1e9)).amax(-1).clamp(min=0)
+        small = torch.where(alive.unsqueeze(1), tgt_raw, torch.full_like(tgt_raw, 1e9)).amin(-1).clamp(max=1e6) * alive.any(-1, keepdim=True)
+        tgt_f = torch.stack([S(big) / 2.0, S(small) / 2.0], -1)
+        hand_t = self.card(hand, torch.stack([regent[:, :H_], osty[:, -H_:], torch.zeros_like(osty[:, -H_:])], -1),
+                           S(hand), torch.stack([sregent[:, :H_], sosty[:, -H_:]], -1), xin=tgt_f)
+        if self.entity_goals:
+            pot_t = self.potion_enc(torch.cat([self.potion(pid), potions[..., 1:2], (pot_keep * 3.0).unsqueeze(-1)], -1))
+        else:
+            pot_t = self.potion_enc(torch.cat([self.potion(pid), potions[..., 1:2]], -1))
+        pot_p = pid > 0
+
+        if rows is None:
+            if has_dec is None:
+                rows = (dec[:, 0] > 0.5).nonzero().squeeze(1)
+            else:
+                rows = torch.arange(B, device=dev) if has_dec else torch.zeros(0, dtype=torch.long, device=dev)
+        sdec_head = S(dec[:, :8])
+        dec_t = self.dec_enc(torch.cat([self.dec_src(dec[:, 1].long().clamp(0, 9)), dec[:, 0:1], sdec_head[:, 2:5], dec[:, 5:7], sdec_head[:, 7:8]], 1))
+        if rows_w is None:
+            put = lambda base, x: base.index_copy(0, rows, x.to(base.dtype))  # noqa: E731
+        else:
+            put = lambda base, x: base.index_add(0, rows, (x * rows_w.view(-1, *[1] * (x.dim() - 1)).to(x.dtype)).to(base.dtype))  # noqa: E731
+        if len(rows):
+            cands = dec[rows, 8:].view(len(rows), Q, C["CARD_F"] + 1)
+            rg = regent[rows, H_:H_ + Q]
+            cand_t = self.card(cands[..., :C["CARD_F"]], torch.stack([rg, torch.zeros_like(rg), cands[..., C["CARD_F"]]], -1),
+                               S(cands[..., :C["CARD_F"]]), torch.stack([sregent[rows, H_:H_ + Q], torch.zeros_like(rg)], -1),
+                               xin=cands.new_zeros(len(rows), Q, 2))
+            cand_p = cands[..., 0] > 0
+            dec_t = dec_t + put(torch.zeros_like(dec_t), self.cand_sum((cand_t * cand_p.unsqueeze(-1)).sum(1) / 4.0))
+
+        # Single combined pile summary token (1 batched embedding_bag for all 3 piles!)
+        sizes = S(sl_(obs, "pile_sizes")) / 3.0
+        pv_list = [sl_(obs, nm).view(B, -1, 2) for nm in ("draw", "discard", "exhaust")]
+        L_max = (max(L) if isinstance(L, (tuple, list)) else int(L)) if L is not None else 32
+        pv_all = torch.cat([p[:, :L_max] for p in pv_list], dim=0)
+        p_ids = pv_all[..., 0].long().clamp(0, C["N_CARDS"])
+        p_up = (pv_all[..., 1] > 0).to(obs.dtype)
+        p_sum = self.pile(p_ids, torch.stack([1.0 - p_up, p_up], -1) / 4.0).view(3, B, -1).permute(1, 0, 2).reshape(B, -1)
+        pile_t = self.pile_enc(torch.cat([p_sum, sizes], 1))
+
+        tw = self.tok_type.weight
+        toks = [
+            (player + tw[0]).unsqueeze(1),
+            (pile_t + tw[1]).unsqueeze(1),
+            (dec_t + tw[2]).unsqueeze(1),
+            enemy + tw[3],
+            hand_t + tw[4],
+            pot_t + tw[5],
+        ]
+        n_fixed = 3
+        if price_tok is not None:
+            toks.insert(1, (price_tok + tw[6]).unsqueeze(1))
+            n_fixed = 4
+        x = torch.cat(toks, 1)
+        valid = torch.cat([torch.ones(B, n_fixed, dtype=torch.bool, device=dev), ep, hp_, pot_p], 1)
+        attn_mask = valid[:, None, None, :]
+        for blk in self.blocks:
+            x = blk(x, attn_mask)
+        x = self.final_norm(x)
+        player_o = x[:, 0]
+        price_o = x[:, 1] if price_tok is not None else player_o
+        dec_o = x[:, n_fixed - 1]
+        enemy_o = x[:, n_fixed:n_fixed + E]
+        hand_o = x[:, n_fixed + E:n_fixed + E + H_]
+        pot_o = x[:, n_fixed + E + H_:n_fixed + E + H_ + K]
+        gctx = torch.cat([player_o, dec_o], 1)
+
+        v = self.v_tgt(enemy_o) * ep.unsqueeze(-1)
+        V = torch.zeros(B, T + 1, self.d, device=dev, dtype=v.dtype)
+        V[:, T] = self.v_none
+        V = V.scatter_add(1, cid.unsqueeze(-1).expand(-1, E, self.d), v)
+        inv_s = 1.0 / math.sqrt(self.d)
+        play = torch.einsum("bhd,btd->bht", self.u_card(hand_o), V) * inv_s + self.b_card(hand_o)
+        dt = self.x_tgt(torch.stack([S(tgt_raw) / 2.0, S(tgt_raw - hand[..., 6].unsqueeze(-1)) / 2.0], -1)).squeeze(-1) * alive.unsqueeze(1).to(play.dtype)
+        play = play.scatter_add(2, cid.unsqueeze(1).expand(-1, play.shape[1], -1), dt.to(play.dtype))
+        if self.entity_goals:
+            pot_ctx = torch.cat([pot_o, price_o.unsqueeze(1).expand(-1, K, -1), (pot_keep * 3.0).unsqueeze(-1)], -1)
+            pot_l = torch.einsum("bkd,btd->bkt", self.u_pot(pot_o), V) * inv_s + self.b_pot(pot_ctx)
+            disc = self.disc_pot(pot_ctx).squeeze(-1)
+        else:
+            pot_l = torch.einsum("bkd,btd->bkt", self.u_pot(pot_o), V) * inv_s + self.b_pot(pot_o)
+            disc = self.disc_pot(pot_o).squeeze(-1)
+        pick = torch.zeros(B, C["MAX_PICK"], device=dev)
+        if len(rows):
+            cand_o = self.cand_cross(cand_t, x[rows], attn_mask[rows])
+            dr = dec_o[rows].unsqueeze(1).expand(-1, Q, -1)
+            pv_ = self.pick(torch.cat([cand_o, dr], -1)).squeeze(-1)
+            pick = put(pick, F.pad(pv_, (0, C["MAX_PICK"] - Q)))
+        confirm = self.confirm(gctx)
+        end = self.end(gctx)
+        logits = torch.cat([end, play.flatten(1), pot_l.flatten(1), disc, pick, confirm], 1)
+        if len(rows):
+            cand_sel = cands[..., C["CARD_F"]] > 0.5
+            if rows_w is None:
+                undo = torch.zeros(B, C["MAX_PICK"], dtype=torch.bool, device=dev)
+                undo[rows, :Q] = cand_sel
+            else:
+                undo = put(torch.zeros(B, C["MAX_PICK"], device=dev), F.pad(cand_sel.float(), (0, C["MAX_PICK"] - Q))) > 0
+            m = mask > 0
+            m_pick = m[:, C["OFF_PICK"]:C["OFF_PICK"] + C["MAX_PICK"]] & ~undo
+            m2 = torch.cat([m[:, :C["OFF_PICK"]], m_pick, m[:, C["OFF_PICK"] + C["MAX_PICK"]:]], 1)
+            m = torch.where(m2.any(1, keepdim=True), m2, m)
+        else:
+            m = mask > 0
+        logits = logits.masked_fill(~m, -1e9)
+        return logits, None
+
+
 def load(path):
     ck = torch.load(path, map_location="cpu", weights_only=False)
     args = ck.get("args", {})
     arch = args.get("arch", "mlp")
-    if arch == "transformer":
+    if arch == "fast_roll":
+        net = FastRollNet(
+            d=int(args.get("d", 96)),
+            e=int(args.get("e", 24)),
+            layers=int(args.get("layers", 1)),
+            nhead=int(args.get("nhead", 4)),
+            ffn_mult=int(args.get("ffn_mult", 2)),
+            obs=int(args.get("obs_version", 4)),
+            entity_goals=bool(args.get("entity_goals", True)),
+        )
+        missing, unexpected = net.load_state_dict(ck["net"] if "net" in ck else ck, strict=True)
+    elif arch == "transformer":
         net = EntityTransformer(
             d=int(args.get("d", 128)),
             e=int(args.get("e", 32)),

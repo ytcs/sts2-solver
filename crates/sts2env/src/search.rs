@@ -416,6 +416,8 @@ struct Block {
     gain: Option<i32>,
     sh_stage: u8,
     sh_active: [bool; MAX_M],
+    sh_slot: [u8; MAX_M],
+    sh_opt: [u8; MAX_M],
     sh_k2: usize,
 }
 
@@ -544,8 +546,14 @@ fn write_row(cx: &mut Combat, buf: &ActionBuf, playable: Option<u16>, obs: SendP
     cx.sync_overflow();
 }
 
+#[inline]
+fn hi_cap_bit(cx: &Combat) -> u8 {
+    let hi = cx.enemies.len() > 4 || cx.player.draw.len() > 32 || cx.player.discard.len() > 32 || cx.player.exhaust.len() > 32;
+    (hi as u8) << 2
+}
+
 fn pol_row(out: &Out, sim: bool, cx: &Combat, u: f32, scen: u32) -> usize {
-    let kind = sim as u8 | (cx.decision.is_some() as u8) << 1;
+    let kind = sim as u8 | ((cx.decision.is_some() as u8) << 1) | hi_cap_bit(cx);
     out.take_shared();
     let r = out.n_pol.fetch_add(1, Ordering::Relaxed);
     // SAFETY: row `r` is owned by the caller (unique counter value) and below the capacity.
@@ -570,7 +578,7 @@ fn val_row(out: &Out, cx: &Combat, scen: u32) -> usize {
     let r = out.n_val.fetch_add(1, Ordering::Relaxed);
     // SAFETY: as in `pol_row`.
     unsafe {
-        *out.val_kind.0.add(r) = (cx.decision.is_some() as u8) << 1;
+        *out.val_kind.0.add(r) = ((cx.decision.is_some() as u8) << 1) | hi_cap_bit(cx);
         if !out.val_scen.0.is_null() {
             *out.val_scen.0.add(r) = scen;
         }
@@ -753,6 +761,8 @@ impl Block {
             gain: None,
             sh_stage: 0,
             sh_active: [true; MAX_M],
+            sh_slot: core::array::from_fn(|i| i as u8),
+            sh_opt: core::array::from_fn(|i| i as u8),
             sh_k2: 0,
         })
     }
@@ -964,6 +974,10 @@ impl Block {
             (k_full, *cfg)
         };
         self.kc = k;
+        for i in 0..MAX_M {
+            self.sh_slot[i] = i as u8;
+            self.sh_opt[i] = i as u8;
+        }
         let need = (0..m).filter(|&j| self.ok[j]).last().map_or(0, |j| j + 1) * k;
         while self.sims.len() < need {
             self.sims.push(idle_sim(&self.main));
@@ -1003,7 +1017,7 @@ impl Block {
                 }
                 continue;
             };
-            self.start_option(j, first, lead, &run_cfg, w, out, turn);
+            self.start_option(j, j, first, lead, &run_cfg, w, out, turn);
         }
         self.st = RootSt::Searching;
         self.try_finish_search(sh, out);
@@ -1038,8 +1052,8 @@ impl Block {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start_option(&mut self, j: usize, first: Action, lead: bool, cfg: &SearchCfg, w: &Worth, out: &Out, turn: i32) {
-        let (base, c) = (j * self.kc, self.kc);
+    fn start_option(&mut self, j: usize, slot: usize, first: Action, lead: bool, cfg: &SearchCfg, w: &Worth, out: &Out, turn: i32) {
+        let (base, c) = (slot * self.kc, self.kc);
         let n_now = if lead { 1 } else { c };
         let pots0 = root_of(&self.main, self.scen, self.exact_root);
         for kk in 0..c {
@@ -1061,7 +1075,7 @@ impl Block {
         }
         if lead {
             self.lead[j] = true;
-            self.lead_run(j, first, cfg, w, out);
+            self.lead_run(j, slot, first, cfg, w, out);
         } else {
             for kk in 0..c {
                 sim_run(&mut self.sims[base + kk], first, cfg, w, out, &mut self.stats, None, None);
@@ -1069,8 +1083,8 @@ impl Block {
         }
     }
 
-    fn lead_run(&mut self, j: usize, act: Action, cfg: &SearchCfg, w: &Worth, out: &Out) {
-        let (base, k) = (j * self.kc, self.kc);
+    fn lead_run(&mut self, j: usize, slot: usize, act: Action, cfg: &SearchCfg, w: &Worth, out: &Out) {
+        let (base, k) = (slot * self.kc, self.kc);
         let branch = {
             let (head, tail) = self.sims.split_at_mut(base + k - 1);
             let scratch = &mut tail[0];
@@ -1107,14 +1121,14 @@ impl Block {
             }
             None => {
                 if self.sims[base].st == SimSt::Done {
-                    self.lead_finish(j, k);
+                    self.lead_finish(j, slot, k);
                 }
             }
         }
     }
 
-    fn lead_finish(&mut self, j: usize, k: usize) {
-        let base = j * k;
+    fn lead_finish(&mut self, j: usize, slot: usize, k: usize) {
+        let base = slot * k;
         let est = self.sims[base].est;
         for kk in 1..k {
             let sim = &mut self.sims[base + kk];
@@ -1138,22 +1152,38 @@ impl Block {
                 if !self.ok[j] {
                     continue;
                 }
-                let q = if self.known[j] { self.qs[j] } else { self.sims[j * k..(j + 1) * k].iter().map(|s| s.est).sum::<f32>() / k as f32 };
+                let s = self.sh_slot[j] as usize;
+                let q = if self.known[j] { self.qs[j] } else { self.sims[s * k..(s + 1) * k].iter().map(|s| s.est).sum::<f32>() / k as f32 };
                 self.qs[j] = q;
                 scored.push((j, q));
             }
             scored.as_mut_slice().sort_by(|a, b| b.1.total_cmp(&a.1));
             let best1 = scored[0].0;
-            // Conservative paired-world early stop scaled to worth range
+            // Conservative paired-world early stop + certainty mop-up / hopeless-loss Stage-2 skip
             let w_cur = &sh.worth[self.scen as usize];
+            let (lo, hi) = if w_cur.table {
+                (w_cur.u[0], w_cur.u.iter().copied().fold(f32::NEG_INFINITY, f32::max))
+            } else {
+                (cfg.loss, cfg.win + cfg.hp_bonus)
+            };
+            let span = (hi - lo).max(1e-3);
             let margin = if w_cur.table {
-                let mx = w_cur.u.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                0.45 * ((mx - w_cur.u[0]) / (cfg.win + cfg.hp_bonus - cfg.loss)).max(0.05)
+                0.45 * (span / (cfg.win + cfg.hp_bonus - cfg.loss)).max(0.05)
             } else {
                 0.45
             };
+            let b_slot = self.sh_slot[best1] as usize;
+            let mop_up = !self.known[best1] && best1 == 0 && (0..k).all(|f| self.sims[b_slot * k + f].est >= hi - 0.025 * span);
+            let hopeless = scored.iter().all(|&(j, _)| {
+                if self.known[j] {
+                    self.qs[j] <= lo + 0.02 * span
+                } else {
+                    let sj = self.sh_slot[j] as usize;
+                    (0..k).all(|f| self.sims[sj * k + f].est <= lo + 0.02 * span)
+                }
+            });
             let mut early_done = best1 == 0 && self.probs[0] >= 0.65 && !self.known[best1];
-            if early_done {
+            if early_done && !mop_up {
                 for &(j, _) in scored.iter().skip(1) {
                     if self.known[j] {
                         if self.qs[best1] - self.qs[j] <= margin {
@@ -1161,8 +1191,9 @@ impl Block {
                             break;
                         }
                     } else {
+                        let sj = self.sh_slot[j] as usize;
                         for f in 0..k {
-                            if self.sims[best1 * k + f].est - self.sims[j * k + f].est <= margin {
+                            if self.sims[b_slot * k + f].est - self.sims[sj * k + f].est <= margin {
                                 early_done = false;
                                 break;
                             }
@@ -1173,12 +1204,13 @@ impl Block {
                     }
                 }
             }
-            if early_done {
+            if early_done || mop_up || hopeless {
                 self.sh_stage = 0;
                 for s in self.sims.iter_mut() {
                     s.st = SimSt::Idle;
                 }
-                if cfg.exact.on && self.blind(best1, &sh.cfg, &sh.worth[self.scen as usize]) {
+                // On mop_up (guaranteed near-full-HP win), skip Exact too; on hopeless, STILL let Exact hunt for survival!
+                if !mop_up && cfg.exact.on && self.blind(best1, &sh.cfg, w_cur) {
                     self.ex_start(best1, sh, out);
                     return;
                 }
@@ -1199,11 +1231,19 @@ impl Block {
                     self.qs[j] = f32::NAN;
                 }
             }
-            let n_surv = (0..m).filter(|&j| self.sh_active[j] && !self.known[j]).count().max(1);
-            let k2 = self.sh_k2.min(slots(cfg) / n_surv).max(2);
+            // Pack active Stage-2 options into compact slots `0..n_surv` (4x less RAM & better cache locality!)
+            let mut n_surv = 0usize;
+            for j in 0..m {
+                if self.sh_active[j] && !self.known[j] {
+                    self.sh_slot[j] = n_surv as u8;
+                    self.sh_opt[n_surv] = j as u8;
+                    n_surv += 1;
+                }
+            }
+            let k2 = self.sh_k2.min(slots(cfg) / n_surv.max(1)).max(2);
             self.sh_stage = 2;
             self.kc = k2;
-            let need = (0..m).filter(|&j| self.sh_active[j]).last().map_or(0, |j| j + 1) * k2;
+            let need = n_surv * k2;
             while self.sims.len() < need {
                 self.sims.push(idle_sim(&self.main));
             }
@@ -1224,15 +1264,16 @@ impl Block {
                 if !self.sh_active[j] || self.known[j] {
                     continue;
                 }
+                let s = self.sh_slot[j] as usize;
                 let Some(first) = Action::from_index(self.opts[j] as usize) else {
                     for kk in 0..k2 {
-                        let sim = &mut self.sims[j * k2 + kk];
+                        let sim = &mut self.sims[s * k2 + kk];
                         sim.st = SimSt::Done;
                         sim.est = cfg.loss;
                     }
                     continue;
                 };
-                self.start_option(j, first, lead, cfg, w, out, turn);
+                self.start_option(j, s, first, lead, cfg, w, out, turn);
             }
             // Recurse once in case all Stage-2 sims terminated immediately without needing GPU rows
             self.try_finish_search(sh, out);
@@ -1250,7 +1291,8 @@ impl Block {
             if stage2 && !self.sh_active[j] {
                 continue;
             }
-            let q = if self.known[j] { self.qs[j] } else { self.sims[j * k..(j + 1) * k].iter().map(|s| s.est).sum::<f32>() / k as f32 };
+            let s = self.sh_slot[j] as usize;
+            let q = if self.known[j] { self.qs[j] } else { self.sims[s * k..(s + 1) * k].iter().map(|s| s.est).sum::<f32>() / k as f32 };
             self.qs[j] = q;
             if j == 0 {
                 q0 = q;
@@ -1349,13 +1391,14 @@ impl Block {
                     match waiting {
                         SimSt::Pol(row) => {
                             let r = row as usize * stride;
-                            let j = idx / k;
-                            let is_lead = self.lead[j] && idx == j * k;
+                            let slot = idx / k;
+                            let j = self.sh_opt[slot] as usize;
+                            let is_lead = self.lead[j] && idx == slot * k;
                             let a = inp.pol[r + 2 * m] as i32;
                             match Action::from_index(a as usize) {
                                 Some(act) => {
                                     if is_lead {
-                                        self.lead_run(j, act, &cfg, w, out);
+                                        self.lead_run(j, slot, act, &cfg, w, out);
                                     } else {
                                         sim_run(&mut self.sims[idx], act, &cfg, w, out, &mut self.stats, None, None);
                                     }
@@ -1371,9 +1414,10 @@ impl Block {
                             let r = row as usize * vw;
                             sim.est += leaf_value(&inp.val[r..r + vw], sim.cx.cr(0).max_hp, hp_ceiling(&sim.cx, gain), &cfg, w, &held(&sim.cx, &sim.pots0));
                             sim.st = SimSt::Done;
-                            let j = idx / k;
-                            if self.lead[j] && idx == j * k {
-                                self.lead_finish(j, k);
+                            let slot = idx / k;
+                            let j = self.sh_opt[slot] as usize;
+                            if self.lead[j] && idx == slot * k {
+                                self.lead_finish(j, slot, k);
                             }
                         }
                         _ => {}
@@ -2163,6 +2207,9 @@ impl Block {
         let mut r = ex.run(cfg, w, out, &mut self.stats, slots(cfg));
         if ex.redo && r == Some(true) {
             ex.rolled();
+            if cfg.sh && ex.ks.len() > 4 {
+                ex.ks.truncate(4);
+            }
             let root = Exact::copy_of(&mut ex.pool, &self.main);
             r = match ex.add(root, NONE, cfg, w, out, &mut self.stats) {
                 Some(0) => ex.run(cfg, w, out, &mut self.stats, slots(cfg)),

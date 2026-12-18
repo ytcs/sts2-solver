@@ -527,9 +527,8 @@ class FastSearch:
         vw = (NC + 1) if leaf_extra else self.val_w
         calls = []
         if n_pol:
-            pol_obs_np = G["obs"][:n_pol]
-            Ep, Lp = compact_caps(pol_obs_np)
             pk_arr = G["pol_kind"][:n_pol]
+            Ep, Lp = (GRAPH_E, 64) if ((pk_arr & 4) != 0).any() else (4, 32)
             sim = (pk_arr & 1) != 0
             dec = (pk_arr & 2) != 0
             split = self.roll_net is not self.net
@@ -539,12 +538,11 @@ class FastSearch:
                     fn = self._pol_graph(self.net if (use_main or not split) else self.roll_net, g_dim=g_dim, E_cap=Ep, L_cap=Lp)
                     calls.append((fn, sel, fn.rows_plan(dec[sel])))
         if n_val:
-            s = G["shared"]
-            val_obs_np = G["obs"][s - n_val:s]
-            Ev, Lv = compact_caps(val_obs_np)
+            vk_arr = G["val_kind"][:n_val]
+            Ev, Lv = (GRAPH_E, 64) if ((vk_arr & 4) != 0).any() else (4, 32)
             vfn = self._val_graph(g_dim=g_dim, leaf_extra=leaf_extra, E_cap=Ev, L_cap=Lv)
             # Evaluate vrows directly (no 14MB GPU .flip(0) copy on obs!); flip the tiny (n_val, vw) output at the end!
-            v_dec = (G["val_kind"][:n_val][::-1] & 2) != 0
+            v_dec = (vk_arr[::-1] & 2) != 0
             vplan = vfn.rows_plan(v_dec)
         (obs, mask, u, vrows), rows, ix_used, p_sc, v_sc = self._upload(G, n_pol, n_val, [c[2] for c in calls] + ([vplan] if n_val else []), track_scen=(g_flat_t is not None))
         pg_flat = g_flat_t[p_sc] if (p_sc is not None and g_flat_t is not None) else None

@@ -1,19 +1,20 @@
-"""Multi-worker parallel CPU simulator & zero-copy shared-memory encoder for Stage 6 Macro PPO (`PredictorBackend`).
+"""Multi-worker parallel CPU simulator & zero-copy pinned shared-memory encoder for Stage 6 Macro PPO.
 
 Each worker process owns `N_w = N // W` `MacroRunEnv` instances permanently so `MacroRunEnv` objects
-never cross IPC pipes. Across `W` CPU cores (e.g. 6–8 on 32-vCPU RunPod pods), workers parallelize:
+never cross IPC pipes. Across `W` CPU cores (e.g. 16 on 32-vCPU RunPod pods), workers parallelize:
   - `MacroRunEnv.step()` + `gen_act_map()`
-  - `encode_run_batch()` writing DIRECTLY into shared-memory `(T, N, ...)` rollout buffer & `(N, ...)` policy scratch
-    (zero IPC array pickling, zero `np.concatenate`, zero main-process scatter!)
+  - Compact `encode_run_batch()` writing DIRECTLY into pinned shared-memory:
+      * contiguous `(T, N, ...)` rollout `buf` slab (1 single `cudaMemcpyAsync` per update!)
+      * per-group contiguous `(N_g, ...)` `pol` slabs (1 single `cudaMemcpyAsync` + CUDA graph per policy step!)
+  - Direct shared-memory `rew` & `done` writes (zero per-step `recs` tuple IPC!)
+  - When `pred_lite=True`: direct shared-memory `PredLite` combat & PBRS encoding (ZERO scenario dicts over `mp.Pipe`!)
   - `build_shadow_queries()` (`encode_shadow_batch()`)
   - `PredictorBackend.apply_predicted_one()` + episode auto-reset
-
-Main process stays 100% dedicated to batched GPU inference (`StaticMacroRunner`, `PredictorBackend`)
-and Rust `sts2.FightStarts`.
 """
 from __future__ import annotations
 
 import atexit
+import ctypes
 import multiprocessing as mp
 from multiprocessing import shared_memory
 import os
@@ -27,21 +28,19 @@ def _align64(n: int) -> int:
     return (n + 63) & ~63
 
 
-def _build_shm_layout(tmpl: dict[str, np.ndarray], T: int, N: int):
-    """Compute 64-byte aligned byte offsets for `(T, N, ...)` rollout buffer and `(N, ...)` policy scratch."""
-    buf_spec: list[tuple[str, tuple[int, ...], str, int]] = []
-    pol_spec: list[tuple[str, tuple[int, ...], str, int]] = []
-    off = 0
-    for k, v in tmpl.items():
-        tail = v.shape[1:]
-        dt = np.dtype(v.dtype)
-        b_shape = (T, N) + tail
-        buf_spec.append((k, b_shape, dt.str, off))
-        off = _align64(off + int(np.prod(b_shape)) * dt.itemsize)
-        p_shape = (N,) + tail
-        pol_spec.append((k, p_shape, dt.str, off))
-        off = _align64(off + int(np.prod(p_shape)) * dt.itemsize)
-    return buf_spec, pol_spec, off
+def _alloc_block(off: int, items: list[tuple[str, tuple[int, ...], str]]):
+    """Allocate a contiguous 64-byte-aligned sub-slab; returns `(start, end, spec, rel_spec)`."""
+    start = _align64(off)
+    cur = start
+    spec: list[tuple[str, tuple[int, ...], str, int]] = []
+    rel_spec: list[tuple[str, tuple[int, ...], str, int, int]] = []
+    for k, shape, dt_str in items:
+        dt = np.dtype(dt_str)
+        nbytes = int(np.prod(shape)) * dt.itemsize
+        spec.append((k, shape, dt_str, cur))
+        rel_spec.append((k, shape, dt_str, cur - start, nbytes))
+        cur = _align64(cur + nbytes)
+    return start, cur, spec, rel_spec
 
 
 def _attach_views(shm: shared_memory.SharedMemory, spec: list[tuple[str, tuple[int, ...], str, int]]) -> dict[str, np.ndarray]:
@@ -51,16 +50,26 @@ def _attach_views(shm: shared_memory.SharedMemory, spec: list[tuple[str, tuple[i
     return views
 
 
-def _worker_loop(conn, wid: int, offset_w: int, n_local: int, seed: int, character: str | None,
-                 progress_mode: str, is_eg: bool, single_boss: bool,
-                 shm_name: str, buf_spec: list, pol_spec: list):
+def _trim_of(b_np: dict[str, np.ndarray]) -> tuple[int, int, int]:
+    d_occ = (b_np["deck_cid"] > 0).any(0)
+    md = int(np.flatnonzero(d_occ)[-1]) + 1 if d_occ.any() else 1
+    r_occ = (b_np["rel_id"] > 0).any(0)
+    mr = int(np.flatnonzero(r_occ)[-1]) + 1 if r_occ.any() else 1
+    m_occ = b_np["map_tok_mask"].any(0)
+    mm = int(np.flatnonzero(m_occ)[-1]) + 1 if m_occ.any() else 1
+    return md, mr, mm
+
+
+def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed: int, character: str | None,
+                 progress_mode: str, is_eg: bool, single_boss: bool, pred_lite: bool, pbrs_per_env: int,
+                 shm_name: str, buf_spec: list, pol_g_spec: list, aux_spec: list,
+                 pl_comb_spec: list | None, pl_pbrs_spec: list | None):
     root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
     if root not in sys.path:
         sys.path.insert(0, root)
     rl_dir = os.path.join(root, "rl")
     if rl_dir not in sys.path:
         sys.path.insert(0, rl_dir)
-    # Keep worker CPU-only and single-threaded for numpy/torch ops
     os.environ["STS2_DEVICE"] = "cpu"
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
@@ -68,11 +77,26 @@ def _worker_loop(conn, wid: int, offset_w: int, n_local: int, seed: int, charact
     from rl.macro.model import encode_run_batch
     from rl.macro.shadow import build_shadow_queries
     from rl.macro.sim import CHARACTERS, MacroRunEnv, PredictorBackend
+    if pred_lite:
+        from rl.macro.pred_lite import encode_env_lite_into
+
+    char_to_i = {c: i for i, c in enumerate(CHARACTERS)}
 
     shm = shared_memory.SharedMemory(name=shm_name)
     shm_buf = _attach_views(shm, buf_spec)
-    shm_pol = _attach_views(shm, pol_spec)
+    shm_pol = _attach_views(shm, pol_g_spec)
+    shm_aux = _attach_views(shm, aux_spec)
+    shm_rew = shm_aux["rew"]
+    shm_done = shm_aux["done"]
+    shm_phi_id = shm_aux.get("phi_id")
+    shm_cur_phi = shm_aux.get("cur_phi_id")
+    pl_comb = _attach_views(shm, pl_comb_spec) if pl_comb_spec is not None else None
+    pl_pbrs = _attach_views(shm, pl_pbrs_spec) if pl_pbrs_spec is not None else None
     rng = np.random.default_rng(seed + wid * 1000003)
+
+    pbrs_base = offset_w * pbrs_per_env
+    pbrs_cap = n_local * pbrs_per_env
+    pbrs_cur = 0
 
     def _next_seed() -> int:
         return int(rng.integers(0, 1 << 31))
@@ -110,10 +134,26 @@ def _worker_loop(conn, wid: int, offset_w: int, n_local: int, seed: int, charact
             e.max_hp,
         )
 
-    def _phi_meta_for(idxs: list[int], need_phi: bool):
+    def _phi_update_for(idxs: list[int], need_phi: bool, write_step: bool = True):
+        nonlocal pbrs_cur
         if not need_phi or not idxs:
             return None
-        changed = []  # (pos_in_idxs, local_i, base_scen_dict)
+        if pred_lite and pl_pbrs is not None and shm_cur_phi is not None:
+            for i in idxs:
+                e = envs[i]
+                gi = offset_w + i
+                sig = _phi_sig(e)
+                if sig != last_phi_sig[i]:
+                    last_phi_sig[i] = sig
+                    if pbrs_cur < pbrs_cap:
+                        slot = pbrs_base + pbrs_cur
+                        pbrs_cur += 1
+                        encode_env_lite_into(e, pl_pbrs, slot, pbrs=True)
+                        shm_cur_phi[gi] = slot
+                if write_step and shm_phi_id is not None:
+                    shm_phi_id[env_t[i], gi] = shm_cur_phi[gi]
+            return None
+        changed = []
         for pos, i in enumerate(idxs):
             e = envs[i]
             sig = _phi_sig(e)
@@ -137,15 +177,18 @@ def _worker_loop(conn, wid: int, offset_w: int, n_local: int, seed: int, charact
         dec_idx = [i for i in range(n_local) if env_t[i] < T and not pending_combat[i]]
         n_comb = int(pending_combat.sum())
         if not dec_idx:
-            return dec_idx, None, None, n_comb
+            return dec_idx, None, None, n_comb, (1, 1, 1)
         b_np = encode_run_batch([envs[i] for i in dec_idx])
+        trim = _trim_of(b_np)
         t_arr = env_t[dec_idx].copy()
-        g_arr = np.asarray(dec_idx, np.int64) + offset_w
-        # Write directly into shared-memory rollout buffer & policy scratch (parallel across workers, zero IPC copy!)
+        idx_l = np.asarray(dec_idx, np.int64)
+        g_arr = idx_l + offset_w
+        lg_arr = idx_l + lg_off
         for k, v in b_np.items():
             shm_buf[k][t_arr, g_arr] = v
-            shm_pol[k][g_arr] = v
-        return dec_idx, t_arr, _phi_meta_for(dec_idx, need_phi), n_comb
+            shm_pol[k][lg_arr] = v
+        phi_meta = _phi_update_for(dec_idx, need_phi, write_step=True)
+        return dec_idx, t_arr, phi_meta, n_comb, trim
 
     try:
         while True:
@@ -158,27 +201,34 @@ def _worker_loop(conn, wid: int, offset_w: int, n_local: int, seed: int, charact
                 need_phi = bool(cmd[2]) if len(cmd) > 2 else False
                 env_t.fill(0)
                 pending_combat.fill(False)
+                pbrs_cur = 0
+                if pred_lite and shm_cur_phi is not None:
+                    shm_cur_phi[offset_w:offset_w + n_local] = -1
+                    if need_phi and shm_phi_id is not None:
+                        shm_phi_id[:T, offset_w:offset_w + n_local] = -1
                 conn.send(_encode_dec(need_phi))
             elif op == "DEC_STEP":
                 _, dec_idx, acts_np, prog_w, char_probs, need_phi = cmd
-                recs = []  # (ti, local_i, rew, done_f, ep_win_or_None, floor, char)
+                ep_stats = []  # ONLY completed episodes: (win_f, floor, char_i)
                 for pos, i in enumerate(dec_idx):
                     e = envs[i]
                     ti = int(env_t[i])
+                    gi = offset_w + i
                     e.step(int(acts_np[pos]))
                     if e.done:
-                        r_val = _shape_done(e, prog_w)
-                        w = 1.0 if e.won else 0.0
-                        recs.append((ti, i, r_val, 1.0, w, e.floor, e.character))
+                        shm_rew[ti, gi] = _shape_done(e, prog_w)
+                        shm_done[ti, gi] = 1.0
+                        ep_stats.append((1.0 if e.won else 0.0, int(e.floor), char_to_i.get(e.character, 0)))
                         e.reset(seed=_next_seed(), character=_sample_char(char_probs))
                         env_t[i] = ti + 1
                     elif e.stage == "combat":
                         pending_combat[i] = True
                     else:
-                        recs.append((ti, i, 0.0, 0.0, None, 0, ""))
+                        shm_rew[ti, gi] = 0.0
+                        shm_done[ti, gi] = 0.0
                         env_t[i] = ti + 1
-                next_dec, next_t, next_phi, next_nc = _encode_dec(need_phi)
-                conn.send((recs, next_dec, next_t, next_phi, next_nc))
+                next_dec, next_t, next_phi, next_nc, next_trim = _encode_dec(need_phi)
+                conn.send((ep_stats, next_dec, next_t, next_phi, next_nc, next_trim))
             elif op == "COMBAT_PREP":
                 _, need_shadow = cmd
                 c_idx = [i for i in range(n_local) if pending_combat[i]]
@@ -195,23 +245,30 @@ def _worker_loop(conn, wid: int, offset_w: int, n_local: int, seed: int, charact
                     else:
                         active_c.append(i)
                 c_envs = [envs[i] for i in active_c]
-                scens = [e.pending_combat["scenario"] for e in c_envs]
+                if pred_lite and pl_comb is not None:
+                    for i, e in zip(active_c, c_envs):
+                        encode_env_lite_into(e, pl_comb, offset_w + i, pbrs=False)
+                    scens = None
+                else:
+                    scens = [e.pending_combat["scenario"] for e in c_envs]
                 sh_pack = build_shadow_queries(c_envs, fast=True) if (need_shadow and c_envs) else None
                 conn.send((active_c, fur_done, scens, sh_pack))
             elif op == "COMBAT_APPLY":
                 _, active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w, prog_w, char_probs, need_phi = cmd
-                recs = []
+                ep_stats = []
                 still_c = False
                 for i in fur_done:
                     e = envs[i]
                     ti = int(env_t[i])
+                    gi = offset_w + i
                     if e.done:
-                        r_val = _shape_done(e, prog_w)
-                        w = 1.0 if e.won else 0.0
-                        recs.append((ti, i, r_val, 1.0, w, e.floor, e.character))
+                        shm_rew[ti, gi] = _shape_done(e, prog_w)
+                        shm_done[ti, gi] = 1.0
+                        ep_stats.append((1.0 if e.won else 0.0, int(e.floor), char_to_i.get(e.character, 0)))
                         e.reset(seed=_next_seed(), character=_sample_char(char_probs))
                     else:
-                        recs.append((ti, i, 0.0, 0.0, None, 0, ""))
+                        shm_rew[ti, gi] = 0.0
+                        shm_done[ti, gi] = 0.0
                     pending_combat[i] = False
                     env_t[i] = ti + 1
                 for j, i in enumerate(active_c):
@@ -222,52 +279,158 @@ def _worker_loop(conn, wid: int, offset_w: int, n_local: int, seed: int, charact
                         still_c = True
                     else:
                         ti = int(env_t[i])
+                        gi = offset_w + i
                         if e.done:
-                            r_val = _shape_done(e, prog_w)
-                            w = 1.0 if e.won else 0.0
-                            recs.append((ti, i, r_val, 1.0, w, e.floor, e.character))
+                            shm_rew[ti, gi] = _shape_done(e, prog_w)
+                            shm_done[ti, gi] = 1.0
+                            ep_stats.append((1.0 if e.won else 0.0, int(e.floor), char_to_i.get(e.character, 0)))
                             e.reset(seed=_next_seed(), character=_sample_char(char_probs))
                         else:
-                            recs.append((ti, i, 0.0, 0.0, None, 0, ""))
+                            shm_rew[ti, gi] = 0.0
+                            shm_done[ti, gi] = 0.0
                         pending_combat[i] = False
                         env_t[i] = ti + 1
                 if still_c:
-                    conn.send((recs, True, [], None, None, int(pending_combat.sum())))
+                    conn.send((ep_stats, True, [], None, None, int(pending_combat.sum()), (1, 1, 1)))
                 else:
-                    next_dec, next_t, next_phi, next_nc = _encode_dec(need_phi)
-                    conn.send((recs, False, next_dec, next_t, next_phi, next_nc))
+                    next_dec, next_t, next_phi, next_nc, next_trim = _encode_dec(need_phi)
+                    conn.send((ep_stats, False, next_dec, next_t, next_phi, next_nc, next_trim))
             elif op == "ENCODE_ALL":
                 need_phi = bool(cmd[1]) if len(cmd) > 1 else False
                 b_all = encode_run_batch(envs)
+                trim = _trim_of(b_all)
                 for k, v in b_all.items():
-                    shm_pol[k][offset_w:offset_w + n_local] = v
-                conn.send(_phi_meta_for(list(range(n_local)), need_phi))
+                    shm_pol[k][lg_off:lg_off + n_local] = v
+                phi_meta = _phi_update_for(list(range(n_local)), need_phi, write_step=False)
+                if pred_lite:
+                    conn.send((pbrs_cur, trim))
+                else:
+                    conn.send((phi_meta, trim))
     finally:
         shm.close()
 
 
 class ParallelMacroPool:
-    """Manages `W` spawned CPU worker processes with zero-copy shared-memory rollout & policy buffers."""
+    """Manages `W` spawned CPU worker processes with pinned contiguous shared-memory rollout/policy/PredLite slabs."""
 
     def __init__(self, n_envs: int, horizon: int, n_workers: int, seed: int, character: str | None,
-                 progress_mode: str, is_eg: bool, single_boss: bool = False):
+                 progress_mode: str, is_eg: bool, single_boss: bool = False,
+                 n_groups: int = 1, pred_lite: bool = False, pin_cuda: bool = False):
         assert n_workers >= 1 and n_envs >= n_workers
+        import torch
         from rl.macro.model import encode_run_batch
         from rl.macro.sim import MacroRunEnv
 
         self.n_envs = n_envs
         self.horizon = horizon
         self.n_workers = n_workers
+        self.pred_lite = bool(pred_lite)
+        self.pbrs_per_env = horizon + 2
+
         base, rem = divmod(n_envs, n_workers)
         self.counts = [base + (1 if w < rem else 0) for w in range(n_workers)]
         self.offsets = [sum(self.counts[:w]) for w in range(n_workers)]
 
+        # Partition workers into contiguous env-range groups
+        ng = max(1, min(int(n_groups), n_workers))
+        self.n_groups = ng
+        self._groups_spec: list[tuple[list[int], int, int]] = []
+        w_group = [0] * n_workers
+        w_lg_off = [0] * n_workers
+        gb, gr = divmod(n_workers, ng)
+        w0 = 0
+        for g in range(ng):
+            cnt = gb + (1 if g < gr else 0)
+            ws = list(range(w0, w0 + cnt))
+            e0 = self.offsets[ws[0]]
+            e1 = self.offsets[ws[-1]] + self.counts[ws[-1]]
+            self._groups_spec.append((ws, e0, e1))
+            for w in ws:
+                w_group[w] = g
+                w_lg_off[w] = self.offsets[w] - e0
+            w0 += cnt
+
         tmpl = encode_run_batch([MacroRunEnv(seed=seed, character=character)])
-        buf_spec, pol_spec, total_bytes = _build_shm_layout(tmpl, horizon, n_envs)
+        off = 0
+        # 1. Contiguous rollout buffer slab `(T, N, ...)`
+        buf_items = [(k, (horizon, n_envs) + v.shape[1:], np.dtype(v.dtype).str) for k, v in tmpl.items()]
+        self._buf_start, self._buf_end, buf_spec, buf_rel = _alloc_block(off, buf_items)
+        off = self._buf_end
+
+        # 2. Per-group contiguous policy slabs `(n_g, ...)`
+        self._pol_ranges: list[tuple[int, int]] = []
+        pol_specs: list[list] = []
+        pol_rels: list[list] = []
+        for _, e0, e1 in self._groups_spec:
+            n_g = e1 - e0
+            p_items = [(k, (n_g,) + v.shape[1:], np.dtype(v.dtype).str) for k, v in tmpl.items()]
+            p0, p1, p_spec, p_rel = _alloc_block(off, p_items)
+            self._pol_ranges.append((p0, p1))
+            pol_specs.append(p_spec)
+            pol_rels.append(p_rel)
+            off = p1
+
+        # 3. Auxiliary shm arrays: `rew`, `done` (+ `phi_id`, `cur_phi_id` when pred_lite)
+        aux_items = [
+            ("rew", (horizon, n_envs), "<f4"),
+            ("done", (horizon, n_envs), "<f4"),
+        ]
+        if self.pred_lite:
+            aux_items.append(("phi_id", (horizon, n_envs), "<i4"))
+            aux_items.append(("cur_phi_id", (n_envs,), "<i4"))
+        _, off, aux_spec, _ = _alloc_block(off, aux_items)
+
+        # 4. Compact PredLite combat & PBRS shm buffers (zero dicts over Pipe!)
+        pl_comb_spec = None
+        pl_pbrs_spec = None
+        if self.pred_lite:
+            from rl.macro.pred_lite import PRED_LITE_SPEC
+            comb_items = [(k, (n_envs,) + sh, dt) for k, sh, dt in PRED_LITE_SPEC]
+            _, off, pl_comb_spec, _ = _alloc_block(off, comb_items)
+            pbrs_items = [(k, (n_envs * self.pbrs_per_env,) + sh, dt) for k, sh, dt in PRED_LITE_SPEC]
+            _, off, pl_pbrs_spec, _ = _alloc_block(off, pbrs_items)
+
+        total_bytes = _align64(off)
         self._shm = shared_memory.SharedMemory(create=True, size=total_bytes)
         self._shm_closed = False
+        self._shm_u8 = np.ndarray((total_bytes,), dtype=np.uint8, buffer=self._shm.buf)
+        self._pinned_ptr = 0
+        if pin_cuda and torch.cuda.is_available():
+            ptr = int(self._shm_u8.ctypes.data)
+            err = torch.cuda.cudart().cudaHostRegister(ptr, total_bytes, 0)
+            if int(err) == 0:
+                self._pinned_ptr = ptr
+
         self.buf = _attach_views(self._shm, buf_spec)
-        self.pol = _attach_views(self._shm, pol_spec)
+        self.pol_groups = [_attach_views(self._shm, ps) for ps in pol_specs]
+        self.aux = _attach_views(self._shm, aux_spec)
+        self.rew = self.aux["rew"]
+        self.done = self.aux["done"]
+        self.phi_id = self.aux.get("phi_id")
+        self.cur_phi_id = self.aux.get("cur_phi_id")
+        self.pl_comb = _attach_views(self._shm, pl_comb_spec) if pl_comb_spec is not None else None
+        self.pl_pbrs = _attach_views(self._shm, pl_pbrs_spec) if pl_pbrs_spec is not None else None
+
+        # Prebuilt pinned torch.uint8 slab views + GPU unpack specs (1 single H2D memcpy!)
+        _dt_map = {
+            "<f4": torch.float32,
+            "<i2": torch.int16,
+            "|u1": torch.uint8,
+            "|b1": torch.bool,
+            "<i4": torch.int32,
+            "<i8": torch.int64,
+        }
+        self._shm_t = torch.from_numpy(self._shm_u8)
+        self.buf_slab_t = self._shm_t[self._buf_start:self._buf_end]
+        B_tot = horizon * n_envs
+        self.buf_flat_gpu_spec = [
+            (k, (B_tot,) + sh[2:], _dt_map[dt], rel_off, nb) for k, sh, dt, rel_off, nb in buf_rel
+        ]
+        self._pol_slab_ts = [self._shm_t[p0:p1] for p0, p1 in self._pol_ranges]
+        self._pol_gpu_specs = [
+            [(k, sh, _dt_map[dt], rel_off, nb) for k, sh, dt, rel_off, nb in prel] for prel in pol_rels
+        ]
+
         atexit.register(self._cleanup_shm)
 
         ctx = mp.get_context("spawn")
@@ -275,10 +438,12 @@ class ParallelMacroPool:
         self.procs = []
         for w in range(n_workers):
             parent_c, child_c = ctx.Pipe()
+            g = w_group[w]
             p = ctx.Process(
                 target=_worker_loop,
-                args=(child_c, w, self.offsets[w], self.counts[w], seed, character, progress_mode, is_eg, bool(single_boss),
-                      self._shm.name, buf_spec, pol_spec),
+                args=(child_c, w, self.offsets[w], w_lg_off[w], self.counts[w], seed, character,
+                      progress_mode, is_eg, bool(single_boss), self.pred_lite, self.pbrs_per_env,
+                      self._shm.name, buf_spec, pol_specs[g], aux_spec, pl_comb_spec, pl_pbrs_spec),
                 daemon=True,
             )
             p.start()
@@ -289,6 +454,17 @@ class ParallelMacroPool:
     def _cleanup_shm(self):
         if not self._shm_closed:
             self._shm_closed = True
+            if self._pinned_ptr:
+                try:
+                    import torch
+                    torch.cuda.cudart().cudaHostUnregister(self._pinned_ptr)
+                except Exception:
+                    pass
+                self._pinned_ptr = 0
+            for attr in ("_shm_t", "buf_slab_t", "_pol_slab_ts", "buf", "pol_groups", "aux", "rew", "done",
+                         "phi_id", "cur_phi_id", "pl_comb", "pl_pbrs", "_shm_u8"):
+                if hasattr(self, attr):
+                    setattr(self, attr, None)
             try:
                 self._shm.close()
             except Exception:
@@ -298,37 +474,16 @@ class ParallelMacroPool:
             except Exception:
                 pass
 
+    def group_slices(self, n_groups: int | None = None) -> list[tuple[list[int], int, int]]:
+        return list(self._groups_spec)
+
+    def pol_slab(self, g_i: int):
+        return self._pol_slab_ts[g_i], self._pol_gpu_specs[g_i]
+
     def encode_all(self, need_phi: bool = False):
         for c in self.conns:
             c.send(("ENCODE_ALL", need_phi))
-        phi_metas = [c.recv() for c in self.conns]
-        if not need_phi:
-            return self.pol
-        return self.pol, phi_metas
-
-    def begin_rollout(self, T: int, need_phi: bool = False):
-        for c in self.conns:
-            c.send(("BEGIN_ROLLOUT", T, need_phi))
         return [c.recv() for c in self.conns]
-
-    def group_slices(self, n_groups: int) -> list[tuple[list[int], int, int]]:
-        """Partition workers into `n_groups` contiguous env-range slices: `(worker_ids, env_start, env_end)`."""
-        ng = max(1, min(int(n_groups), self.n_workers))
-        out = []
-        base, rem = divmod(self.n_workers, ng)
-        w0 = 0
-        for g in range(ng):
-            cnt = base + (1 if g < rem else 0)
-            ws = list(range(w0, w0 + cnt))
-            e0 = self.offsets[ws[0]]
-            e1 = self.offsets[ws[-1]] + self.counts[ws[-1]]
-            out.append((ws, e0, e1))
-            w0 += cnt
-        return out
-
-    def pol_slice(self, e0: int, e1: int) -> dict[str, np.ndarray]:
-        """Zero-copy slice view of shared-memory `self.pol` for envs `[e0:e1]`."""
-        return {k: v[e0:e1] for k, v in self.pol.items()}
 
     def begin_rollout_send(self, ws: list[int], T: int, need_phi: bool = False):
         for w in ws:
@@ -354,27 +509,6 @@ class ParallelMacroPool:
 
     def recv_ws(self, ws: list[int]) -> dict[int, Any]:
         return {w: self.conns[w].recv() for w in ws}
-
-    def dec_step(self, dec_lists: list[list[int]], acts_by_w: list[np.ndarray], prog_w: float, char_probs, need_phi: bool = False):
-        active_w = []
-        for w, (c, dl, acts_w) in enumerate(zip(self.conns, dec_lists, acts_by_w)):
-            if dl:
-                c.send(("DEC_STEP", dl, acts_w, prog_w, char_probs, need_phi))
-                active_w.append(w)
-        out: dict[int, Any] = {}
-        for w in active_w:
-            out[w] = self.conns[w].recv()
-        return out
-
-    def combat_prep(self, need_shadow: bool):
-        for c in self.conns:
-            c.send(("COMBAT_PREP", need_shadow))
-        return [c.recv() for c in self.conns]
-
-    def combat_apply(self, payloads: list[tuple], prog_w: float, char_probs, need_phi: bool = False):
-        for c, (active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w) in zip(self.conns, payloads):
-            c.send(("COMBAT_APPLY", active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w, prog_w, char_probs, need_phi))
-        return [c.recv() for c in self.conns]
 
     def close(self):
         for c in self.conns:

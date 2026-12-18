@@ -42,6 +42,105 @@ MAX_DECK_SLOTS = 48
 MAX_REL_SLOTS = 32
 SCALAR_DIM = 14
 
+PRED_LITE_SPEC: tuple[tuple[str, tuple[int, ...], str], ...] = (
+    ("deck_cid", (MAX_DECK_SLOTS,), "<i2"),
+    ("deck_upg", (MAX_DECK_SLOTS,), "|u1"),
+    ("deck_enc", (MAX_DECK_SLOTS,), "|u1"),
+    ("deck_cnt", (MAX_DECK_SLOTS,), "<f4"),
+    ("rel_id", (MAX_REL_SLOTS,), "<i2"),
+    ("pot_id", (MAX_POTIONS,), "<i2"),
+    ("enc_id", (), "<i2"),
+    ("char_id", (), "|u1"),
+    ("scal", (SCALAR_DIM,), "<f4"),
+)
+
+
+def encode_env_lite_into(e, views: dict[str, np.ndarray], idx: int, encounter: str | None = None, pbrs: bool = False):
+    """Write a single `MacroRunEnv` directly into `PredLite` shared-memory arrays at row `idx` (zero dicts, bit-exact)."""
+    enc_s = "" if pbrs else (encounter if encounter is not None else e.pending_combat["encounter"])
+    views["enc_id"][idx] = ENC_ID.get(enc_s, 0) + 1 if enc_s else 1
+    views["char_id"][idx] = CHAR_ID.get(e.character, 0)
+
+    mhp = max(1.0, float(e.max_hp))
+    if pbrs:
+        hp = float(max(1, int(round(0.85 * e.max_hp))))
+        act = 1.0
+        fl = 33.0
+        gold = 0.0
+        deck_lim = 56
+    else:
+        hp = float(max(1, int(e.hp)))
+        act = float(e.act)
+        fl = float(e.floor)
+        gold = float(e.gold)
+        deck_lim = 80
+
+    deck = e.deck[:deck_lim]
+    deck_sig = tuple((c.cid, c.upgrade, c.enchant) for c in deck)
+    cache = getattr(e, "_pl_deck_cache", None)
+    if cache is not None and cache[0] == deck_sig:
+        _, d_cid, d_upg, d_enc, d_cnt, n_tot, n_bas, n_upg = cache
+    else:
+        n_tot = max(1, len(deck))
+        n_bas = 0
+        n_upg = 0
+        counts: Counter[tuple[int, int, int]] = Counter()
+        for c in deck:
+            up = 3 if c.upgrade > 3 else (0 if c.upgrade < 0 else int(c.upgrade))
+            en = (ENCH_ID.get(c.enchant, 0) + 1) if c.enchant else 0
+            if c.cid.startswith(("STRIKE_", "DEFEND_")):
+                n_bas += 1
+            if up > 0:
+                n_upg += 1
+            counts[(CARD_ID.get(c.cid, 0) + 1, up, en)] += 1
+        d_cid = np.zeros(MAX_DECK_SLOTS, np.int16)
+        d_upg = np.zeros(MAX_DECK_SLOTS, np.uint8)
+        d_enc = np.zeros(MAX_DECK_SLOTS, np.uint8)
+        d_cnt = np.zeros(MAX_DECK_SLOTS, np.float32)
+        for j, ((cid_i, up_i, en_i), cnt) in enumerate(counts.items()):
+            if j >= MAX_DECK_SLOTS:
+                break
+            d_cid[j] = cid_i
+            d_upg[j] = up_i
+            d_enc[j] = en_i
+            d_cnt[j] = float(cnt)
+        e._pl_deck_cache = (deck_sig, d_cid, d_upg, d_enc, d_cnt, n_tot, n_bas, n_upg)
+
+    views["deck_cid"][idx] = d_cid
+    views["deck_upg"][idx] = d_upg
+    views["deck_enc"][idx] = d_enc
+    views["deck_cnt"][idx] = d_cnt
+
+    rel_row = views["rel_id"][idx]
+    rel_row.fill(0)
+    rels = e.relics[:40]
+    for j, r in enumerate(rels[:MAX_REL_SLOTS]):
+        rel_row[j] = RELIC_ID.get(r, 0) + 1
+
+    pot_row = views["pot_id"][idx]
+    pot_row.fill(0)
+    pots = () if pbrs else e.potions
+    for j, p in enumerate(pots[:MAX_POTIONS]):
+        pot_row[j] = POTION_ID.get(p, 0) + 1
+
+    inv_n = 1.0 / float(n_tot)
+    views["scal"][idx] = (
+        hp / 100.0,
+        mhp / 100.0,
+        hp / mhp,
+        act / 2.0,
+        fl / 50.0,
+        (float(e.max_energy) - 3.0) / 2.0,
+        float(e.base_orb_slots) / 4.0,
+        math.log1p(max(0.0, gold)) / 6.0,
+        float(n_tot) / 30.0,
+        inv_n * 10.0,
+        float(n_bas) * inv_n,
+        float(n_upg) * inv_n,
+        float(len(rels)) / 20.0,
+        float(len(pots)) / 5.0,
+    )
+
 
 def encode_scenarios_lite(scens: list[dict]) -> dict[str, np.ndarray]:
     """Encode a list of combat scenario dicts into compact numpy arrays for `PredLite` (~50x faster than FightStarts)."""
@@ -177,15 +276,15 @@ class PredLiteNet(nn.Module):
         self.sr_head = nn.Linear(d, self.n_sr)
 
     def forward(self, b: dict[str, torch.Tensor], goals: dict[str, torch.Tensor] | None = None):
-        dc = b["deck_cid"]
+        dc = b["deck_cid"].long()
         d_mask = (dc > 0).float()
         cnt = b["deck_cnt"] * d_mask  # exact copy counts per unique card spec
         tot_cards = cnt.sum(1, keepdim=True).clamp(min=1.0)
 
         c_in = torch.cat([
             self.card_emb(dc),
-            self.upg_emb(b["deck_upg"]),
-            self.enc_emb(b["deck_enc"]),
+            self.upg_emb(b["deck_upg"].long()),
+            self.enc_emb(b["deck_enc"].long()),
             torch.log1p(cnt).unsqueeze(-1) / 2.0,
         ], dim=-1)
         ch = self.card_proj(c_in)  # (B, S_d, d/2)
@@ -195,13 +294,13 @@ class PredLiteNet(nn.Module):
         d_sum = (ch * cw).sum(1) / 10.0
         d_max = ch.masked_fill(d_mask.unsqueeze(-1) < 0.5, -1e4).max(1).values * (d_mask.sum(1, keepdim=True) > 0).float()
 
-        rid = b["rel_id"]
+        rid = b["rel_id"].long()
         r_mask = (rid > 0).float().unsqueeze(-1)
         rh = self.rel_proj(self.rel_emb(rid)) * r_mask
         r_sum = rh.sum(1) / 5.0
         r_mean = rh.sum(1) / r_mask.sum(1).clamp(min=1.0)
 
-        pid = b["pot_id"]
+        pid = b["pot_id"].long()
         p_mask = (pid > 0).float().unsqueeze(-1)
         ph = self.pot_proj(self.pot_emb(pid)) * p_mask  # (B, MAX_POTIONS, 64)
         p_sum = ph.sum(1) / 2.0
@@ -217,8 +316,8 @@ class PredLiteNet(nn.Module):
 
         x = torch.cat([
             d_mean, d_sum, d_max, r_sum, r_mean, p_sum,
-            self.boss_enc_emb(b["enc_id"]),
-            self.char_emb(b["char_id"]),
+            self.boss_enc_emb(b["enc_id"].long()),
+            self.char_emb(b["char_id"].long()),
             b["scal"].to(ch.dtype),
             g_h,
         ], dim=-1)
@@ -247,17 +346,58 @@ def load_pred_lite(path: str, dev=DEV) -> PredLiteNet:
 class PredLiteBackend:
     """Drop-in ultra-fast replacement for `PredictorBackend` in Macro PPO (~100x faster GPU + zero Rust FightStarts)."""
 
-    def __init__(self, net: PredLiteNet, device=None, batch: int = 4096):
+    _BUCKETS = (64, 128, 256, 512, 1024, 2048, 4096)
+
+    def __init__(self, net: PredLiteNet, device=None, batch: int = 4096, compile_net: bool = True):
         self.net = net.eval()
         self.device = device or DEV
         self.batch = batch
         self.is_eg = True
+        self._use_compile = bool(compile_net and self.device.type == "cuda")
+        self._g_scale_t = torch.tensor(H.GLOBAL_SCALE, device=self.device, dtype=torch.float32)[None, :]
+        self._compiled_nog: dict[int, object] = {}
+        self._compiled_g: dict[int, object] = {}
+
+    def _run_packed(self, bt: dict[str, torch.Tensor], gt: dict[str, torch.Tensor] | None) -> torch.Tensor:
+        """Run `PredLiteNet` (padded to static bucket if compiled) and return single packed `[P, PK, SR, R]` tensor."""
+        n = bt["enc_id"].shape[0]
+        use_amp = (self.device.type == "cuda")
+        if self._use_compile and n <= self._BUCKETS[-1]:
+            bk = next(b for b in self._BUCKETS if b >= n)
+            if bk > n:
+                pad = bk - n
+                bt_p = {k: torch.cat([v, v[:1].expand((pad,) + v.shape[1:])], dim=0) for k, v in bt.items()}
+                gt_p = ({k: torch.cat([v, v[:1].expand((pad,) + v.shape[1:])], dim=0) for k, v in gt.items()} if gt is not None else None)
+            else:
+                bt_p, gt_p = bt, gt
+            if gt_p is None:
+                fn = self._compiled_nog.get(bk)
+                if fn is None:
+                    def _f(b_):
+                        ol, rn, pkl, srl = self.net(b_, goals=None)
+                        return torch.cat([torch.softmax(ol.float(), 1), torch.sigmoid(pkl.float()), torch.sigmoid(srl.float()), rn.float() * self._g_scale_t], dim=1)
+                    fn = torch.compile(_f, dynamic=False)
+                    self._compiled_nog[bk] = fn
+                with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                    out = fn(bt_p)
+            else:
+                fn = self._compiled_g.get(bk)
+                if fn is None:
+                    def _fg(b_, g_):
+                        ol, rn, pkl, srl = self.net(b_, goals=g_)
+                        return torch.cat([torch.softmax(ol.float(), 1), torch.sigmoid(pkl.float()), torch.sigmoid(srl.float()), rn.float() * self._g_scale_t], dim=1)
+                    fn = torch.compile(_fg, dynamic=False)
+                    self._compiled_g[bk] = fn
+                with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                    out = fn(bt_p, gt_p)
+            return out[:n]
+        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+            ol, rn, pkl, srl = self.net(bt, goals=gt)
+        return torch.cat([torch.softmax(ol.float(), 1), torch.sigmoid(pkl.float()), torch.sigmoid(srl.float()), rn.float() * self._g_scale_t], dim=1)
 
     @torch.no_grad()
-    def predict_raw(self, scens: list[dict], sub_goals: dict[str, np.ndarray] | None = None,
-                    rng: np.random.Generator | None = None, fixed_seed: int | None = None,
-                    shuffles_override: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        n = len(scens)
+    def predict_encoded(self, enc: dict[str, np.ndarray], sub_goals: dict[str, np.ndarray] | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        n = int(enc["enc_id"].shape[0])
         if n == 0:
             return (
                 np.empty((0, H.NC), np.float32),
@@ -265,24 +405,71 @@ class PredLiteBackend:
                 np.empty((0, len(SETUP_RELICS)), np.float32),
                 np.empty((0, H.N_GLOBAL_W), np.float32),
             )
-        enc = encode_scenarios_lite(scens)
-        P_out = np.empty((n, H.NC), np.float32)
-        PK_out = np.empty((n, MAX_POTIONS), np.float32)
-        SR_out = np.empty((n, len(SETUP_RELICS)), np.float32)
-        R_out = np.empty((n, H.N_GLOBAL_W), np.float32)
-        use_amp = (self.device.type == "cuda")
+        w_sr = len(SETUP_RELICS)
+        w_tot = H.NC + MAX_POTIONS + w_sr + H.N_GLOBAL_W
+        packed_np = np.empty((n, w_tot), np.float32)
         for s0 in range(0, n, self.batch):
             s1 = min(s0 + self.batch, n)
             bt = {k: torch.from_numpy(v[s0:s1]).to(self.device, non_blocking=True) for k, v in enc.items()}
             gt = ({k: torch.from_numpy(v[s0:s1]).to(self.device, non_blocking=True) for k, v in sub_goals.items()}
                   if sub_goals is not None else None)
-            with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
-                ol, rn, pkl, srl = self.net(bt, goals=gt)
-            P_out[s0:s1] = torch.softmax(ol.float(), 1).cpu().numpy()
-            PK_out[s0:s1] = torch.sigmoid(pkl.float()).cpu().numpy()
-            SR_out[s0:s1] = torch.sigmoid(srl.float()).cpu().numpy()
-            R_out[s0:s1] = rn.float().cpu().numpy() * H.GLOBAL_SCALE[None, :]
-        return P_out, PK_out, SR_out, R_out
+            packed_np[s0:s1] = self._run_packed(bt, gt).cpu().numpy()
+        c0 = H.NC
+        c1 = c0 + MAX_POTIONS
+        c2 = c1 + w_sr
+        return (
+            np.ascontiguousarray(packed_np[:, :c0]),
+            np.ascontiguousarray(packed_np[:, c0:c1]),
+            np.ascontiguousarray(packed_np[:, c1:c2]),
+            np.ascontiguousarray(packed_np[:, c2:]),
+        )
+
+    @torch.no_grad()
+    def predict_shm_rows(self, shm_views: dict[str, np.ndarray], idx_np: np.ndarray,
+                         sub_goals: dict[str, np.ndarray] | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Predict directly from worker-populated shared-memory `PredLite` arrays (zero dicts, zero CPU encode!)."""
+        if len(idx_np) == 0:
+            return self.predict_encoded({"enc_id": np.empty(0, np.int16)}, sub_goals=None)
+        enc = {k: v[idx_np] for k, v in shm_views.items()}
+        return self.predict_encoded(enc, sub_goals=sub_goals)
+
+    @torch.no_grad()
+    def predict_pbrs_shm(self, shm_views: dict[str, np.ndarray], slot_ids: np.ndarray,
+                         probes: tuple[tuple[int, int, str, float], ...]) -> np.ndarray:
+        """One-shot GPU PBRS evaluation from worker-encoded shared-memory slots (expands probes ON GPU!)."""
+        M = len(slot_ids)
+        if M == 0:
+            return np.zeros(0, np.float32)
+        P = len(probes)
+        enc_ids = torch.tensor([ENC_ID.get(enc_p, 0) + 1 for _, _, enc_p, _ in probes], device=self.device, dtype=torch.int16)
+        act_vals = torch.tensor([act_p / 2.0 for act_p, _, _, _ in probes], device=self.device, dtype=torch.float32)
+        fl_vals = torch.tensor([fl_p / 50.0 for _, fl_p, _, _ in probes], device=self.device, dtype=torch.float32)
+        wts = torch.tensor([w_p for _, _, _, w_p in probes], device=self.device, dtype=torch.float32)
+        out = np.empty(M, np.float32)
+        chunk_m = max(1, self.batch // P)
+        for s0 in range(0, M, chunk_m):
+            s1 = min(s0 + chunk_m, M)
+            sl = slot_ids[s0:s1]
+            m_k = len(sl)
+            bt_base = {k: torch.from_numpy(v[sl]).to(self.device, non_blocking=True) for k, v in shm_views.items()}
+            bt = {k: v.repeat_interleave(P, dim=0) for k, v in bt_base.items()}
+            bt["enc_id"] = enc_ids.repeat(m_k)
+            scal = bt["scal"].clone()
+            scal[:, 3] = act_vals.repeat(m_k)
+            scal[:, 4] = fl_vals.repeat(m_k)
+            bt["scal"] = scal
+            packed = self._run_packed(bt, None)
+            pw = (1.0 - packed[:, 0]).view(m_k, P)
+            out[s0:s1] = (pw * wts[None, :]).sum(1).cpu().numpy()
+        return out
+
+    @torch.no_grad()
+    def predict_raw(self, scens: list[dict], sub_goals: dict[str, np.ndarray] | None = None,
+                    rng: np.random.Generator | None = None, fixed_seed: int | None = None,
+                    shuffles_override: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if not scens:
+            return self.predict_encoded({"enc_id": np.empty(0, np.int16)}, sub_goals=None)
+        return self.predict_encoded(encode_scenarios_lite(scens), sub_goals=sub_goals)
 
     def resolve_batch(self, envs, goals_list=None, rng=None):
         from rl.macro.sim import PredictorBackend

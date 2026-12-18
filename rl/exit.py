@@ -159,11 +159,13 @@ class Data:
             lo, hi = np.nanmin(np.where(ok, q, np.nan), 1, keepdims=True), np.nanmax(np.where(ok, q, np.nan), 1, keepdims=True)
             qn = np.where(ok, (q - lo) / np.maximum(hi - lo, 1e-6), np.nan)
             qn = np.where(ok, qn - np.nanmean(qn, 1, keepdims=True), 0.0).astype(np.float32)
+            gap = np.where(np.isfinite(hi - lo), hi - lo, 0.0).reshape(-1)
+            qw = np.clip(gap / 0.15, 0.25, 2.0).astype(np.float32)
             order = np.argsort(z["d_fight"], kind="stable")
             starts = json.loads(str(z["starts"])) if "starts" in z.files else None
             death = np.array([sc["encounter"] in DEATH_ENCOUNTERS for sc in scen], bool)
             self.parts.append(dict(scen=scen, starts=starts, death=death, f_scen=z["f_scen"], f_seed=z["f_seed"], f_cls=z["f_cls"], f_off=z["f_off"], acts=z["acts"].astype(np.int32),
-                                   d_fight=z["d_fight"][order], d_step=z["d_step"][order], d_opts=z["d_opts"][order], qn=qn[order]))
+                                   d_fight=z["d_fight"][order], d_step=z["d_step"][order], d_opts=z["d_opts"][order], qn=qn[order], qw=qw[order]))
             self.parts[-1]["d_lo"] = np.searchsorted(self.parts[-1]["d_fight"], np.arange(len(z["f_cls"]) + 1))
         m = max(p["d_opts"].shape[1] for p in self.parts)
         for p in self.parts:
@@ -217,8 +219,8 @@ class Data:
         return sorted(good)
 
     def rows(self, fights):
-        """[obs, mask, options, end class, normalised q, last row of its fight, death-effect fight]"""
-        out = [[], [], [], [], [], [], []]
+        """[obs, mask, options, end class, normalised q, last row of its fight, death-effect fight, q-gap weight]"""
+        out = [[], [], [], [], [], [], [], []]
         by = {}
         for pi, f in fights:
             by.setdefault(pi, []).append(f)
@@ -241,6 +243,7 @@ class Data:
             last[np.asarray(soff[1:]) - 1] = True
             out[5].append(last)
             out[6].append(np.repeat(p["death"][p["f_scen"][fs]], np.diff(soff)))
+            out[7].append(p["qw"][sel])
         return [np.concatenate(x) for x in out]
 
 
@@ -281,15 +284,26 @@ def train(a):
     assert net.heads, "an outcome-head network is needed"
     C, SEC = net.C, net.SEC
     e_off, e_stride, e_max, dec_col = SEC["enemies"][0], C["ENEMY_F"], C["OBS_MAX_ENEMIES"], SEC["decision"][0]
+    pile_offs = tuple(SEC[n][0] for n in ("draw", "discard", "exhaust"))
 
-    def _shp(obs_np):
-        occ = (obs_np[:, e_off:e_off + e_max * e_stride:e_stride] > 0.5).any(0)
-        E = int(np.flatnonzero(occ)[-1]) + 1 if occ.any() else 1
-        rows_np = np.flatnonzero(obs_np[:, dec_col] > 0.5)
-        if len(rows_np) == 0:
-            return dict(E=E, L=64, has_dec=False)
-        return dict(E=E, L=64, rows=torch.from_numpy(rows_np).to(DEV, non_blocking=True))
+    def _row_meta(obs_np):
+        occ = obs_np[:, e_off:e_off + e_max * e_stride:e_stride] > 0.5
+        e_r = np.where(occ.any(1), e_max - np.argmax(occ[:, ::-1], axis=1), 1).astype(np.int32)
+        l_r = np.ones(len(obs_np), np.int32)
+        for po in pile_offs:
+            l_r = np.maximum(l_r, (obs_np[:, po:po + 128:2] > 0).sum(1).astype(np.int32))
+        dec_r = obs_np[:, dec_col] > 0.5
+        return e_r, l_r, dec_r
 
+    def _shp_from_meta(e_r, l_r, dec_r):
+        E = int(e_r.max())
+        L = min(64, max(1, int(l_r.max())))
+        d_rows = np.flatnonzero(dec_r)
+        if len(d_rows) == 0:
+            return dict(E=E, L=L, has_dec=False)
+        return dict(E=E, L=L, rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))
+
+    t_cache0 = time.time()
     data = Data(a.data)
     idx = np.array(data.index, dtype=object)
     perm = rng.permutation(len(idx))
@@ -299,90 +313,121 @@ def train(a):
     amp = getattr(a, "amp", False) and DEV.type == "cuda"
 
     @torch.no_grad()
-    def td_targets(r, death):
-        o, cl, last = r[0], r[3], r[5]
-        ps_list = []
-        for b in range(0, len(o), 4096):
-            ob_np = o[b:b + 4096]
-            shp = _shp(ob_np)
-            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                ol = prior.heads_out(torch.from_numpy(ob_np).to(DEV, non_blocking=True), **shp)
-            ps_list.append(torch.softmax(ol.float(), 1).cpu().numpy())
-        P = np.concatenate(ps_list)
-        T = hl_gauss(torch.from_numpy(cl.astype(np.int64)), a.sigma).numpy()
-        return td_backup(T, P, last, np.where(death, a.lam_death, a.lam))
+    def _build_cached(fights, use_td: bool):
+        """Replay Rust fights ONCE and precompute anchored policy + TD(lambda) targets in 1 fused `prior` pass."""
+        obs_l, mask_l, tp_l, tv_l, qw_l = [], [], [], [], []
+        for c0 in range(0, len(fights), a.chunk):
+            r = data.rows(fights[c0:c0 + a.chunk])
+            if not r:
+                continue
+            o_c, m_c, op_c, cl_c, qn_c, last_c, death_c, qw_c = r
+            e_r, l_r, dec_r = _row_meta(o_c)
+            n_c = len(o_c)
+            tp_c = np.empty((n_c, m_c.shape[1]), np.float16)
+            p_out_c = np.empty((n_c, H.NC), np.float32) if use_td else None
+            for b0 in range(0, n_c, a.mb):
+                b1 = min(b0 + a.mb, n_c)
+                shp = _shp_from_meta(e_r[b0:b1], l_r[b0:b1], dec_r[b0:b1])
+                ob = torch.from_numpy(o_c[b0:b1]).to(DEV, non_blocking=True)
+                mk = torch.from_numpy(m_c[b0:b1]).to(DEV, non_blocking=True).long()
+                op = torch.from_numpy(op_c[b0:b1].astype(np.int64)).to(DEV, non_blocking=True)
+                sh = a.c * torch.from_numpy(qn_c[b0:b1]).to(DEV, non_blocking=True)
+                with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+                    if use_td:
+                        pl0, _, ol0 = prior(ob, mk, outcome=True, **shp)[:3]
+                    else:
+                        pl0 = prior(ob, mk, value=False, **shp)[0]
+                        ol0 = None
+                pl0 = pl0.float()
+                shift = torch.zeros_like(pl0).scatter_add_(1, op.clamp(min=0), torch.where(op >= 0, sh, 0.0))
+                tp_c[b0:b1] = torch.softmax(pl0 + shift, 1).cpu().numpy().astype(np.float16)
+                if use_td and ol0 is not None:
+                    p_out_c[b0:b1] = torch.softmax(ol0.float(), 1).cpu().numpy()
+            tv_raw = hl_gauss(torch.from_numpy(cl_c.astype(np.int64)), a.sigma).numpy()
+            if use_td:
+                tv_c = td_backup(tv_raw, p_out_c, last_c, np.where(death_c, a.lam_death, a.lam)).astype(np.float16)
+            else:
+                tv_c = tv_raw.astype(np.float16)
+            obs_l.append(o_c); mask_l.append(m_c); tp_l.append(tp_c); tv_l.append(tv_c); qw_l.append(qw_c)
+        o_all = np.concatenate(obs_l, axis=0)
+        e_all, l_all, dec_all = _row_meta(o_all)
+        return dict(
+            obs=o_all, mask=np.concatenate(mask_l, axis=0),
+            tp=np.concatenate(tp_l, axis=0), tv=np.concatenate(tv_l, axis=0),
+            qw=np.concatenate(qw_l, axis=0), e=e_all, l=l_all, dec=dec_all,
+        )
+
+    tr_c = _build_cached(tr, use_td=(a.value_target == "td"))
+    ho_c = _build_cached(hold, use_td=False)
+    del prior
+    if DEV.type == "cuda":
+        torch.cuda.empty_cache()
+
     ps = [q for q in net.parameters() if q.requires_grad]
     zero = [q for q in ps if not q.detach().any()]
     groups = [dict(params=[q for q in ps if all(q is not z for z in zero)], mult=1.0)] + ([dict(params=zero, mult=a.lr_new)] if zero else [])
-    opt = torch.optim.AdamW(groups, lr=a.lr, weight_decay=1e-4)
-    print(f"{len(data)} fights ({len(tr)} train, {len(hold)} holdout), init {a.init}, policy target anchored (c={a.c:g}, minmax)", flush=True)
+    opt = torch.optim.AdamW(groups, lr=a.lr, weight_decay=1e-4, fused=(DEV.type == "cuda"))
+    print(f"{len(data)} fights ({len(tr)} train={len(tr_c['obs']):,} rows, {len(hold)} holdout={len(ho_c['obs']):,} rows) cached in {time.time() - t_cache0:.1f}s, init {a.init}, policy anchored (c={a.c:g}, q-gap weighted)", flush=True)
 
-    def batch_loss(o, m, op, cl, qn, last, vt=None):
-        shp = _shp(o)
-        o, m = torch.from_numpy(o).to(DEV, non_blocking=True), torch.from_numpy(m).to(DEV, non_blocking=True).long()
-        op, cl = torch.from_numpy(op.astype(np.int64)).to(DEV, non_blocking=True), torch.from_numpy(cl.astype(np.int64)).to(DEV, non_blocking=True)
+    def _mb_loss(c_dict, ib, use_qw: bool):
+        shp = _shp_from_meta(c_dict["e"][ib], c_dict["l"][ib], c_dict["dec"][ib])
+        ob = torch.from_numpy(c_dict["obs"][ib]).to(DEV, non_blocking=True)
+        mk = torch.from_numpy(c_dict["mask"][ib]).to(DEV, non_blocking=True).long()
+        tp = torch.from_numpy(c_dict["tp"][ib]).to(DEV, non_blocking=True).float()
+        tv = torch.from_numpy(c_dict["tv"][ib]).to(DEV, non_blocking=True).float()
         with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-            lg, _, ol = net(o, m, outcome=True, **shp)[:3]
-        with torch.no_grad():
-            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                pl0 = prior(o, m, value=False, **shp)[0].float()
-            sh = a.c * torch.from_numpy(qn).to(DEV, non_blocking=True)
-            # scatter_add: padded slots (-1 -> 0) add nothing instead of overwriting a real option at action 0
-            shift = torch.zeros_like(pl0).scatter_add_(1, op.clamp(min=0), torch.where(op >= 0, sh, 0.0))
-            t = torch.softmax(pl0 + shift, 1)
-        pl = -(t * F.log_softmax(lg.float(), 1).clamp(min=-30)).sum(1).mean()
-        tv = hl_gauss(cl, a.sigma) if vt is None else torch.from_numpy(vt).to(DEV)
+            lg, _, ol = net(ob, mk, outcome=True, **shp)[:3]
+        pl_row = -(tp * F.log_softmax(lg.float(), 1).clamp(min=-30)).sum(1)
+        if use_qw and a.qgap_weight:
+            qw = torch.from_numpy(c_dict["qw"][ib]).to(DEV, non_blocking=True)
+            pl = (pl_row * qw).sum() / qw.sum().clamp(min=1e-6)
+        else:
+            pl = pl_row.mean()
         vl = -(tv * F.log_softmax(ol.float(), 1)).sum(1).mean()
         return pl, vl
 
     @torch.no_grad()
     def evaluate():
         net.eval()
-        tot = np.zeros(3)
-        for c in range(0, len(hold), a.chunk):
-            r = data.rows(hold[c:c + a.chunk])[:6]
-            for b in range(0, len(r[0]), a.mb):
-                pl, vl = batch_loss(*(x[b:b + a.mb] for x in r))
-                n = len(r[0][b:b + a.mb])
-                tot += [pl.item() * n, vl.item() * n, n]
+        tot = torch.zeros(2, device=DEV, dtype=torch.float64)
+        n_ho = len(ho_c["obs"])
+        for b0 in range(0, n_ho, a.mb):
+            ib = slice(b0, min(b0 + a.mb, n_ho))
+            pl, vl = _mb_loss(ho_c, ib, use_qw=False)
+            bs = min(b0 + a.mb, n_ho) - b0
+            tot[0] += pl * bs
+            tot[1] += vl * bs
         net.train()
-        return tot[0] / tot[2], tot[1] / tot[2]
+        r = (tot / max(n_ho, 1)).cpu().numpy()
+        return float(r[0]), float(r[1])
 
     print("holdout before: policy %.4f outcome %.4f" % evaluate(), flush=True)
-    it, n_chunks = 0, a.epochs * ((len(tr) + a.chunk - 1) // a.chunk)
-    pool = concurrent.futures.ThreadPoolExecutor(1)
+    n_tr = len(tr_c["obs"])
+    n_steps_tot = a.epochs * ((n_tr + a.mb - 1) // a.mb)
+    step_i = 0
     for ep in range(a.epochs):
-        order = rng.permutation(len(tr))
-        starts = list(range(0, len(tr), a.chunk))
-        nxt = pool.submit(data.rows, [tr[i] for i in order[starts[0]:starts[0] + a.chunk]])
-        for ci in range(len(starts)):
-            t0 = time.time()
-            r = nxt.result()
-            death = r.pop()
-            if ci + 1 < len(starts):
-                nxt = pool.submit(data.rows, [tr[i] for i in order[starts[ci + 1]:starts[ci + 1] + a.chunk]])
-            # before the shuffle: td_targets needs each fight's rows contiguous and in step order
-            if a.value_target == "td":
-                r.append(td_targets(r, death))
-            sh = rng.permutation(len(r[0]))
-            lr = a.lr * max(a.lr_floor, 1 - it / n_chunks)
+        t0 = time.time()
+        sh = rng.permutation(n_tr)
+        st_gpu = torch.zeros(2, device=DEV, dtype=torch.float64)
+        nb = 0
+        for b0 in range(0, n_tr, a.mb):
+            lr = a.lr * max(a.lr_floor, 1.0 - step_i / max(n_steps_tot, 1))
             for g in opt.param_groups:
                 g["lr"] = lr * g["mult"]
-            st = np.zeros(2)
-            nb = 0
-            for b in range(0, len(r[0]), a.mb):
-                ib = sh[b:b + a.mb]
-                pl, vl = batch_loss(*(x[ib] for x in r))
-                loss = a.pol * pl + vl
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-                opt.step()
-                st += [pl.item(), vl.item()]
-                nb += 1
-            it += 1
-            print(f"ep {ep} chunk {it}/{n_chunks} rows {len(r[0])} policy {st[0] / nb:.4f} outcome {st[1] / nb:.4f} lr {lr:.2e} ({time.time() - t0:.0f}s)", flush=True)
-        print(f"holdout after epoch {ep}: policy %.4f outcome %.4f" % evaluate(), flush=True)
+            ib = sh[b0:b0 + a.mb]
+            pl, vl = _mb_loss(tr_c, ib, use_qw=True)
+            loss = a.pol * pl + vl
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            opt.step()
+            st_gpu[0] += pl.detach()
+            st_gpu[1] += vl.detach()
+            nb += 1
+            step_i += 1
+        st = (st_gpu / max(nb, 1)).cpu().numpy()
+        ho_p, ho_v = evaluate()
+        print(f"ep {ep + 1}/{a.epochs} rows {n_tr:,} policy {st[0]:.4f} outcome {st[1]:.4f} | holdout {ho_p:.4f} / {ho_v:.4f} lr {lr:.2e} ({time.time() - t0:.1f}s)", flush=True)
         ck = torch.load(a.init, map_location="cpu", weights_only=False)
         torch.save({"net": net.state_dict(), "args": ck.get("args", {}), "exit": vars(a) | {"epoch": ep}}, a.out)
     print(f"-> {a.out}", flush=True)
@@ -427,6 +472,7 @@ def main():
     t.add_argument("--lam-death", type=float, default=None, help="--value-target td: lambda in DEATH_ENCOUNTERS fights (default --lam)")
     t.add_argument("--holdout", type=float, default=0.05); t.add_argument("--seed", type=int, default=0)
     t.add_argument("--amp", action="store_true", help="bf16 autocast during ExIt training")
+    t.add_argument("--qgap-weight", action=argparse.BooleanOptionalAction, default=True, help="weight policy loss by clip((hi-lo)/0.15, 0.25, 2.0)")
     a = ap.parse_args()
     if a.cmd == "train" and a.lam_death is None:
         a.lam_death = a.lam

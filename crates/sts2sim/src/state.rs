@@ -791,7 +791,9 @@ impl Clone for Combat {
         *stage = src.stage;
         *outcome = src.outcome;
         for (d, s) in creatures.iter_mut().zip(src.creatures.iter()) {
-            d.copy_from(s);
+            if s.active || d.active {
+                d.copy_from(s);
+            }
         }
         allies.copy_from(&src.allies);
         enemies.copy_from(&src.enemies);

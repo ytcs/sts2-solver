@@ -20,18 +20,19 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "rl"))
 import exit as ex  # noqa: E402
-from model import DEV, EntityTransformer, load  # noqa: E402
+from model import DEV, EntityTransformer, FastRollNet, load  # noqa: E402
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--teacher", required=True)
     ap.add_argument("--init", default=None, help="optional previous roll_net checkpoint for fast 1-2 epoch warm-start")
+    ap.add_argument("--arch", choices=["transformer", "fast_roll"], default="fast_roll")
     ap.add_argument("--data", nargs="+", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--d", type=int, default=96)
     ap.add_argument("--e", type=int, default=24)
-    ap.add_argument("--layers", type=int, default=2)
+    ap.add_argument("--layers", type=int, default=1)
     ap.add_argument("--nhead", type=int, default=4)
     ap.add_argument("--ffn-mult", type=int, default=2)
     ap.add_argument("--epochs", type=int, default=4)
@@ -50,15 +51,21 @@ def main():
     is_eg = bool(getattr(teacher, "entity_goals", False))
     if a.init:
         student = load(a.init).to(DEV).train()
+        a.arch = "fast_roll" if isinstance(student, FastRollNet) else "transformer"
         a.d, a.e, a.layers = student.d, student.e, student.layers
         a.nhead, a.ffn_mult = student.nhead, student.ffn_mult
+    elif a.arch == "fast_roll":
+        student = FastRollNet(
+            d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
+            obs=4, entity_goals=is_eg,
+        ).to(DEV)
     else:
         student = EntityTransformer(
             d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
             heads=False, obs=4, entity_goals=is_eg,
         ).to(DEV)
     n_p = sum(p.numel() for p in student.parameters())
-    print(f"Distill roll_net: d={a.d} e={a.e} L={a.layers} eg={is_eg} ({n_p:,} params) from {a.teacher}", flush=True)
+    print(f"Distill roll_net ({a.arch}): d={a.d} e={a.e} L={a.layers} eg={is_eg} ({n_p:,} params) from {a.teacher}", flush=True)
 
     data = ex.Data(a.data)
     rng = np.random.default_rng(a.seed)
@@ -159,7 +166,7 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     torch.save({
         "net": {k: v.cpu() for k, v in student.state_dict().items()},
-        "args": dict(arch="transformer", d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult, heads=False, obs_version=4, entity_goals=is_eg),
+        "args": dict(arch=a.arch, d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult, heads=False, obs_version=4, entity_goals=is_eg),
         "distill": vars(a),
     }, a.out)
     print(f"Saved distilled roll_net -> {a.out} ({time.time() - t0:.1f}s)", flush=True)

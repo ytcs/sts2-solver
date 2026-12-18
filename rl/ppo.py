@@ -6,6 +6,7 @@ Usage:
   python rl/ppo.py --fights target/train/cur_v115.json --eval data/train/eval.json --out models/ppo_v2.pt
 """
 import argparse
+import concurrent.futures
 import copy
 import json
 import math
@@ -24,18 +25,34 @@ from model import C, DEV, EntityTransformer, Net, SEC, load  # noqa: E402
 
 DEC_COL = SEC["decision"][0]
 ENEMY_OFF, ENEMY_STRIDE, ENEMY_MAX = SEC["enemies"][0], C["ENEMY_F"], C["OBS_MAX_ENEMIES"]
+PILE_OFFS = tuple(SEC[n][0] for n in ("draw", "discard", "exhaust"))
 POT_OFF, POT_K = SEC["potions"][0], C["MAX_POTIONS"]
 N_SR = len(sts2.SETUP_RELICS)
 
 
+def _host_row_meta(obs_np):
+    """Per-row active E, pile L, and decision flag on CPU (zero GPU sync)."""
+    occ = obs_np[:, ENEMY_OFF:ENEMY_OFF + ENEMY_MAX * ENEMY_STRIDE:ENEMY_STRIDE] > 0.5
+    e_r = np.where(occ.any(1), ENEMY_MAX - np.argmax(occ[:, ::-1], axis=1), 1).astype(np.int32)
+    l_r = np.ones(len(obs_np), np.int32)
+    for po in PILE_OFFS:
+        l_r = np.maximum(l_r, (obs_np[:, po:po + 128:2] > 0).sum(1).astype(np.int32))
+    dec_r = obs_np[:, DEC_COL] > 0.5
+    return e_r, l_r, dec_r
+
+
 def _host_shape_kwargs(obs_np, dev):
-    """Compute E and decision row indices on CPU to avoid GPU->CPU .item()/.nonzero() syncs."""
+    """Compute E, dynamic pile L, and decision row indices on CPU to avoid GPU->CPU syncs."""
     occ = (obs_np[:, ENEMY_OFF:ENEMY_OFF + ENEMY_MAX * ENEMY_STRIDE:ENEMY_STRIDE] > 0.5).any(0)
     E = int(np.flatnonzero(occ)[-1]) + 1 if occ.any() else 1
+    L = 1
+    for po in PILE_OFFS:
+        L = max(L, int((obs_np[:, po:po + 128:2] > 0).sum(1).max()))
+    L = min(64, max(1, L))
     rows_np = np.flatnonzero(obs_np[:, DEC_COL] > 0.5)
     if len(rows_np) == 0:
-        return dict(E=E, L=64, has_dec=False)
-    return dict(E=E, L=64, rows=torch.from_numpy(rows_np).to(dev, non_blocking=True))
+        return dict(E=E, L=L, has_dec=False)
+    return dict(E=E, L=L, rows=torch.from_numpy(rows_np).to(dev, non_blocking=True))
 
 
 def _goals_to_dev(g_np, idx=None, dev=DEV):
@@ -239,8 +256,18 @@ def train(a):
     fwd_net = torch.compile(net, dynamic=True) if use_compile else net
 
     N, T = a.envs, a.horizon
-    env = sts2.VecEnv(N, scenarios, seed=a.seed, max_steps=a.max_steps, win=H.WIN, loss=H.LOSS, hp_bonus=H.HP_BONUS, round_robin=False, turn_cap=H.TURN_CAP)
-    obs, mask = env.reset()
+    n_groups = 2 if (N >= 64 and N % 2 == 0) else 1
+    ng = N // n_groups
+    envs_g = [
+        sts2.VecEnv(ng, scenarios, seed=a.seed + g * 1000003, max_steps=a.max_steps, win=H.WIN, loss=H.LOSS, hp_bonus=H.HP_BONUS, round_robin=False, turn_cap=H.TURN_CAP)
+        for g in range(n_groups)
+    ]
+    obs_g, mask_g = [], []
+    for ev_i in envs_g:
+        o_i, m_i = ev_i.reset()
+        obs_g.append(o_i)
+        mask_g.append(m_i)
+    step_pool = concurrent.futures.ThreadPoolExecutor(1) if n_groups > 1 else None
 
     if is_eg:
         cur_goals = H.sample_goals(rng, N, sts2.SETUP_RELICS, max_potions=POT_K, mode=a.price_mode)
@@ -249,9 +276,13 @@ def train(a):
         cur_price = H.sample_prices(rng, N, mode=a.price_mode)
         cur_goals = None
 
-    # Pre-allocated rollout buffers on host
-    b_obs = np.empty((T, N, sts2.OBS_SIZE), np.float32)
-    b_mask = np.empty((T, N, sts2.ACTIONS), np.uint8)
+    # Pre-allocated GPU rollout obs/mask buffers (populated once during rollout -> zero duplicate 670 MB H2D copy!)
+    g_obs_3d = torch.empty((T, N, sts2.OBS_SIZE), device=DEV, dtype=torch.float32)
+    g_mask_3d = torch.empty((T, N, sts2.ACTIONS), device=DEV, dtype=torch.uint8)
+    b_e_max = np.ones((T, N), np.int32)
+    b_l_max = np.ones((T, N), np.int32)
+    b_dec_row = np.zeros((T, N), np.bool_)
+    b_choice = np.zeros((T, N), np.float32)
     b_act = np.empty((T, N), np.int64)
     b_logp = np.empty((T, N), np.float32)
     b_val = np.empty((T, N), np.float32)
@@ -274,12 +305,79 @@ def train(a):
         b_res = np.empty((T, N, H.N_RES), np.float32)
         res_scale = H.RES_SCALE[None, :]
 
-    print(f"PPO start: {len(scenarios)} train fights, {a.arch} (entity_goals={is_eg}, {n_params:,} params), dev={DEV}, amp={amp}, envs={N}, T={T}, "
+    print(f"PPO start: {len(scenarios)} train fights, {a.arch} (entity_goals={is_eg}, {n_params:,} params), dev={DEV}, amp={amp}, envs={N}(g={n_groups}), T={T}, "
           f"updates={a.updates}, price_mode={a.price_mode}", flush=True)
 
     if eval_scen and a.eval_every > 0:
         ev = evaluate_policy(net, eval_scen, n_eval=a.eval_n, seed=9001, max_steps=a.max_steps, goals_mode="linear", batch=a.eval_batch)
         print(f"upd 0 eval(lin): win={ev['win']:.3f} val={ev['val']:+.3f} hp_win={ev['hp_win']:.3f} brier={ev['brier']:.4f} pots={ev['pots']:.2f}", flush=True)
+
+    def _finish_step(g_i: int, t_i: int, step_res):
+        s0, s1 = g_i * ng, (g_i + 1) * ng
+        o_n, m_n, _r, done, info = step_res
+        obs_g[g_i], mask_g[g_i] = o_n, m_n
+        d_bool = done > 0
+        b_done[t_i, s0:s1] = d_bool.astype(np.float32)
+        oc = info["outcome"]
+        rew = np.zeros(ng, np.float32)
+        b_cls[t_i, s0:s1] = -1
+        b_res[t_i, s0:s1] = 0.0
+        if is_eg:
+            b_pk_mask[t_i, s0:s1] = 0.0
+            b_pk_tgt[t_i, s0:s1] = 0.0
+            b_sr_mask[t_i, s0:s1] = 0.0
+            b_sr_tgt[t_i, s0:s1] = 0.0
+        if d_bool.any():
+            ev_i = envs_g[g_i]
+            ei = ev_i.episode_info()
+            er = ev_i.episode_resources()
+            idx = np.flatnonzero(d_bool)
+            gidx = idx + s0
+            oc_d = oc[idx]
+            if is_eg:
+                eg = ev_i.episode_goals()[idx]
+                tr = H.terminal_reward_goals(oc_d, ei["hp_end_abs"][idx], ei["max_hp_end"][idx], er[idx], eg,
+                                             cur_goals["hp_knots"][gidx], cur_goals["global_w"][gidx],
+                                             cur_goals["pot_keep"][gidx], cur_goals["relic_goals"][gidx])
+                rew[idx] = tr
+                wl = (oc_d == 1) | (oc_d == -1)
+                if wl.any():
+                    wli_l = idx[wl]
+                    wli_g = gidx[wl]
+                    won = oc_d[wl] == 1
+                    b_cls[t_i, wli_g] = H.end_class(won, ei["hp_end_abs"][wli_l]).astype(np.int16)
+                    g_res = er[wli_l][:, H.GLOBAL_RES_IDX]
+                    b_res[t_i, wli_g] = np.where(won[:, None], g_res / g_scale, 0.0)
+                surv = (oc_d == 1) | (oc_d == 5)
+                if surv.any():
+                    si_g = gidx[surv]
+                    egs = eg[surv]
+                    b_pk_mask[t_i, si_g] = _unpack_mask(egs[:, 0], POT_K)
+                    b_pk_tgt[t_i, si_g] = _unpack_mask(egs[:, 1], POT_K)
+                    re_ = egs[:, 2:]
+                    own = re_ >= 0
+                    b_sr_mask[t_i, si_g] = own.astype(np.float32)
+                    b_sr_tgt[t_i, si_g] = (own & (np.abs(re_ - cur_goals["relic_goals"][si_g, :, 0]) < 0.5)).astype(np.float32)
+                fresh = H.sample_goals(rng, len(idx), sts2.SETUP_RELICS, max_potions=POT_K, mode=a.price_mode)
+                for k in cur_goals:
+                    cur_goals[k][gidx] = fresh[k]
+            else:
+                tr = H.terminal_reward(oc_d, ei["hp_end_abs"][idx], ei["max_hp_end"][idx], er[idx], cur_price[gidx])
+                rew[idx] = tr
+                wl = (oc_d == 1) | (oc_d == -1)
+                if wl.any():
+                    wli_l = idx[wl]
+                    wli_g = gidx[wl]
+                    won = oc_d[wl] == 1
+                    b_cls[t_i, wli_g] = H.end_class(won, ei["hp_end_abs"][wli_l]).astype(np.int16)
+                    b_res[t_i, wli_g] = np.where(won[:, None], er[wli_l] / res_scale, 0.0)
+                cur_price[gidx] = H.sample_prices(rng, len(idx), mode=a.price_mode)
+            for k_i, o_k in enumerate(oc_d):
+                if o_k in (1, -1, 5):
+                    ep_wins.append(1.0 if o_k == 1 else 0.0)
+                    ep_vals.append(float(tr[k_i]))
+                    ep_lens.append(int(ei["length"][idx[k_i]]))
+        b_rew[t_i, s0:s1] = rew
 
     t_start = time.time()
     total_steps = 0
@@ -293,112 +391,85 @@ def train(a):
         for pg in opt.param_groups:
             pg["lr"] = lr_now
 
-        # 1. Collect T steps across N envs
+        # 1. Collect T steps across N envs (groups=2 overlaps Rust VecEnv.step with GPU forward!)
         net.eval()
+        pending_fut = None
+        pending_meta = None
         for t in range(T):
-            b_obs[t] = obs
-            b_mask[t] = mask
-            if is_eg:
-                b_hp_knots[t] = cur_goals["hp_knots"]
-                b_global_w[t] = cur_goals["global_w"]
-                b_pot_keep[t] = cur_goals["pot_keep"]
-                b_relic_goals[t] = cur_goals["relic_goals"]
-            else:
-                b_price[t] = cur_price
-            with torch.no_grad():
-                ot = torch.from_numpy(obs).to(DEV, non_blocking=True)
-                mt = torch.from_numpy(mask).to(DEV, non_blocking=True)
-                shp = _host_shape_kwargs(obs, DEV)
-                with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                    if is_eg:
-                        gt = _goals_to_dev(cur_goals, dev=DEV)
-                        lg, val = fwd_net(ot, mt, goals=gt, value=True, **shp)
-                    elif is_tx:
-                        pt = torch.from_numpy(cur_price).to(DEV, non_blocking=True)
-                        lg, val, _ol, _rn = fwd_net(ot, mt, price=pt, resources=True, **shp)
-                    else:
-                        lg, val = fwd_net(ot, mt, policy=True, value=True, **shp)
-                lp = _masked_log_probs(lg, mt)
-                act = torch.multinomial(lp.exp(), 1).squeeze(1)
-                logp = lp.gather(1, act.unsqueeze(1)).squeeze(1)
-            act_np = act.cpu().numpy()
-            b_act[t] = act_np
-            b_logp[t] = logp.cpu().numpy()
-            b_val[t] = val.float().cpu().numpy()
-
-            obs, mask, _r, done, info = env.step(act_np.astype(np.int32))
-            d_bool = done > 0
-            b_done[t] = d_bool.astype(np.float32)
-            oc = info["outcome"]
-            rew = np.zeros(N, np.float32)
-            b_cls[t] = -1
-            b_res[t] = 0.0
-            if is_eg:
-                b_pk_mask[t] = 0.0
-                b_pk_tgt[t] = 0.0
-                b_sr_mask[t] = 0.0
-                b_sr_tgt[t] = 0.0
-            if d_bool.any():
-                ei = env.episode_info()
-                er = env.episode_resources()
-                idx = np.flatnonzero(d_bool)
-                oc_d = oc[idx]
+            for g_i in range(n_groups):
+                s0, s1 = g_i * ng, (g_i + 1) * ng
+                if pending_fut is not None and pending_meta[0] == g_i:
+                    _finish_step(pending_meta[0], pending_meta[1], pending_fut.result())
+                    pending_fut = None
+                ob_g = obs_g[g_i]
+                mk_g = mask_g[g_i]
+                e_r, l_r, dec_r = _host_row_meta(ob_g)
+                b_e_max[t, s0:s1] = e_r
+                b_l_max[t, s0:s1] = l_r
+                b_dec_row[t, s0:s1] = dec_r
+                b_choice[t, s0:s1] = (mk_g.sum(1) > 1).astype(np.float32)
                 if is_eg:
-                    eg = env.episode_goals()[idx]
-                    tr = H.terminal_reward_goals(oc_d, ei["hp_end_abs"][idx], ei["max_hp_end"][idx], er[idx], eg,
-                                                 cur_goals["hp_knots"][idx], cur_goals["global_w"][idx],
-                                                 cur_goals["pot_keep"][idx], cur_goals["relic_goals"][idx])
-                    rew[idx] = tr
-                    wl = (oc_d == 1) | (oc_d == -1)
-                    if wl.any():
-                        wli = idx[wl]
-                        won = oc_d[wl] == 1
-                        b_cls[t, wli] = H.end_class(won, ei["hp_end_abs"][wli]).astype(np.int16)
-                        g_res = er[wli][:, H.GLOBAL_RES_IDX]
-                        b_res[t, wli] = np.where(won[:, None], g_res / g_scale, 0.0)
-                    # Conditional-on-survival targets for per-slot potion keep & setup relic hit
-                    surv = (oc_d == 1) | (oc_d == 5)
-                    if surv.any():
-                        si = idx[surv]
-                        egs = eg[surv]
-                        b_pk_mask[t, si] = _unpack_mask(egs[:, 0], POT_K)
-                        b_pk_tgt[t, si] = _unpack_mask(egs[:, 1], POT_K)
-                        re_ = egs[:, 2:]
-                        own = re_ >= 0
-                        b_sr_mask[t, si] = own.astype(np.float32)
-                        b_sr_tgt[t, si] = (own & (np.abs(re_ - cur_goals["relic_goals"][si, :, 0]) < 0.5)).astype(np.float32)
-                    fresh = H.sample_goals(rng, len(idx), sts2.SETUP_RELICS, max_potions=POT_K, mode=a.price_mode)
-                    for k in cur_goals:
-                        cur_goals[k][idx] = fresh[k]
+                    b_hp_knots[t, s0:s1] = cur_goals["hp_knots"][s0:s1]
+                    b_global_w[t, s0:s1] = cur_goals["global_w"][s0:s1]
+                    b_pot_keep[t, s0:s1] = cur_goals["pot_keep"][s0:s1]
+                    b_relic_goals[t, s0:s1] = cur_goals["relic_goals"][s0:s1]
                 else:
-                    tr = H.terminal_reward(oc_d, ei["hp_end_abs"][idx], ei["max_hp_end"][idx], er[idx], cur_price[idx])
-                    rew[idx] = tr
-                    wl = (oc_d == 1) | (oc_d == -1)
-                    if wl.any():
-                        wli = idx[wl]
-                        won = oc_d[wl] == 1
-                        b_cls[t, wli] = H.end_class(won, ei["hp_end_abs"][wli]).astype(np.int16)
-                        b_res[t, wli] = np.where(won[:, None], er[wli] / res_scale, 0.0)
-                    cur_price[idx] = H.sample_prices(rng, len(idx), mode=a.price_mode)
-                for k_i, o_k in enumerate(oc_d):
-                    if o_k in (1, -1, 5):
-                        ep_wins.append(1.0 if o_k == 1 else 0.0)
-                        ep_vals.append(float(tr[k_i]))
-                        ep_lens.append(int(ei["length"][idx[k_i]]))
-            b_rew[t] = rew
+                    b_price[t, s0:s1] = cur_price[s0:s1]
+
+                d_rows = np.flatnonzero(dec_r)
+                shp = dict(E=int(e_r.max()), L=min(64, max(1, int(l_r.max()))),
+                           **(dict(has_dec=False) if len(d_rows) == 0 else dict(rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))))
+                with torch.no_grad():
+                    g_obs_3d[t, s0:s1].copy_(torch.from_numpy(ob_g), non_blocking=True)
+                    g_mask_3d[t, s0:s1].copy_(torch.from_numpy(mk_g), non_blocking=True)
+                    ot = g_obs_3d[t, s0:s1]
+                    mt = g_mask_3d[t, s0:s1]
+                    with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+                        if is_eg:
+                            gt = {k: torch.from_numpy(v[s0:s1]).to(DEV, non_blocking=True) for k, v in cur_goals.items()}
+                            lg, val = fwd_net(ot, mt, goals=gt, value=True, **shp)
+                        elif is_tx:
+                            pt = torch.from_numpy(cur_price[s0:s1]).to(DEV, non_blocking=True)
+                            lg, val, _ol, _rn = fwd_net(ot, mt, price=pt, resources=True, **shp)
+                        else:
+                            lg, val = fwd_net(ot, mt, policy=True, value=True, **shp)
+                    lp = _masked_log_probs(lg, mt)
+                    act = torch.multinomial(lp.exp(), 1).squeeze(1)
+                    logp = lp.gather(1, act.unsqueeze(1)).squeeze(1)
+                    pack_np = torch.stack([act.float(), logp, val.float()], dim=0).cpu().numpy()
+                act_np = pack_np[0].astype(np.int32)
+                b_act[t, s0:s1] = act_np
+                b_logp[t, s0:s1] = pack_np[1]
+                b_val[t, s0:s1] = pack_np[2]
+
+                if step_pool is not None:
+                    if pending_fut is not None:
+                        _finish_step(pending_meta[0], pending_meta[1], pending_fut.result())
+                    pending_fut = step_pool.submit(envs_g[g_i].step, act_np)
+                    pending_meta = (g_i, t)
+                else:
+                    _finish_step(g_i, t, envs_g[g_i].step(act_np))
+        if pending_fut is not None:
+            _finish_step(pending_meta[0], pending_meta[1], pending_fut.result())
+            pending_fut = None
 
         # Bootstrap value for final state
+        last_val = np.empty(N, np.float32)
         with torch.no_grad():
-            ot = torch.from_numpy(obs).to(DEV, non_blocking=True)
-            shp = _host_shape_kwargs(obs, DEV)
-            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                if is_eg:
-                    last_val = fwd_net(ot, None, policy=False, value=True, goals=_goals_to_dev(cur_goals, dev=DEV), **shp)[1].float().cpu().numpy()
-                elif is_tx:
-                    pt = torch.from_numpy(cur_price).to(DEV, non_blocking=True)
-                    last_val = fwd_net(ot, None, policy=False, value=True, price=pt, **shp)[1].float().cpu().numpy()
-                else:
-                    last_val = fwd_net(ot, None, policy=False, value=True, **shp)[1].float().cpu().numpy()
+            for g_i in range(n_groups):
+                s0, s1 = g_i * ng, (g_i + 1) * ng
+                ob_g = obs_g[g_i]
+                ot = torch.from_numpy(ob_g).to(DEV, non_blocking=True)
+                shp = _host_shape_kwargs(ob_g, DEV)
+                with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+                    if is_eg:
+                        gt = {k: torch.from_numpy(v[s0:s1]).to(DEV, non_blocking=True) for k, v in cur_goals.items()}
+                        last_val[s0:s1] = fwd_net(ot, None, policy=False, value=True, goals=gt, **shp)[1].float().cpu().numpy()
+                    elif is_tx:
+                        pt = torch.from_numpy(cur_price[s0:s1]).to(DEV, non_blocking=True)
+                        last_val[s0:s1] = fwd_net(ot, None, policy=False, value=True, price=pt, **shp)[1].float().cpu().numpy()
+                    else:
+                        last_val[s0:s1] = fwd_net(ot, None, policy=False, value=True, **shp)[1].float().cpu().numpy()
 
         # 2. GAE advantages and backwards propagation of completed-episode targets
         adv = np.empty((T, N), np.float32)
@@ -436,17 +507,20 @@ def train(a):
                 ep_sr_m[t], ep_sr_t[t] = c_srm, c_srt
         ret = adv + b_val
 
-        # Flatten (T * N)
+        # Flatten (T * N) — g_obs & g_mask are ALREADY resident on GPU from rollout (zero duplicate 670 MB copy!)
         B_tot = T * N
-        f_obs = b_obs.reshape(B_tot, sts2.OBS_SIZE)
-        f_mask = b_mask.reshape(B_tot, sts2.ACTIONS)
+        g_obs = g_obs_3d.view(B_tot, sts2.OBS_SIZE)
+        g_mask = g_mask_3d.view(B_tot, sts2.ACTIONS)
+        e_row_max = b_e_max.reshape(B_tot)
+        l_row_max = b_l_max.reshape(B_tot)
+        dec_row = b_dec_row.reshape(B_tot)
         f_act = b_act.reshape(B_tot)
         f_logp = b_logp.reshape(B_tot)
         f_adv = adv.reshape(B_tot)
         f_ret = ret.reshape(B_tot)
         f_cls = ep_cls.reshape(B_tot)
         f_res = ep_res.reshape(B_tot, -1)
-        f_choice = (f_mask.sum(1) > 1).astype(np.float32)
+        f_choice = b_choice.reshape(B_tot)
         if is_eg:
             f_goals = dict(
                 hp_knots=b_hp_knots.reshape(B_tot, H.HP_KNOTS),
@@ -459,14 +533,6 @@ def train(a):
         else:
             f_price = b_price.reshape(B_tot, H.PRICE_DIM)
 
-        # Precompute per-row E and dec flags on CPU once per update, then move rollout buffers to GPU ONCE
-        # (eliminates ~10 GB/upd of unpinned random-index PCIe copies across 3 PPO epochs!)
-        occ_all = f_obs[:, ENEMY_OFF:ENEMY_OFF + ENEMY_MAX * ENEMY_STRIDE:ENEMY_STRIDE] > 0.5
-        e_row_max = np.where(occ_all.any(1), ENEMY_MAX - np.argmax(occ_all[:, ::-1], axis=1), 1).astype(np.int32)
-        dec_row = f_obs[:, DEC_COL] > 0.5
-
-        g_obs = torch.from_numpy(f_obs).to(DEV, non_blocking=True)
-        g_mask = torch.from_numpy(f_mask).to(DEV, non_blocking=True)
         g_act = torch.from_numpy(f_act).to(DEV, non_blocking=True)
         g_logp = torch.from_numpy(f_logp).to(DEV, non_blocking=True)
         g_adv = torch.from_numpy(f_adv).to(DEV, non_blocking=True)
@@ -496,8 +562,9 @@ def train(a):
                 ib = perm[s0:s1]
                 ibt = perm_t[s0:s1]
                 E_mb = int(e_row_max[ib].max())
+                L_mb = min(64, max(1, int(l_row_max[ib].max())))
                 d_rows = np.flatnonzero(dec_row[ib])
-                shp = dict(E=E_mb, L=64, has_dec=False) if len(d_rows) == 0 else dict(E=E_mb, L=64, rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))
+                shp = dict(E=E_mb, L=L_mb, has_dec=False) if len(d_rows) == 0 else dict(E=E_mb, L=L_mb, rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))
                 ot = g_obs[ibt]
                 mt = g_mask[ibt]
                 at = g_act[ibt]
@@ -612,6 +679,8 @@ def train(a):
                 stem, ext = os.path.splitext(a.out)
                 save_ckpt(f"{stem}_ema{ext}", ema_net, net_args, total_steps, extra=vars(a))
 
+    if step_pool is not None:
+        step_pool.shutdown(wait=True)
     print(f"done in {(time.time() - t_start) / 60:.1f} min -> {a.out}", flush=True)
 
 

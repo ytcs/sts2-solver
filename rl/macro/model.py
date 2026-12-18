@@ -110,36 +110,36 @@ def _fast_log1p(x: int) -> float:
 
 
 def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = None) -> dict[str, np.ndarray]:
-    """Pack a list of MacroRunEnvs (optionally with lightweight counterfactual overrides for shadow pricing) into numpy tensors."""
+    """Pack a list of MacroRunEnvs (optionally with lightweight counterfactual overrides for shadow pricing) into compact numpy tensors."""
     B = len(envs)
-    char_id = np.zeros(B, np.int64)
-    act_id = np.zeros(B, np.int64)
+    char_id = np.zeros(B, np.uint8)
+    act_id = np.zeros(B, np.uint8)
     glob = np.zeros((B, GLOBAL_DIM), np.float32)
-    boss_id = np.zeros((B, 2), np.int64)
-    rem_elite_id = np.zeros((B, MAX_REM_ELITES), np.int64)
-    elig_events = np.zeros((B, N_EVENTS), np.float32)
-    deck_cid = np.zeros((B, MAX_DECK_UNIQ), np.int64)
-    deck_upg = np.zeros((B, MAX_DECK_UNIQ), np.int64)
-    deck_enc = np.zeros((B, MAX_DECK_UNIQ), np.int64)
+    boss_id = np.zeros((B, 2), np.int16)
+    rem_elite_id = np.zeros((B, MAX_REM_ELITES), np.int16)
+    elig_events = np.zeros((B, N_EVENTS), np.uint8)
+    deck_cid = np.zeros((B, MAX_DECK_UNIQ), np.int16)
+    deck_upg = np.zeros((B, MAX_DECK_UNIQ), np.uint8)
+    deck_enc = np.zeros((B, MAX_DECK_UNIQ), np.uint8)
     deck_cnt = np.zeros((B, MAX_DECK_UNIQ), np.float32)
     deck_grow = np.zeros((B, MAX_DECK_UNIQ), np.float32)
-    rel_id = np.zeros((B, MAX_RELIC_TOK), np.int64)
+    rel_id = np.zeros((B, MAX_RELIC_TOK), np.int16)
     rel_val = np.zeros((B, MAX_RELIC_TOK), np.float32)
-    pot_id = np.zeros((B, MAX_POTIONS), np.int64)
-    map_room = np.zeros((B, MAX_MAP_ROWS, MAP_COLS), np.int64)
+    pot_id = np.zeros((B, MAX_POTIONS), np.int16)
+    map_room = np.zeros((B, MAX_MAP_ROWS, MAP_COLS), np.uint8)
     map_edges = np.zeros((B, MAX_MAP_ROWS, MAP_COLS, 3), np.bool_)
-    map_cur = np.zeros((B, 2), np.int64)
-    map_tok_rc = np.zeros((B, MAX_MAP_TOK, 2), np.int64)
+    map_cur = np.zeros((B, 2), np.uint8)
+    map_tok_rc = np.zeros((B, MAX_MAP_TOK, 2), np.uint8)
     map_tok_mask = np.zeros((B, MAX_MAP_TOK), np.bool_)
-    opt_kind = np.zeros((B, MAX_OPTIONS), np.int64)
-    opt_cid = np.zeros((B, MAX_OPTIONS), np.int64)
-    opt_upg = np.zeros((B, MAX_OPTIONS), np.int64)
-    opt_rid = np.zeros((B, MAX_OPTIONS), np.int64)
-    opt_pid = np.zeros((B, MAX_OPTIONS), np.int64)
-    opt_eid = np.zeros((B, MAX_OPTIONS), np.int64)
+    opt_kind = np.zeros((B, MAX_OPTIONS), np.uint8)
+    opt_cid = np.zeros((B, MAX_OPTIONS), np.int16)
+    opt_upg = np.zeros((B, MAX_OPTIONS), np.uint8)
+    opt_rid = np.zeros((B, MAX_OPTIONS), np.int16)
+    opt_pid = np.zeros((B, MAX_OPTIONS), np.int16)
+    opt_eid = np.zeros((B, MAX_OPTIONS), np.int16)
     opt_nums = np.zeros((B, MAX_OPTIONS, 6), np.float32)
     opt_mask = np.zeros((B, MAX_OPTIONS), np.bool_)
-    opt_map_rc = np.zeros((B, MAX_OPTIONS, 2), np.int64)
+    opt_map_rc = np.zeros((B, MAX_OPTIONS, 2), np.uint8)
     opt_is_map = np.zeros((B, MAX_OPTIONS), np.bool_)
 
     scr_denom = max(1, len(SCREENS) - 1)
@@ -207,9 +207,9 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
                 _, d_c, d_u, d_e, d_n, d_g = dc
             else:
                 cnt = Counter(deck_sig)
-                d_c = np.zeros(MAX_DECK_UNIQ, np.int64)
-                d_u = np.zeros(MAX_DECK_UNIQ, np.int64)
-                d_e = np.zeros(MAX_DECK_UNIQ, np.int64)
+                d_c = np.zeros(MAX_DECK_UNIQ, np.int16)
+                d_u = np.zeros(MAX_DECK_UNIQ, np.uint8)
+                d_e = np.zeros(MAX_DECK_UNIQ, np.uint8)
                 d_n = np.zeros(MAX_DECK_UNIQ, np.float32)
                 d_g = np.zeros(MAX_DECK_UNIQ, np.float32)
                 for j, ((cid, up, en, gr), k) in enumerate(cnt.items()):
@@ -439,10 +439,12 @@ class MapDAGEncoder(nn.Module):
                 ctx: torch.Tensor | None = None) -> torch.Tensor:
         # map_room: (B, 16, 7), map_edges: (B, 16, 7, 3), map_cur: (B, 2), ctx: (B, d) -> returns (B, 16, 7, d)
         # Relative distance from current row so embeddings generalize across floors
-        rel_r = (self._rows_idx[None, :] - map_cur[:, 0:1]).clamp(0, MAX_MAP_ROWS - 1)  # (B, 16)
+        map_room_l = map_room.long()
+        map_cur_l = map_cur.long()
+        rel_r = (self._rows_idx[None, :] - map_cur_l[:, 0:1]).clamp(0, MAX_MAP_ROWS - 1)  # (B, 16)
         act = (map_room > 0)
         act_f = act.float().unsqueeze(-1)
-        room_h = self.room_emb(map_room)
+        room_h = self.room_emb(map_room_l)
         if self.map_ctx and ctx is not None:
             scale = 1.0 + 0.5 * torch.tanh(self.ctx_gate(ctx))[:, None, None, :]
             shift = self.ctx_proj(ctx)[:, None, None, :]
@@ -619,36 +621,38 @@ class MacroNet(nn.Module):
         tw = self.tok_type.weight
         b_idx = torch.arange(B, device=dev)
 
-        char_a = self.char_emb(batch["char_id"])
-        act_a = self.act_emb(batch["act_id"])
+        char_a = self.char_emb(batch["char_id"].long())
+        act_a = self.act_emb(batch["act_id"].long())
 
-        b_p = batch["boss_id"] > 0
-        b_t = self.boss_enc(self.boss_emb(batch["boss_id"])) + tw[1]
+        boss_l = batch["boss_id"].long()
+        b_p = boss_l > 0
+        b_t = self.boss_enc(self.boss_emb(boss_l)) + tw[1]
 
-        el_p = batch["rem_elite_id"] > 0
-        el_t = self.boss_enc(self.boss_emb(batch["rem_elite_id"])) + tw[2]
+        rem_el_l = batch["rem_elite_id"].long()
+        el_p = rem_el_l > 0
+        el_t = self.boss_enc(self.boss_emb(rem_el_l)) + tw[2]
 
         if trim is not None:
             md, mr, mm = trim
-            deck_cid = batch["deck_cid"][:, :md]
-            deck_upg = batch["deck_upg"][:, :md]
-            deck_enc = batch["deck_enc"][:, :md]
+            deck_cid = batch["deck_cid"][:, :md].long()
+            deck_upg = batch["deck_upg"][:, :md].long()
+            deck_enc = batch["deck_enc"][:, :md].long()
             deck_cnt = batch["deck_cnt"][:, :md]
             deck_grow = batch["deck_grow"][:, :md]
-            rel_id = batch["rel_id"][:, :mr]
+            rel_id = batch["rel_id"][:, :mr].long()
             rel_val = batch["rel_val"][:, :mr]
             m_p = batch["map_tok_mask"][:, :mm]
-            mrc = batch["map_tok_rc"][:, :mm]
+            mrc = batch["map_tok_rc"][:, :mm].long()
         else:
-            deck_cid = batch["deck_cid"]
-            deck_upg = batch["deck_upg"]
-            deck_enc = batch["deck_enc"]
+            deck_cid = batch["deck_cid"].long()
+            deck_upg = batch["deck_upg"].long()
+            deck_enc = batch["deck_enc"].long()
             deck_cnt = batch["deck_cnt"]
             deck_grow = batch["deck_grow"]
-            rel_id = batch["rel_id"]
+            rel_id = batch["rel_id"].long()
             rel_val = batch["rel_val"]
             m_p = batch["map_tok_mask"]
-            mrc = batch["map_tok_rc"]
+            mrc = batch["map_tok_rc"].long()
 
         d_p = deck_cid > 0
         d_parts = [
@@ -668,12 +672,14 @@ class MacroNet(nn.Module):
             r_parts.append(self.rel_feats[rel_id])
         r_t = self.rel_enc(torch.cat(r_parts, -1)) + tw[4]
 
-        p_p = batch["pot_id"] > 0
-        p_t = self.pot_enc(self.pot_emb(batch["pot_id"])) + tw[5]
+        pot_l = batch["pot_id"].long()
+        p_p = pot_l > 0
+        p_t = self.pot_enc(self.pot_emb(pot_l)) + tw[5]
 
-        ev_t = (self.elig_ev_enc(batch["elig_events"]) + tw[7]).unsqueeze(1)
+        ev_t = (self.elig_ev_enc(batch["elig_events"].to(batch["glob"].dtype)) + tw[7]).unsqueeze(1)
         ev_p = torch.ones(B, 1, dtype=torch.bool, device=dev)
         ones_b1 = torch.ones(B, 1, dtype=torch.bool, device=dev)
+        map_cur_l = batch["map_cur"].long()
 
         if self.map_ctx:
             d_m = (d_t * d_p.float().unsqueeze(-1)).sum(1) / d_p.float().sum(1, keepdim=True).clamp(min=1.0)
@@ -708,25 +714,27 @@ class MacroNet(nn.Module):
                 h_map_opt = _run_map(g_opt)
                 h_map_st = h_map_opt
 
-            h_cur_opt = h_map_opt[b_idx, batch["map_cur"][:, 0], batch["map_cur"][:, 1]]
+            h_cur_opt = h_map_opt[b_idx, map_cur_l[:, 0], map_cur_l[:, 1]]
             g_t_opt = (g_opt + h_cur_opt + tw[0]).unsqueeze(1)
             m_t_opt = h_map_opt[b_idx.unsqueeze(1), mrc[..., 0], mrc[..., 1]] + tw[6]
 
             o_p = batch["opt_mask"]
-            orc = batch["opt_map_rc"]
+            orc = batch["opt_map_rc"].long()
             o_map = h_map_opt[b_idx.unsqueeze(1), orc[..., 0], orc[..., 1]] * batch["opt_is_map"].float().unsqueeze(-1)
+            opt_cid_l = batch["opt_cid"].long()
+            opt_rid_l = batch["opt_rid"].long()
             o_parts = [
-                self.opt_kind_emb(batch["opt_kind"]),
-                self.card_emb(batch["opt_cid"]),
-                self.upg_emb(batch["opt_upg"]),
-                self.rel_emb(batch["opt_rid"]),
-                self.pot_emb(batch["opt_pid"]),
-                self.event_emb(batch["opt_eid"]),
+                self.opt_kind_emb(batch["opt_kind"].long()),
+                self.card_emb(opt_cid_l),
+                self.upg_emb(batch["opt_upg"].long()),
+                self.rel_emb(opt_rid_l),
+                self.pot_emb(batch["opt_pid"].long()),
+                self.event_emb(batch["opt_eid"].long()),
                 batch["opt_nums"],
             ]
             if self.static_feats:
-                o_parts.append(self.card_feats[batch["opt_cid"]])
-                o_parts.append(self.rel_feats[batch["opt_rid"]])
+                o_parts.append(self.card_feats[opt_cid_l])
+                o_parts.append(self.rel_feats[opt_rid_l])
             o_t = self.opt_enc(torch.cat(o_parts, -1)) + o_map + tw[8]
 
             # Compact permutation-invariant entity packing: mean active entities ~50 (p99.9 < 118) vs 167 padded!
@@ -748,7 +756,7 @@ class MacroNet(nn.Module):
             logits = self.opt_head(torch.cat([o_o, g_o.unsqueeze(1).expand(-1, MAX_OPTIONS, -1)], -1)).squeeze(-1)
             logits = logits.masked_fill(~o_p, -1e9)
 
-            h_cur_st = h_map_st[b_idx, batch["map_cur"][:, 0], batch["map_cur"][:, 1]]
+            h_cur_st = h_map_st[b_idx, map_cur_l[:, 0], map_cur_l[:, 1]]
             g_t_st = (g_st + h_cur_st + tw[0]).unsqueeze(1)
             if not self.map_ctx:
                 ent_st = ent_opt
@@ -769,7 +777,7 @@ class MacroNet(nn.Module):
             g_in[:, 13] = 0.0  # screen-invariant state value V_macro(state)
         g_base = self.glob_enc(torch.cat([g_in, char_a, act_a], -1))
         h_map = _run_map(g_base)
-        h_cur = h_map[b_idx, batch["map_cur"][:, 0], batch["map_cur"][:, 1]]  # (B, d)
+        h_cur = h_map[b_idx, map_cur_l[:, 0], map_cur_l[:, 1]]  # (B, d)
         g_t = (g_base + h_cur + tw[0]).unsqueeze(1)
         m_t = h_map[b_idx.unsqueeze(1), mrc[..., 0], mrc[..., 1]] + tw[6]
 
@@ -786,20 +794,22 @@ class MacroNet(nn.Module):
             o_p = None
         else:
             o_p = batch["opt_mask"]
-            orc = batch["opt_map_rc"]
+            orc = batch["opt_map_rc"].long()
             o_map = h_map[b_idx.unsqueeze(1), orc[..., 0], orc[..., 1]] * batch["opt_is_map"].float().unsqueeze(-1)
+            opt_cid_l = batch["opt_cid"].long()
+            opt_rid_l = batch["opt_rid"].long()
             o_parts = [
-                self.opt_kind_emb(batch["opt_kind"]),
-                self.card_emb(batch["opt_cid"]),
-                self.upg_emb(batch["opt_upg"]),
-                self.rel_emb(batch["opt_rid"]),
-                self.pot_emb(batch["opt_pid"]),
-                self.event_emb(batch["opt_eid"]),
+                self.opt_kind_emb(batch["opt_kind"].long()),
+                self.card_emb(opt_cid_l),
+                self.upg_emb(batch["opt_upg"].long()),
+                self.rel_emb(opt_rid_l),
+                self.pot_emb(batch["opt_pid"].long()),
+                self.event_emb(batch["opt_eid"].long()),
                 batch["opt_nums"],
             ]
             if self.static_feats:
-                o_parts.append(self.card_feats[batch["opt_cid"]])
-                o_parts.append(self.rel_feats[batch["opt_rid"]])
+                o_parts.append(self.card_feats[opt_cid_l])
+                o_parts.append(self.rel_feats[opt_rid_l])
             o_t = self.opt_enc(torch.cat(o_parts, -1)) + o_map + tw[8]
             x = torch.cat([g_t, ent, o_t], 1)
             valid = torch.cat([ones_b1, ent_p, o_p], 1)
@@ -838,10 +848,12 @@ def pad_batch_np(b_np: dict[str, np.ndarray], target_b: int) -> dict[str, np.nda
 
 
 class StaticMacroRunner:
-    """Static-shape (`dynamic=False`) torch.compile wrapper for MacroNet.
+    """Static-shape (`dynamic=False`) torch.compile + CUDA-graph slab wrapper for MacroNet.
 
     Avoids PyTorch Inductor's 9.5-min SymPy `dynamic=True` stall on `MapDAGEncoder`'s 15-row loop
     by compiling at most 2 static `(md, mr, mm)` trim buckets per fixed batch size (`train_b`, `pol_b`, `state_b`).
+    For `eval_policy_slab`, copies the entire pinned contiguous group slab in ONE `cudaMemcpyAsync` and replays
+    a captured CUDA graph (zero Python launch overhead, reads live weights in-place!).
     """
 
     def __init__(self, net: MacroNet, compile_cuda: bool = True, train_b: int = 1024, pol_b: int = 256, state_b: int = 1024):
@@ -853,7 +865,9 @@ class StaticMacroRunner:
         self._train_fns: dict[tuple[int, int, int], Any] = {}
         self._train_pol_fns: dict[tuple[int, int, int], Any] = {}
         self._pol_fns: dict[tuple[int, int, int], Any] = {}
+        self._pol_slab_graphs: dict[tuple[int, tuple[int, int, int], bool], Any] = {}
         self._state_fns: dict[tuple[int, int, int], Any] = {}
+        self._gpool = torch.cuda.graph_pool_handle() if self.enabled else None
 
     def train_both(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int]):
         if not self.enabled or bt["glob"].shape[0] != self.train_b:
@@ -875,18 +889,59 @@ class StaticMacroRunner:
             self._train_pol_fns[bk] = fn
         return fn(bt)
 
-    def eval_policy(self, b_np: dict[str, np.ndarray], dev=DEV, amp: bool = True):
+    @staticmethod
+    def _unpack_slab_gpu(slab_gpu: torch.Tensor, spec: list[tuple[str, tuple[int, ...], torch.dtype, int, int]]) -> dict[str, torch.Tensor]:
+        return {k: slab_gpu[off:off + nb].view(dt).reshape(shape) for k, shape, dt, off, nb in spec}
+
+    def eval_policy_slab(self, host_slab_t: torch.Tensor, spec: list[tuple[str, tuple[int, ...], torch.dtype, int, int]],
+                         trim: tuple[int, int, int], dev=DEV, amp: bool = True):
+        """Copy contiguous host byte slab in 1 single H2D DMA + replay CUDA-graphed static compiled `MacroNet`."""
+        n = spec[0][1][0]
+        if not self.enabled:
+            gpu_slab = host_slab_t.to(dev, non_blocking=True)
+            bt = self._unpack_slab_gpu(gpu_slab, spec)
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
+                return self.net(bt, policy=True, trim=trim)
+        bk = snap_trim_bucket(trim)
+        gkey = (n, bk, bool(amp))
+        entry = self._pol_slab_graphs.get(gkey)
+        if entry is None:
+            static_slab = torch.empty_like(host_slab_t, device=dev)
+            static_slab.copy_(host_slab_t, non_blocking=True)
+            static_bt = self._unpack_slab_gpu(static_slab, spec)
+            fn = self._pol_fns.get((n, bk))
+            if fn is None:
+                fn = torch.compile(lambda b, _bk=bk: self.net(b, policy=True, trim=_bk), dynamic=False)
+                self._pol_fns[(n, bk)] = fn
+            st = torch.cuda.Stream()
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st), torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                for _ in range(3):
+                    fn(static_bt)
+            torch.cuda.current_stream().wait_stream(st)
+            cg = torch.cuda.CUDAGraph()
+            with torch.no_grad(), torch.cuda.graph(cg, pool=self._gpool), torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                out_lg, out_vl = fn(static_bt)
+            entry = (cg, static_slab, out_lg, out_vl)
+            self._pol_slab_graphs[gkey] = entry
+        cg, static_slab, out_lg, out_vl = entry
+        static_slab.copy_(host_slab_t, non_blocking=True)
+        cg.replay()
+        return out_lg, out_vl
+
+    def eval_policy(self, b_np: dict[str, np.ndarray], dev=DEV, amp: bool = True, trim: tuple[int, int, int] | None = None):
         n = b_np["glob"].shape[0]
-        trim = batch_trim_lens(b_np)
+        if trim is None:
+            trim = batch_trim_lens(b_np)
         if not self.enabled or n > self.pol_b:
             bt = to_device(b_np, dev=dev)
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
                 return self.net(bt, policy=True, trim=trim)
         bk = snap_trim_bucket(trim)
-        fn = self._pol_fns.get(bk)
+        fn = self._pol_fns.get((self.pol_b, bk))
         if fn is None:
             fn = torch.compile(lambda b, _bk=bk: self.net(b, policy=True, trim=_bk), dynamic=False)
-            self._pol_fns[bk] = fn
+            self._pol_fns[(self.pol_b, bk)] = fn
         bt = to_device(b_np if n == self.pol_b else pad_batch_np(b_np, self.pol_b), dev=dev)
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
             lg, vl = fn(bt)
