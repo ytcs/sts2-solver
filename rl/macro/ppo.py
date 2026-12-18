@@ -278,6 +278,12 @@ def train(a):
     if ema_net is not None:
         for p in ema_net.parameters():
             p.requires_grad_(False)
+    ref_net = None
+    if a.ref_ckpt and a.ref_kl_coef > 0.0:
+        ref_net = load_macro(a.ref_ckpt, dev=DEV).eval()
+        for p in ref_net.parameters():
+            p.requires_grad_(False)
+        print(f"Loaded frozen KL reference anchor: {a.ref_ckpt} (coef={a.ref_kl_coef:.4f}, zero_win={a.ref_kl_zero_win:.2f})", flush=True)
     net_params = list(net.parameters())
     ema_params = list(ema_net.parameters()) if ema_net is not None else []
     N, T = a.envs, a.horizon
@@ -845,6 +851,19 @@ def train(a):
             + d_lens + r_lens + (flat_b["pot_id"] > 0).sum(1) + m_lens
         )
 
+        # Precompute frozen reference log-probs ONCE per update (0.15s total, 0ms inside epochs loop)
+        ref_kl_now = a.ref_kl_coef * max(0.0, 1.0 - recent_win / max(a.ref_kl_zero_win, 1e-6)) if (ref_net is not None and a.ref_kl_coef > 0.0) else 0.0
+        ref_lp_gpu = None
+        if ref_net is not None and ref_kl_now > 0.0:
+            chunks_ref = []
+            with torch.no_grad(), torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+                for r0 in range(0, B_tot, 2048):
+                    r1 = min(r0 + 2048, B_tot)
+                    rb = {k: v[r0:r1] for k, v in flat_gpu.items()}
+                    rlg = ref_net(rb)[0]
+                    chunks_ref.append(F.log_softmax(rlg.float(), dim=-1).to(torch.float16))
+            ref_lp_gpu = torch.cat(chunks_ref, dim=0)
+
         net.train()
         st_gpu = torch.zeros(6, device=DEV, dtype=torch.float64)
         nb = 0
@@ -860,6 +879,7 @@ def train(a):
             ep_adv = adv_gpu[perm_t]
             ep_ret = ret_gpu[perm_t]
             ep_ch = ch_gpu[perm_t]
+            ep_ref_lp = ref_lp_gpu[perm_t] if ref_lp_gpu is not None else None
             d_l_ep = d_lens[perm_np]
             r_l_ep = r_lens[perm_np]
             m_l_ep = m_lens[perm_np]
@@ -905,6 +925,9 @@ def train(a):
                     vf_loss = vf_opt
 
                 loss = pg_loss + a.vf_coef * vf_loss - ent_now * ent_loss
+                if ep_ref_lp is not None and ref_kl_now > 0.0:
+                    kl_ref = (lp.exp() * (lp - ep_ref_lp[s0:s1].float()).clamp(-20.0, 20.0)).sum(1)
+                    loss = loss + ref_kl_now * ((kl_ref * ch_t).sum() / ch_sum)
                 if a.z_loss > 0.0:
                     om_f = bt["opt_mask"].float()
                     lg_m = lg.float().masked_fill(~bt["opt_mask"], 0.0)
@@ -1012,6 +1035,9 @@ def main():
     ap.add_argument("--ent-coef", type=float, default=0.015)
     ap.add_argument("--ent-end", type=float, default=0.002)
     ap.add_argument("--z-loss", type=float, default=0.0, help="logit L2 z-loss on legal options to prevent logit blowup / softmax death (e.g. 2e-4)")
+    ap.add_argument("--ref-ckpt", default=None, help="frozen reference checkpoint (e.g. human BC) for annealed KL anchor KL(pi || pi_ref)")
+    ap.add_argument("--ref-kl-coef", type=float, default=0.0, help="weight on KL(pi || pi_ref) anchor (anneals linearly to 0 at --ref-kl-zero-win)")
+    ap.add_argument("--ref-kl-zero-win", type=float, default=0.60, help="recent_win rate at which ref_kl_coef reaches 0.0")
     ap.add_argument("--ema", type=float, default=0.995)
     ap.add_argument("--shuffles", type=int, default=2)
     ap.add_argument("--use-shadow", action="store_true", help="derive entity goals from V_macro shadow prices before each combat")
