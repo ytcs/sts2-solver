@@ -240,9 +240,13 @@ def main():
 
     C, SEC = net.C, net.SEC
     e_off, e_stride, e_max = SEC["enemies"][0], C["ENEMY_F"], C["OBS_MAX_ENEMIES"]
-    # Precompute per-row E & binary masks and move dataset to GPU ONCE (~300-500 MB on 32GB Blackwell -> 3-4x faster!)
+    pile_offs = tuple(SEC[n][0] for n in ("draw", "discard", "exhaust"))
+    # Precompute per-row E, dynamic pile L, & binary masks and move dataset to GPU ONCE (~300-500 MB on 32GB Blackwell)
     occ_all = obs[:, e_off:e_off + e_max * e_stride:e_stride] > 0.5
     e_row_max = np.where(occ_all.any(1), e_max - np.argmax(occ_all[:, ::-1], axis=1), 1).astype(np.int32)
+    l_row_max = np.ones(len(obs), np.int32)
+    for po in pile_offs:
+        l_row_max = np.maximum(l_row_max, (obs[:, po:po + 128:2] > 0).sum(1).astype(np.int32))
     pr_all = ((p_root[:, None] >> bit_shifts) & 1).astype(np.float32)
     pk_all = ((p_kept[:, None] >> bit_shifts) & 1).astype(np.float32)
     win_all = (cls > 0).astype(np.float32)
@@ -271,15 +275,16 @@ def main():
             ib = order[s0:s1]
             ibt = order_t[s0:s1]
             E_b = int(e_row_max[ib].max())
+            L_b = min(64, max(1, int(l_row_max[ib].max())))
             ot = g_obs[ibt]
             ct = g_cls[ibt]
             rt = g_res_t[ibt]
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=a.amp and DEV.type == "cuda"):
                 if is_eg and g_goals is not None:
                     gb = {k: v[ibt] for k, v in g_goals.items()}
-                    ol, rn, pkl, srl, _, _ = net.heads_out_goals(ot, gb, E=E_b, L=64, has_dec=False)
+                    ol, rn, pkl, srl, _, _ = net.heads_out_goals(ot, gb, E=E_b, L=L_b, has_dec=False)
                 else:
-                    ol = net.heads_out(ot, E=E_b, L=64, has_dec=False)
+                    ol = net.heads_out(ot, E=E_b, L=L_b, has_dec=False)
                     rn = pkl = srl = None
             wt = g_rw[ibt]
             loss = (-(hl_gauss(ct) * F.log_softmax(ol.float(), 1)).sum(1) * wt).mean()

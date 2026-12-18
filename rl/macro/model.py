@@ -615,7 +615,7 @@ class MacroNet(nn.Module):
             _copy(self.pot_emb, sd["potion.weight"], keep_pad=True)
 
     def forward(self, batch: dict[str, torch.Tensor], policy: bool = True, state_only: bool = False,
-                both: bool = False, trim: tuple[int, int, int] | None = None):
+                both: bool = False, trim: tuple[int, int, int] | None = None, k_pack: int = 120):
         B = batch["glob"].shape[0]
         dev = batch["glob"].device
         tw = self.tok_type.weight
@@ -737,12 +737,11 @@ class MacroNet(nn.Module):
                 o_parts.append(self.rel_feats[opt_rid_l])
             o_t = self.opt_enc(torch.cat(o_parts, -1)) + o_map + tw[8]
 
-            # Compact permutation-invariant entity packing: mean active entities ~50 (p99.9 < 118) vs 167 padded!
-            # Static K_PACK=120 cuts attention FLOPs ~2x and FFN FLOPs ~1.4x with zero padding-token loss.
+            # Compact permutation-invariant entity packing: static k_pack (96 or 120) cuts attention & FFN FLOPs with zero valid-token loss!
             ent_opt = torch.cat([b_t, el_t, d_t, r_t, p_t, m_t_opt, ev_t], 1)
             ent_p = torch.cat([b_p, el_p, d_p, r_p, p_p, m_p, ev_p], 1)
-            if ent_opt.shape[1] > 120:
-                pk_idx = torch.topk(ent_p.to(torch.uint8), 120, dim=1, sorted=False).indices
+            if ent_opt.shape[1] > k_pack:
+                pk_idx = torch.topk(ent_p.to(torch.uint8), k_pack, dim=1, sorted=False).indices
                 ent_opt = ent_opt.gather(1, pk_idx.unsqueeze(-1).expand(-1, -1, self.d))
                 ent_p_pk = ent_p.gather(1, pk_idx)
             else:
@@ -783,8 +782,8 @@ class MacroNet(nn.Module):
 
         ent = torch.cat([b_t, el_t, d_t, r_t, p_t, m_t, ev_t], 1)
         ent_p = torch.cat([b_p, el_p, d_p, r_p, p_p, m_p, ev_p], 1)
-        if ent.shape[1] > 120:
-            pk_idx = torch.topk(ent_p.to(torch.uint8), 120, dim=1, sorted=False).indices
+        if ent.shape[1] > k_pack:
+            pk_idx = torch.topk(ent_p.to(torch.uint8), k_pack, dim=1, sorted=False).indices
             ent = ent.gather(1, pk_idx.unsqueeze(-1).expand(-1, -1, self.d))
             ent_p = ent_p.gather(1, pk_idx)
 
@@ -869,24 +868,28 @@ class StaticMacroRunner:
         self._state_fns: dict[tuple[int, int, int], Any] = {}
         self._gpool = torch.cuda.graph_pool_handle() if self.enabled else None
 
-    def train_both(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int]):
+    def train_both(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 120):
+        kp = 96 if max_ent <= 96 else 120
         if not self.enabled or bt["glob"].shape[0] != self.train_b:
-            return self.net(bt, policy=True, both=True, trim=trim)
+            return self.net(bt, policy=True, both=True, trim=trim, k_pack=kp)
         bk = snap_trim_bucket(trim)
-        fn = self._train_fns.get(bk)
+        key = (bk, kp)
+        fn = self._train_fns.get(key)
         if fn is None:
-            fn = torch.compile(lambda b, _bk=bk: self.net(b, policy=True, both=True, trim=_bk), dynamic=False)
-            self._train_fns[bk] = fn
+            fn = torch.compile(lambda b, _bk=bk, _kp=kp: self.net(b, policy=True, both=True, trim=_bk, k_pack=_kp), dynamic=False)
+            self._train_fns[key] = fn
         return fn(bt)
 
-    def train_pol(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int]):
+    def train_pol(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 120):
+        kp = 96 if max_ent <= 96 else 120
         if not self.enabled or bt["glob"].shape[0] != self.train_b:
-            return self.net(bt, policy=True, both=False, trim=trim)
+            return self.net(bt, policy=True, both=False, trim=trim, k_pack=kp)
         bk = snap_trim_bucket(trim)
-        fn = self._train_pol_fns.get(bk)
+        key = (bk, kp)
+        fn = self._train_pol_fns.get(key)
         if fn is None:
-            fn = torch.compile(lambda b, _bk=bk: self.net(b, policy=True, both=False, trim=_bk), dynamic=False)
-            self._train_pol_fns[bk] = fn
+            fn = torch.compile(lambda b, _bk=bk, _kp=kp: self.net(b, policy=True, both=False, trim=_bk, k_pack=_kp), dynamic=False)
+            self._train_pol_fns[key] = fn
         return fn(bt)
 
     @staticmethod

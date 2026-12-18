@@ -691,6 +691,10 @@ def train(a):
         d_lens = (flat_b["deck_cid"] > 0).sum(1)
         r_lens = (flat_b["rel_id"] > 0).sum(1)
         m_lens = flat_b["map_tok_mask"].sum(1)
+        ent_lens = (
+            1 + (flat_b["boss_id"] > 0).sum(1) + (flat_b["rem_elite_id"] > 0).sum(1)
+            + d_lens + r_lens + (flat_b["pot_id"] > 0).sum(1) + m_lens
+        )
 
         net.train()
         st_gpu = torch.zeros(6, device=DEV, dtype=torch.float64)
@@ -710,6 +714,7 @@ def train(a):
             d_l_ep = d_lens[perm_np]
             r_l_ep = r_lens[perm_np]
             m_l_ep = m_lens[perm_np]
+            e_l_ep = ent_lens[perm_np]
             for mb_i, s0 in enumerate(range(0, B_tot, a.mb)):
                 s1 = min(s0 + a.mb, B_tot)
                 mb_trim = (
@@ -717,6 +722,7 @@ def train(a):
                     max(1, int(r_l_ep[s0:s1].max())),
                     max(1, int(m_l_ep[s0:s1].max())),
                 )
+                mb_ent = int(e_l_ep[s0:s1].max())
                 bt = {k: v[s0:s1] for k, v in ep_gpu.items()}
                 at = ep_act[s0:s1]
                 old_lp = ep_logp[s0:s1]
@@ -728,9 +734,9 @@ def train(a):
                 train_st_now = (not a.vl_st_ep0) or (_ep == 0 and (mb_i % vl_st_stride == 0))
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
                     if train_st_now:
-                        lg, vl, vl_state = run_net.train_both(bt, mb_trim)
+                        lg, vl, vl_state = run_net.train_both(bt, mb_trim, max_ent=mb_ent)
                     else:
-                        lg, vl = run_net.train_pol(bt, mb_trim)
+                        lg, vl = run_net.train_pol(bt, mb_trim, max_ent=mb_ent)
                         vl_state = None
 
                 lp = F.log_softmax(lg.float(), dim=-1)

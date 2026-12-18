@@ -101,6 +101,7 @@ def main():
     ap.add_argument("--mb", type=int, default=512)
     ap.add_argument("--lr", type=float, default=1.5e-3)
     ap.add_argument("--real-alpha", type=float, default=0.25, help="blend weight on hard realized outcome alongside 4-shuf soft teacher")
+    ap.add_argument("--cf-aug", type=int, default=400, help="counterfactual Boss deck-perturbation count (-2b, dup_all, +6 junk) distilled from teacher")
     ap.add_argument("--holdout", type=float, default=0.15)
     ap.add_argument("--seed", type=int, default=42)
     a = ap.parse_args()
@@ -149,16 +150,53 @@ def main():
 
     # Compute 4-shuffle soft expectations from calibrated pred_fs teacher
     teacher = load_combat(a.teacher).to(DEV).eval()
-    tb = PredictorBackend(teacher, device=DEV, shuffles=a.shuffles, compile_net=False)
+    tb = PredictorBackend(teacher, device=DEV, shuffles=a.shuffles, compile_net=(DEV.type == "cuda"))
     P_t, PK_t, SR_t, R_t = tb.predict_raw(scens, sub_goals=goals_np, fixed_seed=a.seed, shuffles_override=a.shuffles)
     R_t_norm = (R_t / H.GLOBAL_SCALE[None, :]).astype(np.float32)
     print(f"Teacher ({a.shuffles}-shuf) scored {N:,} fights in {time.time() - t0:.1f}s", flush=True)
 
-    enc = encode_scenarios_lite(scens)
+    # Counterfactual Boss deck-perturbation distillation (-2b, dup_all, +6 junk) so PredLite inherits exact bloat/removal slope!
+    boss_idx = [i for i in range(N) if kind_np[i] == 2 and int(scens[i].get("act", 0)) >= 1]
+    aug_scens, aug_src = [], []
+    if boss_idx and a.cf_aug > 0:
+        pick_b = rng.choice(boss_idx, size=min(a.cf_aug, len(boss_idx)), replace=False)
+        for bi in pick_b:
+            s0 = scens[int(bi)]
+            dk = list(s0.get("deck", []))
+            basics = [j for j, c in enumerate(dk) if (c["id"] if isinstance(c, dict) else str(c)).startswith(("STRIKE_", "DEFEND_"))]
+            if len(basics) >= 2:
+                drop = set(basics[:2])
+                aug_scens.append(dict(s0, deck=[c for j, c in enumerate(dk) if j not in drop]))
+                aug_src.append(int(bi))
+            if len(dk) <= 40:
+                aug_scens.append(dict(s0, deck=dk + dk))
+                aug_src.append(int(bi))
+            ch_s = s0.get("character", "IRONCLAD")
+            junk = [{"id": f"STRIKE_{ch_s}", "upgrade": 0}] * 3 + [{"id": f"DEFEND_{ch_s}", "upgrade": 0}] * 3
+            aug_scens.append(dict(s0, deck=(dk + junk)[:80]))
+            aug_src.append(int(bi))
+    n_aug = len(aug_scens)
+    if n_aug > 0:
+        aug_goals = ({k: v[aug_src] for k, v in goals_np.items()} if goals_np is not None else None)
+        P_a, PK_a, SR_a, R_a = tb.predict_raw(aug_scens, sub_goals=aug_goals, fixed_seed=a.seed + 77, shuffles_override=min(2, a.shuffles))
+        R_a_norm = (R_a / H.GLOBAL_SCALE[None, :]).astype(np.float32)
+        print(f"Teacher scored {n_aug:,} counterfactual Boss perturbations in {time.time() - t0:.1f}s", flush=True)
+
+    enc = encode_scenarios_lite(scens + aug_scens)
     perm = rng.permutation(N)
     nh = max(1, int(N * a.holdout))
     ho_i, tr_i = perm[:nh], perm[nh:]
-    row_w = np.where(kind_np == 2, 2.5, np.where(kind_np == 1, 1.5, 1.0)).astype(np.float32)
+    if n_aug > 0:
+        tr_i = np.concatenate([tr_i, np.arange(N, N + n_aug, dtype=np.int64)])
+        P_t = np.concatenate([P_t, P_a], axis=0)
+        PK_t = np.concatenate([PK_t, PK_a], axis=0)
+        SR_t = np.concatenate([SR_t, SR_a], axis=0)
+        R_t_norm = np.concatenate([R_t_norm, R_a_norm], axis=0)
+        cls_np = np.concatenate([cls_np, np.full(n_aug, -1, np.int64)], axis=0)
+        if goals_np is not None:
+            goals_np = {k: np.concatenate([v, aug_goals[k]], axis=0) for k, v in goals_np.items()}
+    row_w_real = np.where(kind_np == 2, 2.5, np.where(kind_np == 1, 1.5, 1.0)).astype(np.float32)
+    row_w = np.concatenate([row_w_real, np.full(n_aug, 1.5, np.float32)]) if n_aug > 0 else row_w_real
     row_w /= row_w.mean()
 
     t_win_ho = 1.0 - P_t[ho_i, 0]
@@ -213,10 +251,12 @@ def main():
                 ol, rn, pkl, srl = student(bt, goals=gt)
             lp = F.log_softmax(ol.float(), 1)
             wt = g_w[ib]
-            # Blend soft 4-shuffle teacher + hard realized target
+            # Blend soft 4-shuffle teacher + hard realized target (pure teacher soft target on synthetic cf rows cls < 0)
             tgt_soft = g_Pt[ib]
-            tgt_hard = _hl(g_cls[ib])
-            tgt = (1.0 - a.real_alpha) * tgt_soft + a.real_alpha * tgt_hard
+            has_real = (g_cls[ib] >= 0).float().unsqueeze(1)
+            tgt_hard = _hl(g_cls[ib].clamp(min=0))
+            eff_ra = a.real_alpha * has_real
+            tgt = (1.0 - eff_ra) * tgt_soft + eff_ra * tgt_hard
             loss_o = (-(tgt * lp).sum(1) * wt).mean()
             loss_r = F.huber_loss(rn.float(), g_Rt[ib], delta=1.0)
             loss_pk = F.binary_cross_entropy_with_logits(pkl.float(), g_PKt[ib])
