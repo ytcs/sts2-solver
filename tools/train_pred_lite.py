@@ -96,6 +96,10 @@ def main():
     ap.add_argument("--d", type=int, default=256)
     ap.add_argument("--e", type=int, default=48)
     ap.add_argument("--blocks", type=int, default=3)
+    ap.add_argument("--version", type=int, default=1, help="1=DeepSet MLP, 2=+static card/relic metadata + K-query synergy cross-attn")
+    ap.add_argument("--file-weights", type=float, nargs="+", default=None, help="optional per-file loss weights matching --combats")
+    ap.add_argument("--boss-weight", type=float, default=2.5)
+    ap.add_argument("--elite-weight", type=float, default=1.5)
     ap.add_argument("--shuffles", type=int, default=4, help="teacher shuffles for low-variance soft targets")
     ap.add_argument("--epochs", type=int, default=25)
     ap.add_argument("--mb", type=int, default=512)
@@ -111,10 +115,11 @@ def main():
     rng = np.random.default_rng(a.seed)
 
     # Load all scenarios + realized outcomes
-    scens, ocs, hps, kinds = [], [], [], []
+    scens, ocs, hps, kinds, fws = [], [], [], [], []
     goals_parts = {k: [] for k in ("hp_knots", "global_w", "pot_keep", "relic_goals")}
     has_goals = True
-    for p in a.combats:
+    fw_list = a.file_weights if (a.file_weights and len(a.file_weights) == len(a.combats)) else [1.0] * len(a.combats)
+    for p, fw_v in zip(a.combats, fw_list):
         sc = json.load(open(p))
         stem = p[:-5] if p.endswith(".json") else p
         mp = f"{stem}_meta.npz"
@@ -130,6 +135,7 @@ def main():
             hps.append(int(hp[j]))
             enc = s.get("encounter", "")
             kinds.append(2 if "BOSS" in enc else (1 if "ELITE" in enc else 0))
+            fws.append(float(fw_v))
         if all(k in z.files for k in goals_parts):
             for k in goals_parts:
                 goals_parts[k].append(z[k][keep].astype(np.float32))
@@ -195,7 +201,8 @@ def main():
         cls_np = np.concatenate([cls_np, np.full(n_aug, -1, np.int64)], axis=0)
         if goals_np is not None:
             goals_np = {k: np.concatenate([v, aug_goals[k]], axis=0) for k, v in goals_np.items()}
-    row_w_real = np.where(kind_np == 2, 2.5, np.where(kind_np == 1, 1.5, 1.0)).astype(np.float32)
+    fw_np = np.array(fws, np.float32)
+    row_w_real = np.where(kind_np == 2, a.boss_weight, np.where(kind_np == 1, a.elite_weight, 1.0)).astype(np.float32) * fw_np
     row_w = np.concatenate([row_w_real, np.full(n_aug, 1.5, np.float32)]) if n_aug > 0 else row_w_real
     row_w /= row_w.mean()
 
@@ -206,10 +213,10 @@ def main():
     if a.init:
         student = load_pred_lite(a.init, dev=DEV).train()
     else:
-        student = PredLiteNet(d=a.d, e=a.e, n_blocks=a.blocks).to(DEV)
+        student = PredLiteNet(d=a.d, e=a.e, n_blocks=a.blocks, version=a.version).to(DEV)
         _init_from_teacher(student, teacher)
     n_p = sum(p.numel() for p in student.parameters())
-    print(f"Training PredLiteNet ({n_p:,} params) for {a.epochs} ep...", flush=True)
+    print(f"Training PredLiteNet v{student.version} ({n_p:,} params) for {a.epochs} ep...", flush=True)
 
     # Move entire dataset to GPU once (~50 MB!) -> ultra-fast epochs (~0.2s/ep!)
     g_enc = {k: torch.from_numpy(v).to(DEV) for k, v in enc.items()}
@@ -288,7 +295,7 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     torch.save({
         "net": best_sd,
-        "args": dict(d=student.d, e=student.e, n_blocks=student.n_blocks),
+        "args": dict(d=student.d, e=student.e, n_blocks=student.n_blocks, version=student.version),
         "train": vars(a),
         "brier": best_brier,
         "brier_teacher": brier_teacher,

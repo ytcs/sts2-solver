@@ -28,14 +28,55 @@ import sts2  # noqa: E402
 from model import DEV  # noqa: E402
 from rl.macro.sim import (  # noqa: E402
     CARD_ID,
+    CARD_META,
     CHARACTERS,
     ENC_ID,
     ENCH_ID,
     MAX_POTIONS,
     POTION_ID,
     RELIC_ID,
+    RELIC_RARITY_OF,
     SETUP_RELICS,
 )
+
+CARD_TYPES = ("Attack", "Skill", "Power", "Status", "Curse", "Quest")
+CARD_RARITIES = ("Basic", "Common", "Uncommon", "Rare", "Ancient")
+REL_RARITIES = ("Starter", "Common", "Uncommon", "Rare", "Shop", "Ancient", "Event")
+CARD_FEAT_DIM = len(CARD_TYPES) + (len(CARD_RARITIES) + 1) + 4  # 16
+REL_FEAT_DIM = len(REL_RARITIES)  # 7
+
+
+def _build_pred_static_tables() -> tuple[torch.Tensor, torch.Tensor]:
+    nm = sts2.names()
+    ct_i = {k: i for i, k in enumerate(CARD_TYPES)}
+    cr_i = {k: i for i, k in enumerate(CARD_RARITIES)}
+    rr_i = {k: i for i, k in enumerate(REL_RARITIES)}
+    c_tbl = np.zeros((len(nm["card"]) + 1, CARD_FEAT_DIM), np.float32)
+    for idx, cid in enumerate(nm["card"], start=1):
+        meta = CARD_META.get(cid)
+        if not meta:
+            continue
+        ti = ct_i.get(meta.get("type", ""), -1)
+        if ti >= 0:
+            c_tbl[idx, ti] = 1.0
+        ri = cr_i.get(meta.get("rarity", ""), len(CARD_RARITIES))
+        c_tbl[idx, len(CARD_TYPES) + ri] = 1.0
+        cost = meta.get("cost")
+        is_x = bool(meta.get("x", False))
+        unplay = (cost is None) or (isinstance(cost, (int, float)) and cost < 0)
+        c_norm = 0.0 if (unplay or is_x) else float(np.clip(float(cost) / 3.0, 0.0, 2.0))
+        is_basic_junk = cid.startswith(("STRIKE_", "DEFEND_", "ASCENDERS_BANE"))
+        off = len(CARD_TYPES) + len(CARD_RARITIES) + 1
+        c_tbl[idx, off + 0] = c_norm
+        c_tbl[idx, off + 1] = 1.0 if is_x else 0.0
+        c_tbl[idx, off + 2] = 1.0 if unplay else 0.0
+        c_tbl[idx, off + 3] = 1.0 if is_basic_junk else 0.0
+    r_tbl = np.zeros((len(nm["relic"]) + 1, REL_FEAT_DIM), np.float32)
+    for idx, rid in enumerate(nm["relic"], start=1):
+        ri = rr_i.get(RELIC_RARITY_OF.get(rid, ""), -1)
+        if ri >= 0:
+            r_tbl[idx, ri] = 1.0
+    return torch.from_numpy(c_tbl), torch.from_numpy(r_tbl)
 
 CHAR_ID = {c: i for i, c in enumerate(CHARACTERS)}
 MAX_DECK_SLOTS = 48
@@ -241,14 +282,49 @@ class _ResMLP(nn.Module):
         return x + self.fc2(F.gelu(self.fc1(self.norm(x))))
 
 
-class PredLiteNet(nn.Module):
-    """Fast DeepSet + Residual MLP combat outcome/resource/potion/relic surrogate."""
+class _QueryCrossAttn(nn.Module):
+    """Ultra-fast K-query cross-attention from encounter/state into (cards, relics) to capture synergies & matchups."""
 
-    def __init__(self, d: int = 256, e: int = 48, n_blocks: int = 3):
+    def __init__(self, d_tok: int, nhead: int = 4):
+        super().__init__()
+        self.nhead = nhead
+        self.hd = d_tok // nhead
+        self.nq = nn.LayerNorm(d_tok)
+        self.nk = nn.LayerNorm(d_tok)
+        self.q_proj = nn.Linear(d_tok, d_tok)
+        self.kv_proj = nn.Linear(d_tok, 2 * d_tok)
+        self.o_proj = nn.Linear(d_tok, d_tok)
+        self.ffn_n = nn.LayerNorm(d_tok)
+        self.ffn = nn.Sequential(nn.Linear(d_tok, d_tok * 2), nn.GELU(), nn.Linear(d_tok * 2, d_tok))
+
+    def forward(self, q: torch.Tensor, kv: torch.Tensor, kv_mask: torch.Tensor) -> torch.Tensor:
+        # q: (B, K, D), kv: (B, S, D), kv_mask: (B, S) bool (True=valid)
+        B, K, D = q.shape
+        S = kv.shape[1]
+        qh = self.q_proj(self.nq(q)).view(B, K, self.nhead, self.hd).transpose(1, 2)
+        kv_p = self.kv_proj(self.nk(kv)).view(B, S, 2, self.nhead, self.hd)
+        kh = kv_p[:, :, 0].transpose(1, 2)
+        vh = kv_p[:, :, 1].transpose(1, 2)
+        # Ensure at least 1 valid key per row to prevent NaN softmax
+        safe_mask = kv_mask.clone()
+        safe_mask[:, 0] = True
+        attn_m = safe_mask[:, None, None, :]  # (B, 1, 1, S)
+        out = F.scaled_dot_product_attention(qh, kh, vh, attn_mask=attn_m)
+        out = out.transpose(1, 2).contiguous().view(B, K, D)
+        q = q + self.o_proj(out)
+        q = q + self.ffn(self.ffn_n(q))
+        return q
+
+
+class PredLiteNet(nn.Module):
+    """Fast DeepSet + optional v2 Static-Metadata & K-Query Synergy Cross-Attention combat surrogate."""
+
+    def __init__(self, d: int = 256, e: int = 48, n_blocks: int = 3, version: int = 1):
         super().__init__()
         self.d = d
         self.e = e
         self.n_blocks = n_blocks
+        self.version = int(version)
         self.n_sr = len(SETUP_RELICS)
         self.card_emb = nn.Embedding(len(CARD_ID) + 1, e, padding_idx=0)
         self.upg_emb = nn.Embedding(4, 12)
@@ -258,13 +334,30 @@ class PredLiteNet(nn.Module):
         self.boss_enc_emb = nn.Embedding(len(ENC_ID) + 1, 64, padding_idx=0)
         self.char_emb = nn.Embedding(max(6, len(CHARACTERS)), 24)
 
-        self.card_proj = nn.Sequential(nn.Linear(e + 12 + 12 + 1, d // 2), nn.GELU(), nn.Linear(d // 2, d // 2))
-        self.rel_proj = nn.Sequential(nn.Linear(e, d // 2), nn.GELU(), nn.Linear(d // 2, d // 2))
+        if self.version >= 2:
+            c_tbl, r_tbl = _build_pred_static_tables()
+            self.register_buffer("card_feat_tbl", c_tbl, persistent=False)
+            self.register_buffer("rel_feat_tbl", r_tbl, persistent=False)
+            c_in_dim = e + CARD_FEAT_DIM + 12 + 12 + 1
+            r_in_dim = e + REL_FEAT_DIM
+            self.k_queries = 4
+            self.q_seed = nn.Parameter(torch.randn(1, self.k_queries, d // 2) * 0.02)
+            self.q_ctx_proj = nn.Linear(64 + 24 + SCALAR_DIM + 8, d // 2)
+            self.q_attn1 = _QueryCrossAttn(d // 2, nhead=4)
+            self.q_attn2 = _QueryCrossAttn(d // 2, nhead=4)
+            extra_in = self.k_queries * (d // 2) + 8
+        else:
+            c_in_dim = e + 12 + 12 + 1
+            r_in_dim = e
+            extra_in = 0
+
+        self.card_proj = nn.Sequential(nn.Linear(c_in_dim, d // 2), nn.GELU(), nn.Linear(d // 2, d // 2))
+        self.rel_proj = nn.Sequential(nn.Linear(r_in_dim, d // 2), nn.GELU(), nn.Linear(d // 2, d // 2))
         self.pot_proj = nn.Sequential(nn.Linear(32, 64), nn.GELU(), nn.Linear(64, 64))
 
         # Inputs: deck_mean (d/2) + deck_sum (d/2) + deck_max (d/2) + rel_sum (d/2) + rel_mean (d/2)
-        #         + pot_sum (64) + enc_emb (64) + char_emb (24) + scal (SCALAR_DIM) + goals_summary (16)
-        in_dim = 5 * (d // 2) + 64 + 64 + 24 + SCALAR_DIM + 16
+        #         + pot_sum (64) + enc_emb (64) + char_emb (24) + scal (SCALAR_DIM) + goals_summary (16) [+ v2 attn+comp]
+        in_dim = 5 * (d // 2) + 64 + 64 + 24 + SCALAR_DIM + 16 + extra_in
         self.goal_proj = nn.Sequential(nn.Linear(H.HP_KNOTS + H.N_GLOBAL_W + MAX_POTIONS, 32), nn.GELU(), nn.Linear(32, 16))
         self.in_proj = nn.Sequential(nn.Linear(in_dim, d), nn.GELU())
         self.blocks = nn.ModuleList([_ResMLP(d) for _ in range(n_blocks)])
@@ -280,13 +373,25 @@ class PredLiteNet(nn.Module):
         d_mask = (dc > 0).float()
         cnt = b["deck_cnt"] * d_mask  # exact copy counts per unique card spec
         tot_cards = cnt.sum(1, keepdim=True).clamp(min=1.0)
+        d_enc = b["deck_enc"].long()
 
-        c_in = torch.cat([
-            self.card_emb(dc),
-            self.upg_emb(b["deck_upg"].long()),
-            self.enc_emb(b["deck_enc"].long()),
-            torch.log1p(cnt).unsqueeze(-1) / 2.0,
-        ], dim=-1)
+        if self.version >= 2:
+            cf = self.card_feat_tbl[dc]  # (B, S_d, 16)
+            c_in = torch.cat([
+                self.card_emb(dc),
+                cf.to(self.card_emb.weight.dtype),
+                self.upg_emb(b["deck_upg"].long()),
+                self.enc_emb(d_enc),
+                torch.log1p(cnt).unsqueeze(-1) / 2.0,
+            ], dim=-1)
+        else:
+            cf = None
+            c_in = torch.cat([
+                self.card_emb(dc),
+                self.upg_emb(b["deck_upg"].long()),
+                self.enc_emb(d_enc),
+                torch.log1p(cnt).unsqueeze(-1) / 2.0,
+            ], dim=-1)
         ch = self.card_proj(c_in)  # (B, S_d, d/2)
         cw = cnt.unsqueeze(-1)
         # Draw-density weighted MEAN + scaled SUM + MAX capture both dilution (1/N) and raw power!
@@ -295,8 +400,14 @@ class PredLiteNet(nn.Module):
         d_max = ch.masked_fill(d_mask.unsqueeze(-1) < 0.5, -1e4).max(1).values * (d_mask.sum(1, keepdim=True) > 0).float()
 
         rid = b["rel_id"].long()
-        r_mask = (rid > 0).float().unsqueeze(-1)
-        rh = self.rel_proj(self.rel_emb(rid)) * r_mask
+        r_mask_b = rid > 0
+        r_mask = r_mask_b.float().unsqueeze(-1)
+        if self.version >= 2:
+            rf = self.rel_feat_tbl[rid].to(self.rel_emb.weight.dtype)
+            r_in = torch.cat([self.rel_emb(rid), rf], dim=-1)
+        else:
+            r_in = self.rel_emb(rid)
+        rh = self.rel_proj(r_in) * r_mask
         r_sum = rh.sum(1) / 5.0
         r_mean = rh.sum(1) / r_mask.sum(1).clamp(min=1.0)
 
@@ -314,13 +425,34 @@ class PredLiteNet(nn.Module):
             pk_in = dc.new_full((B, MAX_POTIONS), 0.06, dtype=ch.dtype)
         g_h = self.goal_proj(g_in.to(ch.dtype))
 
-        x = torch.cat([
-            d_mean, d_sum, d_max, r_sum, r_mean, p_sum,
-            self.boss_enc_emb(b["enc_id"].long()),
-            self.char_emb(b["char_id"].long()),
-            b["scal"].to(ch.dtype),
-            g_h,
-        ], dim=-1)
+        enc_e = self.boss_enc_emb(b["enc_id"].long())
+        char_e = self.char_emb(b["char_id"].long())
+        scal_t = b["scal"].to(ch.dtype)
+
+        feats = [d_mean, d_sum, d_max, r_sum, r_mean, p_sum, enc_e, char_e, scal_t, g_h]
+        if self.version >= 2:
+            # Explicit deck composition scalars: atk, skl, pow, cur, unc, rar, ench, mean_cost (8 dims)
+            w_norm = cw / tot_cards.unsqueeze(-1)  # (B, S_d, 1)
+            # CARD_TYPES: 0=Atk, 1=Skl, 2=Pow, 4=Curse; CARD_RARITIES off=6: +2=Unc, +3=Rare; cost off=12
+            comp = torch.cat([
+                (cf[:, :, 0:1] * w_norm).sum(1),
+                (cf[:, :, 1:2] * w_norm).sum(1),
+                (cf[:, :, 2:3] * w_norm).sum(1),
+                (cf[:, :, 4:5] * w_norm).sum(1),
+                (cf[:, :, 8:9] * w_norm).sum(1),
+                (cf[:, :, 9:10] * w_norm).sum(1),
+                (((d_enc > 0).float().unsqueeze(-1)) * w_norm).sum(1),
+                (cf[:, :, 12:13] * w_norm).sum(1),
+            ], dim=-1).to(ch.dtype)
+            ctx = self.q_ctx_proj(torch.cat([enc_e, char_e, scal_t, comp], dim=-1))
+            q = self.q_seed.expand(B, -1, -1) + ctx.unsqueeze(1)
+            kv = torch.cat([ch, rh], dim=1)
+            kv_m = torch.cat([dc > 0, r_mask_b], dim=1)
+            q = self.q_attn1(q, kv, kv_m)
+            q = self.q_attn2(q, kv, kv_m)
+            feats.extend([comp, q.reshape(B, -1)])
+
+        x = torch.cat(feats, dim=-1)
         h = self.in_proj(x)
         for blk in self.blocks:
             h = blk(h)
@@ -338,7 +470,12 @@ class PredLiteNet(nn.Module):
 def load_pred_lite(path: str, dev=DEV) -> PredLiteNet:
     ck = torch.load(path, map_location="cpu", weights_only=False)
     a = ck.get("args", {})
-    net = PredLiteNet(d=int(a.get("d", 256)), e=int(a.get("e", 48)), n_blocks=int(a.get("n_blocks", 3)))
+    net = PredLiteNet(
+        d=int(a.get("d", 256)),
+        e=int(a.get("e", 48)),
+        n_blocks=int(a.get("n_blocks", 3)),
+        version=int(a.get("version", 1)),
+    )
     net.load_state_dict(ck["net"], strict=True)
     return net.to(dev).eval()
 
