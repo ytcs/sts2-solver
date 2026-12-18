@@ -39,7 +39,7 @@ def _init_from_teacher(student: PredLiteNet, teacher):
         if ds > dd:
             w = w[:, :dd]
         elif ds < dd:
-            w = torch.cat([w, torch.zeros(n, dd - ds)], dim=1)
+            w = torch.cat([w, torch.zeros(n, dd - ds, device=w.device, dtype=w.dtype)], dim=1)
         if keep_pad:
             w[0].zero_()
         with torch.no_grad():
