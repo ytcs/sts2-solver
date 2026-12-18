@@ -262,7 +262,9 @@ def train(a):
     use_compile = a.compile and DEV.type == "cuda"
     if use_compile:
         torch._dynamo.config.recompile_limit = 32
-    fwd_net = torch.compile(net, dynamic=True) if use_compile else net
+    fwd_net = net
+    train_fwd = torch.compile(net, dynamic=False) if use_compile else net
+    hl_lut = hl_gauss(torch.arange(H.NC, device=DEV), a.sigma)
 
     N, T = a.envs, a.horizon
     n_groups = 2 if (N >= 64 and N % 2 == 0) else 1
@@ -272,11 +274,21 @@ def train(a):
         for g in range(n_groups)
     ]
     obs_g, mask_g = [], []
+    _pinned_ptrs = []
     for ev_i in envs_g:
+        if DEV.type == "cuda":
+            for arr in (ev_i.obs, ev_i.mask):
+                ptr = int(arr.ctypes.data)
+                if int(torch.cuda.cudart().cudaHostRegister(ptr, arr.nbytes, 0)) == 0:
+                    _pinned_ptrs.append(ptr)
         o_i, m_i = ev_i.reset()
         obs_g.append(o_i)
         mask_g.append(m_i)
     step_pool = concurrent.futures.ThreadPoolExecutor(1) if n_groups > 1 else None
+    best_eval_s = -1e9
+    best_eval_brier = 1e9
+    no_imp_evals = 0
+    collapse_evals = 0
 
     if is_eg:
         cur_goals = H.sample_goals(rng, N, sts2.SETUP_RELICS, max_potions=POT_K, mode=a.price_mode)
@@ -573,7 +585,20 @@ def train(a):
                 ibt = perm_t[s0:s1]
                 E_mb, L_mb = _bucket_el(int(e_row_max[ib].max()), int(l_row_max[ib].max()), use_compile)
                 d_rows = np.flatnonzero(dec_row[ib])
-                shp = dict(E=E_mb, L=L_mb, has_dec=False) if len(d_rows) == 0 else dict(E=E_mb, L=L_mb, rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))
+                if len(d_rows) == 0:
+                    shp = dict(E=E_mb, L=L_mb, has_dec=False)
+                elif use_compile and (s1 - s0) == a.mb:
+                    r_cap = 32 if len(d_rows) <= 32 else (96 if len(d_rows) <= 96 else a.mb)
+                    if r_cap == a.mb:
+                        shp = dict(E=E_mb, L=L_mb, has_dec=True)
+                    else:
+                        r_np = np.zeros(r_cap, np.int64)
+                        rw_np = np.zeros(r_cap, np.float32)
+                        r_np[:len(d_rows)] = d_rows
+                        rw_np[:len(d_rows)] = 1.0
+                        shp = dict(E=E_mb, L=L_mb, rows=torch.from_numpy(r_np).to(DEV, non_blocking=True), rows_w=torch.from_numpy(rw_np).to(DEV, non_blocking=True))
+                else:
+                    shp = dict(E=E_mb, L=L_mb, rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))
                 ot = g_obs[ibt]
                 mt = g_mask[ibt]
                 at = g_act[ibt]
@@ -585,15 +610,16 @@ def train(a):
                 ch_t = g_ch[ibt]
                 adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
 
+                tfn = train_fwd if (use_compile and (s1 - s0) == a.mb) else net
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
                     if is_eg:
                         gt = {k: v[ibt] for k, v in g_goals.items()}
-                        lg, val, ol, rn, pk_l, sr_l = fwd_net(ot, mt, goals=gt, resources=True, **shp)
+                        lg, val, ol, rn, pk_l, sr_l = tfn(ot, mt, goals=gt, resources=True, **shp)
                     elif is_tx:
                         pt = g_price[ibt]
-                        lg, val, ol, rn = fwd_net(ot, mt, price=pt, resources=True, **shp)
+                        lg, val, ol, rn = tfn(ot, mt, price=pt, resources=True, **shp)
                     else:
-                        lg, val, ol = fwd_net(ot, mt, outcome=True, **shp)
+                        lg, val, ol = tfn(ot, mt, outcome=True, **shp)
                         rn = None
 
                 lp = _masked_log_probs(lg, mt)
@@ -612,7 +638,7 @@ def train(a):
                 valid_ep = (cls_t >= 0).float()
                 v_sum = valid_ep.sum().clamp(min=1.0)
                 cls_safe = cls_t.clamp(min=0)
-                tv = hl_gauss(cls_safe, a.sigma)
+                tv = hl_lut[cls_safe]
                 dist_loss = (-(tv * F.log_softmax(ol.float(), 1)).sum(1) * valid_ep).sum() / v_sum
                 if rn is not None:
                     res_loss = (F.smooth_l1_loss(rn.float(), res_t, reduction="none").mean(1) * valid_ep).sum() / v_sum
@@ -674,6 +700,7 @@ def train(a):
                   f"pg={st[0]:+.4f} vf={st[1]:.4f} dist={st[2]:.3f} res={st[3]:.4f}{eg_str} ent={st[6]:.3f} kl={st[7]:.4f} clip={st[8]:.2f} lr={lr_now:.2e}",
                   flush=True)
 
+        stop_early = False
         if eval_scen and a.eval_every > 0 and (upd % a.eval_every == 0 or upd == a.updates):
             ev_net = ema_net if ema_net is not None else net
             ev_lin = evaluate_policy(ev_net, eval_scen, n_eval=a.eval_n, seed=9001, max_steps=a.max_steps, price_vec=H.DEFAULT_LINEAR_PRICE, goals_mode="linear", batch=a.eval_batch)
@@ -681,13 +708,42 @@ def train(a):
             sr_info = f" sr_hit={ev_lin['sr_hit']:.2f}->{ev_mac['sr_hit']:.2f}(n={ev_mac['sr_n']})" if is_eg and ev_mac["sr_n"] else ""
             print(f"  eval(lin): win={ev_lin['win']:.3f} val={ev_lin['val']:+.3f} hp_win={ev_lin['hp_win']:.3f} brier={ev_lin['brier']:.4f} pots={ev_lin['pots']:.2f} | "
                   f"eval(mac): win={ev_mac['win']:.3f} val={ev_mac['val']:+.3f} pots={ev_mac['pots']:.2f}{sr_info}", flush=True)
+            ev_s = 0.5 * (float(ev_lin["val"]) + float(ev_mac["val"]))
+            brier_now = float(ev_lin["brier"])
+            improved = (ev_s > best_eval_s + 0.008) or (brier_now < best_eval_brier - 0.002)
+            if ev_s > best_eval_s:
+                best_eval_s = ev_s
+                stem, ext = os.path.splitext(a.out)
+                save_ckpt(f"{stem}_best_ema{ext}", ev_net, net_args, total_steps, extra=vars(a))
+            if brier_now < best_eval_brier:
+                best_eval_brier = brier_now
+            if improved:
+                no_imp_evals = 0
+                collapse_evals = 0
+            else:
+                no_imp_evals += 1
+                collapse_evals = (collapse_evals + 1) if (ev_s < best_eval_s - 0.05) else 0
+            if a.patience > 0 and upd >= max(40, int(0.35 * a.updates)):
+                if collapse_evals >= 2:
+                    print(f"  [early stop] eval val collapsed ({ev_s:+.3f} vs best {best_eval_s:+.3f}); best saved at _best_ema.pt", flush=True)
+                    stop_early = True
+                elif no_imp_evals >= a.patience:
+                    print(f"  [early stop] plateau for {no_imp_evals} evals (best_S={best_eval_s:+.3f}, best_brier={best_eval_brier:.4f}); best saved at _best_ema.pt", flush=True)
+                    stop_early = True
 
-        if a.save_every > 0 and (upd % a.save_every == 0 or upd == a.updates):
+        if a.save_every > 0 and (upd % a.save_every == 0 or upd == a.updates or stop_early):
             save_ckpt(a.out, net, net_args, total_steps, extra=vars(a))
             if ema_net is not None:
                 stem, ext = os.path.splitext(a.out)
                 save_ckpt(f"{stem}_ema{ext}", ema_net, net_args, total_steps, extra=vars(a))
+        if stop_early:
+            break
 
+    for ptr in _pinned_ptrs:
+        try:
+            torch.cuda.cudart().cudaHostUnregister(ptr)
+        except Exception:
+            pass
     if step_pool is not None:
         step_pool.shutdown(wait=True)
     print(f"done in {(time.time() - t_start) / 60:.1f} min -> {a.out}", flush=True)
@@ -736,6 +792,7 @@ def main():
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--eval-n", type=int, default=256)
     ap.add_argument("--eval-batch", type=int, default=256)
+    ap.add_argument("--patience", type=int, default=0, help="early-stop after N evals without val/brier improvement (0 = disabled; always saves _best_ema.pt)")
     ap.add_argument("--save-every", type=int, default=50)
     ap.add_argument("--seed", type=int, default=1)
     train(ap.parse_args())

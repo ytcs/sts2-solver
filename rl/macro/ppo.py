@@ -323,6 +323,10 @@ def train(a):
     total_steps = 0
     ep_wins, ep_floors = [], []
     ep_char_wins = {ch: [] for ch in CHARACTERS}
+    best_eval_s = -1e9
+    best_eval_win = -1.0
+    no_imp_evals = 0
+    collapse_evals = 0
     t_start = time.time()
     buf_gpu_slab = None
     if mp_pool is not None:
@@ -534,14 +538,18 @@ def train(a):
                             if g_parts:
                                 goals_all = {k: np.concatenate([g[k] for g in g_parts], axis=0) for k in g_parts[0]}
                         if is_real_be:
-                            rows_all = backend.resolve_scens(
-                                all_scens, all_rmeta, sub_goals=goals_all, seed=int(rng.integers(0, 1 << 31))
-                            ) if n_active_tot > 0 else []
+                            if n_active_tot > 0:
+                                ocs_all, hps_all, det_all = backend.resolve_scens_raw(
+                                    all_scens, all_rmeta, sub_goals=goals_all, seed=int(rng.integers(0, 1 << 31))
+                                )
+                            else:
+                                ocs_all = hps_all = det_all = None
                             payloads = []
                             c_off = 0
                             for idx_w, (active_c, fur_done, _, _, _) in enumerate(preps):
                                 k_c = counts_c[idx_w]
-                                payloads.append((active_c, fur_done, rows_all[c_off:c_off + k_c] if k_c > 0 else []))
+                                res_w = (ocs_all[c_off:c_off + k_c], hps_all[c_off:c_off + k_c], det_all[c_off:c_off + k_c]) if k_c > 0 else None
+                                payloads.append((active_c, fur_done, res_w))
                                 c_off += k_c
                             mp_pool.combat_apply_real_send(ws, payloads, prog_w, _char_probs(), need_phi=use_pbrs_now)
                             g_inflight[g_i] = ("combat_apply", ws)
@@ -575,7 +583,7 @@ def train(a):
                     if n_dec == 0 and n_comb == 0:
                         g_inflight[g_i] = None
                         continue
-                    if n_dec > 0 and (is_real_be or n_dec >= n_comb or n_comb == 0):
+                    if n_dec > 0 and ((n_dec >= max(24, int(0.06 * (n_dec + n_comb))) if is_real_be else n_dec >= n_comb) or n_comb == 0):
                         active_ws = [w for w in ws if w_state[w][0]]
                         t_arr = np.concatenate([w_state[w][1] for w in active_ws], axis=0)
                         idx_arr = np.concatenate([np.asarray(w_state[w][0], np.int64) + mp_pool.offsets[w] for w in active_ws], axis=0)
@@ -851,18 +859,23 @@ def train(a):
             + d_lens + r_lens + (flat_b["pot_id"] > 0).sum(1) + m_lens
         )
 
-        # Precompute frozen reference log-probs ONCE per update (0.15s total, 0ms inside epochs loop)
+        # Precompute frozen reference log-probs ONCE per update ONLY on choice rows (`f_choice > 0.5`)
         ref_kl_now = a.ref_kl_coef * max(0.0, 1.0 - recent_win / max(a.ref_kl_zero_win, 1e-6)) if (ref_net is not None and a.ref_kl_coef > 0.0) else 0.0
         ref_lp_gpu = None
         if ref_net is not None and ref_kl_now > 0.0:
-            chunks_ref = []
-            with torch.no_grad(), torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                for r0 in range(0, B_tot, 2048):
-                    r1 = min(r0 + 2048, B_tot)
-                    rb = {k: v[r0:r1] for k, v in flat_gpu.items()}
-                    rlg = ref_net(rb)[0]
-                    chunks_ref.append(F.log_softmax(rlg.float(), dim=-1).to(torch.float16))
-            ref_lp_gpu = torch.cat(chunks_ref, dim=0)
+            ref_lp_gpu = torch.zeros((B_tot, flat_gpu["opt_mask"].shape[1]), dtype=torch.float16, device=DEV)
+            ch_idx_np = np.flatnonzero(f_choice > 0.5)
+            if len(ch_idx_np) > 0:
+                ch_idx_t = torch.from_numpy(ch_idx_np).to(DEV, non_blocking=True)
+                with torch.no_grad(), torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+                    for r0 in range(0, len(ch_idx_np), 2048):
+                        r1 = min(r0 + 2048, len(ch_idx_np))
+                        sub_i = ch_idx_t[r0:r1]
+                        sub_np = ch_idx_np[r0:r1]
+                        r_trim = (max(1, int(d_lens[sub_np].max())), max(1, int(r_lens[sub_np].max())), max(1, int(m_lens[sub_np].max())))
+                        rb = {k: v[sub_i] for k, v in flat_gpu.items()}
+                        rlg = ref_net(rb, trim=r_trim)[0]
+                        ref_lp_gpu[sub_i] = F.log_softmax(rlg.float(), dim=-1).to(torch.float16)
 
         net.train()
         st_gpu = torch.zeros(6, device=DEV, dtype=torch.float64)
@@ -967,15 +980,16 @@ def train(a):
                   f"runs={len(ep_wins)} win={w_m:.3f} floor={f_m:.1f} pw={prog_w:.2f} v={st[5]:.3f} | "
                   f"pg={st[0]:+.4f} vf={st[1]:.4f} ent={st[2]:.3f} kl={st[3]:.4f} clip={st[4]:.2f} lr={lr_now:.2e}", flush=True)
 
+        stop_early = False
         if a.eval_every > 0 and (upd % a.eval_every == 0 or upd == a.updates):
             ev_net = ema_net if ema_net is not None else net
             if teacher_be is not None:
                 rec_sc: list[dict] = []
-                ev_t = evaluate_runs(ev_net, teacher_be, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss, record_scens=rec_sc)
-                bc_t = " ".join(f"{k[:3]}={v:.2f}(f{ev_t['by_char_floor'][k]:.0f})" for k, v in ev_t["by_char"].items())
-                print(f"  eval(pred_fs, n={ev_t['n']}, {ev_t['dt']:.1f}s): win={ev_t['win']:.3f} act={ev_t['act']:.2f} floor={ev_t['floor']:.1f} "
-                      f"a2={ev_t['a2_clear']:.2f} a3b1={ev_t['a3b1_clear']:.2f} deck={ev_t['deck']:.1f}(b{ev_t['basics']:.1f}/u{ev_t['upgs']:.1f}) "
-                      f"h/s={ev_t['heals']}/{ev_t['smiths']} rem={ev_t['shop_rems']} sk={ev_t['card_skips']}/{ev_t['card_takes']+ev_t['card_skips']} | {bc_t}", flush=True)
+                ev = evaluate_runs(ev_net, teacher_be, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss, record_scens=rec_sc)
+                bc_t = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
+                print(f"  eval(pred_fs, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
+                      f"a2={ev['a2_clear']:.2f} a3b1={ev['a3b1_clear']:.2f} deck={ev['deck']:.1f}(b{ev['basics']:.1f}/u{ev['upgs']:.1f}) "
+                      f"h/s={ev['heals']}/{ev['smiths']} rem={ev['shop_rems']} sk={ev['card_skips']}/{ev['card_takes']+ev['card_skips']} | {bc_t}", flush=True)
                 _refresh_pred_lite(rec_sc, seed_tag=7000 + upd)
             else:
                 ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss)
@@ -983,13 +997,34 @@ def train(a):
                 print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
                       f"a2={ev['a2_clear']:.2f} a3b1={ev['a3b1_clear']:.2f} deck={ev['deck']:.1f}(b{ev['basics']:.1f}/u{ev['upgs']:.1f}) "
                       f"h/s={ev['heals']}/{ev['smiths']} rem={ev['shop_rems']} sk={ev['card_skips']}/{ev['card_takes']+ev['card_skips']} | {bc}", flush=True)
+            ev_s = float(ev["win"]) + 0.15 * float(ev["a3b1_clear"]) + 0.05 * (float(ev["floor"]) / 52.0)
+            if ev_s > best_eval_s + 0.008:
+                best_eval_s = ev_s
+                best_eval_win = max(best_eval_win, float(ev["win"]))
+                no_imp_evals = 0
+                collapse_evals = 0
+                stem, ext = os.path.splitext(a.out)
+                save_macro(f"{stem}_best_ema{ext}", ev_net, net_args, total_steps)
+            else:
+                no_imp_evals += 1
+                if best_eval_win >= 0.15 and float(ev["win"]) < best_eval_win - 0.10:
+                    collapse_evals += 1
+                else:
+                    collapse_evals = 0
+            if a.patience > 0 and upd >= max(30, int(0.35 * a.updates)):
+                if collapse_evals >= 2:
+                    print(f"  [early stop] eval win collapsed ({ev['win']:.3f} vs best {best_eval_win:.3f}); best saved at _best_ema.pt", flush=True)
+                    stop_early = True
+                elif no_imp_evals >= a.patience:
+                    print(f"  [early stop] plateau for {no_imp_evals} evals (best_S={best_eval_s:.3f}); best saved at _best_ema.pt", flush=True)
+                    stop_early = True
         elif teacher_be is not None and a.teacher_refresh_every > 0 and upd % a.teacher_refresh_every == 0:
             ev_net = ema_net if ema_net is not None else net
             rec_sc = []
             evaluate_runs(ev_net, teacher_be, n_runs=min(a.eval_runs, 96), seed=9500 + upd, character=a.character, use_shadow=False, dev=DEV, single_boss=a.single_boss, record_scens=rec_sc)
             _refresh_pred_lite(rec_sc, seed_tag=7000 + upd)
 
-        if a.save_every > 0 and (upd % a.save_every == 0 or upd == a.updates):
+        if a.save_every > 0 and (upd % a.save_every == 0 or upd == a.updates or stop_early):
             save_macro(a.out, net, net_args, total_steps)
             if ema_net is not None:
                 stem, ext = os.path.splitext(a.out)
@@ -997,6 +1032,8 @@ def train(a):
             if pl_net is not None and teacher_be is not None:
                 stem, ext = os.path.splitext(a.out)
                 torch.save({"net": {k: v.detach().cpu() for k, v in pl_net.state_dict().items()}, "args": dict(d=pl_net.d, e=pl_net.e, n_blocks=pl_net.n_blocks, version=getattr(pl_net, "version", 1), dropout=getattr(pl_net, "dropout", 0.0))}, f"{stem}_pred_lite{ext}")
+        if stop_early:
+            break
 
     if mp_pool is not None:
         mp_pool.close()
@@ -1064,6 +1101,7 @@ def main():
     ap.add_argument("--log-every", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--eval-runs", type=int, default=64)
+    ap.add_argument("--patience", type=int, default=0, help="early-stop after N evals without composite score improvement (0 = disabled; always saves _best_ema.pt)")
     ap.add_argument("--save-every", type=int, default=50)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--eval-real", action="store_true", help="skip training and evaluate --macro-ckpt on real sts2sim A10 runs")

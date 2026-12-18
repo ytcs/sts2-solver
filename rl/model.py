@@ -992,9 +992,16 @@ class EntityTransformer(nn.Module):
             vparts.append(has_sr)
         x = torch.cat(toks, 1)
         valid = torch.cat(vparts, 1)
-        attn_mask = valid[:, None, None, :]
+        S0 = x.shape[1]
+        pad_n = (-S0) % 8 if x.is_cuda else 0
+        if pad_n:
+            x = F.pad(x, (0, 0, 0, pad_n))
+            valid = F.pad(valid, (0, pad_n), value=False)
+        attn_mask = (torch.where(valid, 0.0, -1e4).to(x.dtype)[:, None, None, :]) if x.is_cuda else valid[:, None, None, :]
         for blk in self.blocks:
             x = blk(x, attn_mask)
+        if pad_n:
+            x = x[:, :S0]
         x = self.final_norm(x)
         player_o, price_o, dec_o = x[:, 0], x[:, 1], x[:, 5]
         enemy_o = x[:, 6:6 + E]

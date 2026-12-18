@@ -2632,11 +2632,14 @@ class RealCombatBackend:
         self.exit_F = dict(scen=[], seed=[], cls=[], off=[0], acts=[])
         self.exit_D = dict(fight=[], step=[], opts=[], q=[])
         self._fs_cache: dict[tuple, Any] = {}
-        self._pol_graphs: dict[tuple[int, int, int], Any] = {}
+        self._pol_graphs: dict[tuple[int, int, int, int], Any] = {}
         self._pol_buckets = (16, 64, 128, 256, 512, 1024)
+        self._gpool = None
         self._pin_o = None
         self._pin_m = None
         self._pin_idx = None
+        self._pin_rows = None
+        self._pin_rw = None
         self._step_pool = None
 
     def _get_fs(self, no_w: bool, M: int, K: int, cover: bool, exact_turn: bool, futures: int | None = None, conf_skip: float | None = None, groups: int = 2, record: bool = False, sh: bool | None = None):
@@ -2700,11 +2703,14 @@ class RealCombatBackend:
             self._pin_o = torch.empty((cap, obs_dim), dtype=torch.float32, pin_memory=True)
             self._pin_m = torch.empty((cap, mask_dim), dtype=torch.uint8, pin_memory=True)
             self._pin_idx = torch.empty((cap,), dtype=torch.int64, pin_memory=True)
+            self._pin_rows = torch.zeros((16,), dtype=torch.int64, pin_memory=True)
+            self._pin_rw = torch.zeros((16,), dtype=torch.float32, pin_memory=True)
+            self._gpool = torch.cuda.graph_pool_handle()
         return self._pin_o, self._pin_m, self._pin_idx
 
     def _policy_argmax(self, obs: np.ndarray, mask: np.ndarray, g_t: dict[str, Any] | None,
                        idx: np.ndarray, goal_idx: np.ndarray | None = None) -> np.ndarray:
-        """Fast batched greedy combat policy with pinned DMA staging & CUDA-graph capture (0.15ms vs 1.5ms eager)."""
+        """Fast batched greedy combat policy with pinned DMA staging & sparse-decision CUDA graphs."""
         import torch
         take = len(idx)
         g_idx = idx if goal_idx is None else goal_idx
@@ -2723,32 +2729,52 @@ class RealCombatBackend:
             pin_idx.numpy()[:take] = g_idx
             E_b, L_b, dec_b = self._obs_caps(obs_b)
             if self.is_eg and g_t is not None:
+                dec_rows = np.flatnonzero(obs_b[:, self._dec_col] > 0.5) if dec_b else None
+                n_dec = len(dec_rows) if dec_rows is not None else 0
+                dec_mode = 0 if n_dec == 0 else (16 if n_dec <= 16 else -1)
                 b_st = next(b for b in self._pol_buckets if b >= take)
-                gkey = (b_st, E_b, L_b, dec_b)
+                gkey = (b_st, E_b, L_b, dec_mode)
                 entry = self._pol_graphs.get(gkey)
                 if entry is None:
                     st_o = torch.zeros((b_st, obs.shape[1]), dtype=torch.float32, device=self.device)
                     st_m = torch.ones((b_st, mask.shape[1]), dtype=torch.uint8, device=self.device)
                     st_g = {k: torch.zeros((b_st,) + v.shape[1:], dtype=v.dtype, device=self.device) for k, v in g_t.items()}
+                    st_rows = torch.zeros((16,), dtype=torch.int64, device=self.device) if dec_mode == 16 else None
+                    st_rw = torch.zeros((16,), dtype=torch.float32, device=self.device) if dec_mode == 16 else None
+                    kw = dict(value=False, goals=st_g, E=E_b, L=L_b)
+                    if dec_mode == 16:
+                        kw["rows"] = st_rows
+                        kw["rows_w"] = st_rw
+                    else:
+                        kw["has_dec"] = (dec_mode < 0)
                     s = torch.cuda.Stream()
                     s.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(s), torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                         for _ in range(3):
-                            self.net(st_o, st_m, value=False, goals=st_g, E=E_b, L=L_b, has_dec=dec_b)[0].argmax(1)
+                            self.net(st_o, st_m, **kw)[0].argmax(1).to(torch.int32)
                     torch.cuda.current_stream().wait_stream(s)
                     cg = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(cg), torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                        st_out = self.net(st_o, st_m, value=False, goals=st_g, E=E_b, L=L_b, has_dec=dec_b)[0].argmax(1)
-                    entry = (cg, st_o, st_m, st_g, st_out)
+                    with torch.cuda.graph(cg, pool=self._gpool), torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                        st_out = self.net(st_o, st_m, **kw)[0].argmax(1).to(torch.int32)
+                    entry = (cg, st_o, st_m, st_g, st_rows, st_rw, st_out)
                     self._pol_graphs[gkey] = entry
-                cg, st_o, st_m, st_g, st_out = entry
+                cg, st_o, st_m, st_g, st_rows, st_rw, st_out = entry
                 st_o[:take].copy_(pin_o[:take], non_blocking=True)
                 st_m[:take].copy_(pin_m[:take], non_blocking=True)
                 idx_t = pin_idx[:take].to(self.device, non_blocking=True)
                 for k, v in g_t.items():
                     st_g[k][:take].copy_(v[idx_t], non_blocking=True)
+                if dec_mode == 16:
+                    rn = self._pin_rows.numpy()
+                    rwn = self._pin_rw.numpy()
+                    rn.fill(0)
+                    rwn.fill(0.0)
+                    rn[:n_dec] = dec_rows
+                    rwn[:n_dec] = 1.0
+                    st_rows.copy_(self._pin_rows, non_blocking=True)
+                    st_rw.copy_(self._pin_rw, non_blocking=True)
                 cg.replay()
-                return st_out[:take].cpu().numpy().astype(np.int32)
+                return st_out[:take].cpu().numpy()
             ot = pin_o[:take].to(self.device, non_blocking=True)
             mt = pin_m[:take].to(self.device, non_blocking=True)
             idx_t = pin_idx[:take].to(self.device, non_blocking=True)
@@ -2793,13 +2819,13 @@ class RealCombatBackend:
         if n == 0:
             return (np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros((0, sts2.DETAILS_COLS), np.float32), None, None)
 
-        if n >= 512 and self.device.type == "cuda":
+        if n >= 128 and self.device.type == "cuda":
             if self._step_pool is None:
                 self._step_pool = ThreadPoolExecutor(max_workers=1)
             mid = n // 2
             slices = ((0, mid), (mid, n))
             qs = [
-                sts2.CombatQueue(scens[s0:s1], n_slots=min(s1 - s0, 512), seed=int(seed) + h * 1000003, max_steps=300, turn_cap=H.TURN_CAP)
+                sts2.CombatQueue(scens[s0:s1], n_slots=min(s1 - s0, 256), seed=int(seed) + h * 1000003, max_steps=300, turn_cap=H.TURN_CAP)
                 for h, (s0, s1) in enumerate(slices)
             ]
             obss, masks, sjs, act_cnts = [], [], [], []
@@ -2864,6 +2890,15 @@ class RealCombatBackend:
         res[:, 1] = ocs.astype(np.float32)
         res[:, 6] = hps.astype(np.float32)
         return res, det
+
+    def resolve_scens_raw(self, scens: list[dict], room_meta: list[tuple[str, int, int]],
+                          sub_goals: dict[str, np.ndarray] | None = None, seed: int = 101):
+        """Resolve a batch of scenarios and return compact `(ocs, hps, det)` arrays (zero Python dict overhead)."""
+        if not scens:
+            return np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros((0, sts2.DETAILS_COLS), np.float32)
+        g_np = sub_goals if sub_goals is not None else (self._default_room_goals_meta(room_meta) if self.is_eg else None)
+        ocs, hps, det, _, _ = self._run_vec_policy(scens, seed, g_np, track_ehp=False)
+        return ocs, hps, det
 
     def resolve_scens(self, scens: list[dict], room_meta: list[tuple[str, int, int]],
                       sub_goals: dict[str, np.ndarray] | None = None, seed: int = 101) -> list[dict]:

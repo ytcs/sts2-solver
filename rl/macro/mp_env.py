@@ -75,9 +75,13 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
 
+    import sts2 as _sts2_w
     from rl.macro.model import encode_run_batch
     from rl.macro.shadow import build_shadow_queries
-    from rl.macro.sim import CHARACTERS, MacroRunEnv, PredictorBackend
+    from rl.macro.sim import CHARACTERS, MAX_POTIONS, SETUP_RELICS, MacroRunEnv, PredictorBackend
+    _n_sr = len(SETUP_RELICS)
+    _off_pot = 16 + _n_sr
+    _off_lost = _off_pot + MAX_POTIONS
     if pred_lite:
         from rl.macro.pred_lite import encode_env_lite_into
 
@@ -266,13 +270,15 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                     for i, e in zip(active_c, c_envs):
                         encode_env_lite_into(e, pl_comb, offset_w + i, pbrs=False)
                     scens = None
+                elif real_combat:
+                    scens = [_sts2_w._ENC.encode(e.pending_combat["scenario"]) for e in c_envs]
                 else:
                     scens = [e.pending_combat["scenario"] for e in c_envs]
                 room_meta = [(e.pending_combat["kind"], e.act, e.boss_phase) for e in c_envs] if real_combat else None
                 sh_pack = build_shadow_queries(c_envs, fast=True) if (need_shadow and c_envs) else None
                 conn.send((active_c, fur_done, scens, sh_pack, room_meta))
             elif op == "COMBAT_APPLY_REAL":
-                _, active_c, fur_done, rows_w, prog_w, char_probs, need_phi = cmd
+                _, active_c, fur_done, res_pack, prog_w, char_probs, need_phi = cmd
                 ep_stats = []
                 still_c = False
                 for i in fur_done:
@@ -286,9 +292,24 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                         shm_done[ti, gi] = 0.0
                     pending_combat[i] = False
                     env_t[i] = ti + 1
+                if active_c:
+                    ocs_w, hps_w, det_w = res_pack
+                    has_pots = det_w.shape[1] >= _off_lost
+                    has_lost = det_w.shape[1] >= _off_lost + 4
                 for j, i in enumerate(active_c):
                     e = envs[i]
-                    e.apply_combat_result(**rows_w[j])
+                    oc = int(ocs_w[j])
+                    d = det_w[j]
+                    e.apply_combat_result(
+                        won=(oc == 1), timed_out=(oc == 5), hp_end=int(hps_w[j]),
+                        pots_kept_mask=int(d[15]), pots_gained=int(d[1]), max_hp_delta=int(d[2]),
+                        gold_delta=int(d[3]), cards_lost=int(d[4]), upgrades=int(d[5]),
+                        growth=int(d[6]), enchant_inc=int(d[7]), hunt=int(d[8]), grimoire=int(d[9]),
+                        dummy=int(d[10]), lava_lamp_clean=bool(d[11] > 0.5), pet_hp=int(d[12]),
+                        relic_end_vals=d[16:_off_pot].copy(),
+                        pots_end_ids=d[_off_pot:_off_lost].copy() if has_pots else None,
+                        lost_chunks=d[_off_lost:_off_lost + 4].copy() if has_lost else None,
+                    )
                     if e.stage == "combat" and not e.done:
                         still_c = True
                     else:

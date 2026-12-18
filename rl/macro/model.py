@@ -559,21 +559,19 @@ class MacroNet(nn.Module):
                 return g_o, None
             B, M = unpack_opts.shape
             o_o = out_v.new_zeros(B, M, self.d)
-            # Options occupy the tail of each row in exact `unpack_opts` order
-            n_opt = unpack_opts.sum(1, dtype=torch.int64)
-            # Gather tail tokens per row into flat active option buffer
-            opt_flat = torch.zeros(int(n_opt.sum().item()), dtype=torch.int64, device=x.device)
-            if opt_flat.numel() > 0:
-                opt_offs = F.pad(n_opt.cumsum(0), (1, 0))
-                row_starts = offsets[1:] - n_opt
-                pos = torch.arange(opt_flat.numel(), device=x.device)
-                row_id = torch.repeat_interleave(torch.arange(B, device=x.device), n_opt)
-                opt_flat = row_starts[row_id] + (pos - opt_offs[row_id])
-                o_o[unpack_opts] = out_v[opt_flat]
+            is_opt = torch.cat([valid.new_zeros(B, valid.shape[1] - M), unpack_opts], dim=1)
+            o_o[unpack_opts] = out_v[is_opt[valid]]
             return g_o, o_o
-        attn_mask = valid[:, None, None, :]
+        S0 = x.shape[1]
+        pad_n = (-S0) % 8 if x.is_cuda else 0
+        if pad_n:
+            x = F.pad(x, (0, 0, 0, pad_n))
+            valid = F.pad(valid, (0, pad_n), value=False)
+        attn_mask = (torch.where(valid, 0.0, -1e4).to(x.dtype)[:, None, None, :]) if x.is_cuda else valid[:, None, None, :]
         for blk in self.blocks:
             x = blk(x, attn_mask)
+        if pad_n:
+            x = x[:, :S0]
         x = self.final_norm(x)
         return x[:, 0], (x[:, -MAX_OPTIONS:] if unpack_opts is not None else None)
 
@@ -615,7 +613,7 @@ class MacroNet(nn.Module):
             _copy(self.pot_emb, sd["potion.weight"], keep_pad=True)
 
     def forward(self, batch: dict[str, torch.Tensor], policy: bool = True, state_only: bool = False,
-                both: bool = False, trim: tuple[int, int, int] | None = None, k_pack: int = 120):
+                both: bool = False, trim: tuple[int, int, int] | None = None, k_pack: int = 119):
         B = batch["glob"].shape[0]
         dev = batch["glob"].device
         tw = self.tok_type.weight
@@ -825,8 +823,8 @@ class MacroNet(nn.Module):
 def snap_trim_bucket(trim: tuple[int, int, int]) -> tuple[int, int, int]:
     """Snap active `(md, mr, mm)` up to one of 2 static compile-friendly buckets."""
     md, mr, mm = trim
-    if md <= 28 and mr <= 16 and mm <= 56:
-        return (28, 16, 56)
+    if md <= 28 and mr <= 16 and mm <= MAX_MAP_TOK:
+        return (28, 16, MAX_MAP_TOK)
     return (MAX_DECK_UNIQ, MAX_RELIC_TOK, MAX_MAP_TOK)
 
 
@@ -868,8 +866,8 @@ class StaticMacroRunner:
         self._state_fns: dict[tuple[int, int, int], Any] = {}
         self._gpool = torch.cuda.graph_pool_handle() if self.enabled else None
 
-    def train_both(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 120):
-        kp = 96 if max_ent <= 96 else 120
+    def train_both(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119):
+        kp = 95 if max_ent <= 95 else 119
         if not self.enabled or bt["glob"].shape[0] != self.train_b:
             return self.net(bt, policy=True, both=True, trim=trim, k_pack=kp)
         bk = snap_trim_bucket(trim)
@@ -880,8 +878,8 @@ class StaticMacroRunner:
             self._train_fns[key] = fn
         return fn(bt)
 
-    def train_pol(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 120):
-        kp = 96 if max_ent <= 96 else 120
+    def train_pol(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119):
+        kp = 95 if max_ent <= 95 else 119
         if not self.enabled or bt["glob"].shape[0] != self.train_b:
             return self.net(bt, policy=True, both=False, trim=trim, k_pack=kp)
         bk = snap_trim_bucket(trim)
