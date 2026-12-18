@@ -562,11 +562,16 @@ def cmd_train(a):
     tr_idx = np.flatnonzero(~is_val)
     va_idx = np.flatnonzero(is_val)
 
-    # Inverse-frequency gentle screen balancing so REST & SHOP & ANCIENT get strong gradient alongside MAP/CARD
+    # Inverse-frequency gentle screen + character balancing so all 6 chars & REST/SHOP/ANCIENT get equal gradient
     scr_counts = np.bincount(scr_id[tr_idx], minlength=len(scr_vocab)).astype(np.float32)
     scr_w_tbl = (scr_counts.mean() / np.maximum(scr_counts, 1.0)) ** 0.35
     scr_w_tbl /= scr_w_tbl.mean()
-    tr_w = scr_w_tbl[scr_id]
+    ch_id = obs_np["char_id"].astype(np.int64)
+    ch_counts = np.bincount(ch_id[tr_idx], minlength=len(CHARACTERS)).astype(np.float32)
+    ch_w_tbl = (ch_counts.mean() / np.maximum(ch_counts, 1.0)) ** 0.50
+    ch_w_tbl /= ch_w_tbl.mean()
+    tr_w = scr_w_tbl[scr_id] * ch_w_tbl[ch_id]
+    tr_w /= tr_w[tr_idx].mean()
 
     if a.init:
         net = load_macro(a.init).to(DEV).train()
