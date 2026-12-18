@@ -1002,6 +1002,7 @@ class EntityTransformer(nn.Module):
             x = blk(x, attn_mask)
         if pad_n:
             x = x[:, :S0]
+            attn_mask = attn_mask[..., :S0]
         x = self.final_norm(x)
         player_o, price_o, dec_o = x[:, 0], x[:, 1], x[:, 5]
         enemy_o = x[:, 6:6 + E]
