@@ -159,6 +159,10 @@ def train(a):
     use_compile = (not a.no_compile) and (DEV.type == "cuda")
     if a.backend == "heuristic":
         backend = HeuristicBackend()
+    elif a.backend == "pred_lite":
+        from rl.macro.pred_lite import PredLiteBackend, load_pred_lite
+        pl_net = load_pred_lite(a.combat_ckpt, dev=DEV)
+        backend = PredLiteBackend(pl_net, device=DEV)
     else:
         cnet = load_combat(a.combat_ckpt)
         backend = PredictorBackend(cnet, device=DEV, shuffles=a.shuffles, compile_net=use_compile) if a.backend == "predictor" else RealCombatBackend(cnet, device=DEV)
@@ -188,8 +192,9 @@ def train(a):
     ema_params = list(ema_net.parameters()) if ema_net is not None else []
     N, T = a.envs, a.horizon
     auto_w = min(16, max(4, (os.cpu_count() or 8) // 2))
-    n_workers = a.workers if a.workers >= 0 else (auto_w if (a.backend == "predictor" and N >= 64) else 0)
-    if a.backend != "predictor":
+    is_pred_be = a.backend in ("predictor", "pred_lite")
+    n_workers = a.workers if a.workers >= 0 else (auto_w if (is_pred_be and N >= 64) else 0)
+    if not is_pred_be:
         n_workers = 0
     elif a.pbrs_coef > 0.0 and n_workers == 0:
         n_workers = 1
@@ -221,7 +226,7 @@ def train(a):
     b_val = np.empty((T, N), np.float32)
     b_rew = np.empty((T, N), np.float32)
     b_done = np.empty((T, N), np.float32)
-    use_pbrs = (a.pbrs_coef > 0.0) and (a.backend == "predictor")
+    use_pbrs = (a.pbrs_coef > 0.0) and (a.backend in ("predictor", "pred_lite"))
     b_phi = np.zeros((T, N), np.float32)
     b_phi_id = np.full((T, N), -1, np.int32)
     deck_phi_cache = np.zeros(N, np.float32)
@@ -723,7 +728,7 @@ def train(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--backend", choices=["predictor", "real", "heuristic"], default="predictor")
+    ap.add_argument("--backend", choices=["predictor", "pred_lite", "real", "heuristic"], default="predictor")
     ap.add_argument("--combat-ckpt", default=None)
     ap.add_argument("--init", default=None)
     ap.add_argument("--out", default="models/macro_v1.pt")

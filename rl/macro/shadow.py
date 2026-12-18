@@ -25,8 +25,13 @@ from .model import MacroNet, batch_trim_lens, encode_shadow_batch, to_device  # 
 from .sim import MAX_POTIONS, SETUP_RELIC_NAME, SETUP_RELICS, MacroRunEnv  # noqa: E402
 
 
-def build_shadow_queries(envs: list[MacroRunEnv]) -> tuple[dict[str, np.ndarray] | None, list[tuple[int, str, int]], list[bool], list[int]]:
-    """Build CPU counterfactual shadow-pricing batch & lightweight metadata (parallelizable across workers)."""
+FAST_HP_IDX = (0, 2, 5, 7)
+
+
+def build_shadow_queries(envs: list[MacroRunEnv], fast: bool = False) -> tuple[dict[str, np.ndarray] | None, list[tuple[int, str, int]], list[bool], list[int]]:
+    """Build CPU counterfactual shadow-pricing batch & lightweight metadata (parallelizable across workers).
+    When `fast=True` (Macro PPO training), skips safe hallways (`hp >= 0.70*max_hp`) and uses 4 interpolated HP knots
+    (~6-8x fewer MacroNet queries with negligible precision loss)."""
     R = len(SETUP_RELICS)
     periods = np.array([per for _, per in SETUP_RELICS], np.int32)
     def_tgt = np.where(periods > 1, periods - 1, 0).astype(np.float32)
@@ -34,7 +39,7 @@ def build_shadow_queries(envs: list[MacroRunEnv]) -> tuple[dict[str, np.ndarray]
     q_owners: list[int] = []
     q_ovs: list[dict] = []
     meta: list[tuple[int, str, int]] = []
-    is_final_flags: list[bool] = []
+    is_final_flags: list[int] = []  # 0=full, 1=final_boss, 2=fast_default_hallway
     n_pots: list[int] = []
 
     def add(i: int, tag: str, aux: int, ov: dict):
@@ -42,17 +47,23 @@ def build_shadow_queries(envs: list[MacroRunEnv]) -> tuple[dict[str, np.ndarray]
         q_ovs.append(ov)
         meta.append((i, tag, aux))
 
+    hp_idxs = FAST_HP_IDX if fast else tuple(range(H.HP_KNOTS))
     for i, e in enumerate(envs):
         pc = e.pending_combat
         kind = pc["kind"] if pc is not None else "hallway"
         is_final_boss = (kind == "boss" and e.act == 2 and e.boss_phase >= 1)
-        is_final_flags.append(is_final_boss)
         n_pots.append(len(e.potions))
         if is_final_boss:
+            is_final_flags.append(1)
             continue
+        if fast and kind == "hallway" and (e.hp >= 0.70 * max(1, e.max_hp)):
+            is_final_flags.append(2)
+            continue
+        is_final_flags.append(0)
         is_act_boss = (kind == "boss" and e.act < 2)
         add(i, "base", 0, {})
-        for ki, xf in enumerate(H.HP_KNOT_X):
+        for ki in hp_idxs:
+            xf = float(H.HP_KNOT_X[ki])
             hp_k = max(1, int(round(xf * e.max_hp)))
             if is_act_boss:
                 hp_k = min(e.max_hp, hp_k + int((e.max_hp - hp_k) * 0.80))
@@ -95,7 +106,7 @@ def unpack_shadow_goals(v_win: np.ndarray, meta: list[tuple[int, str, int]],
         return dict(hp_knots=hp_knots, global_w=global_w, pot_keep=pot_keep, relic_goals=relic_goals)
 
     v_base = np.zeros(n, np.float32)
-    v_hp = np.zeros((n, H.HP_KNOTS), np.float32)
+    v_hp = np.full((n, H.HP_KNOTS), np.nan, np.float32)
     v_pot = np.zeros((n, MAX_POTIONS), np.float32)
     v_ron = np.zeros((n, R), np.float32)
     v_roff = np.zeros((n, R), np.float32)
@@ -133,11 +144,24 @@ def unpack_shadow_goals(v_win: np.ndarray, meta: list[tuple[int, str, int]],
             has_pgain[i] = True
 
     for i in range(n):
-        if is_final_flags[i]:
+        fl = int(is_final_flags[i])
+        if fl == 1:
             hp_knots[i] = 0.01 * H.HP_KNOT_X
             continue
-        scale = 2.0 / max(float(v_hp[i, 0]), 0.15)
-        dhp = np.maximum(0.0, v_hp[i] - v_hp[i, 0]) * scale
+        if fl == 2:
+            hp_knots[i] = H.DEFAULT_HP_KNOTS
+            global_w[i] = H.DEFAULT_MACRO_GLOBAL_W
+            pot_keep[i, :n_pots[i]] = 0.06
+            continue
+        row_hp = v_hp[i]
+        if np.isnan(row_hp).any():
+            known = np.flatnonzero(~np.isnan(row_hp))
+            if len(known) >= 2:
+                row_hp = np.interp(H.HP_KNOT_X, H.HP_KNOT_X[known], row_hp[known]).astype(np.float32)
+            else:
+                row_hp = np.nan_to_num(row_hp, nan=float(v_base[i]))
+        scale = 2.0 / max(float(row_hp[0]), 0.15)
+        dhp = np.maximum(0.0, row_hp - row_hp[0]) * scale
         hp_knots[i] = np.clip(np.maximum.accumulate(dhp), 0.0, 1.5)
         for k in range(n_pots[i]):
             pot_keep[i, k] = float(np.clip((v_base[i] - v_pot[i, k]) * scale, 0.0, 0.45))

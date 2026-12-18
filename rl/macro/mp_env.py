@@ -196,7 +196,7 @@ def _worker_loop(conn, wid: int, offset_w: int, n_local: int, seed: int, charact
                         active_c.append(i)
                 c_envs = [envs[i] for i in active_c]
                 scens = [e.pending_combat["scenario"] for e in c_envs]
-                sh_pack = build_shadow_queries(c_envs) if (need_shadow and c_envs) else None
+                sh_pack = build_shadow_queries(c_envs, fast=True) if (need_shadow and c_envs) else None
                 conn.send((active_c, fur_done, scens, sh_pack))
             elif op == "COMBAT_APPLY":
                 _, active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w, prog_w, char_probs, need_phi = cmd
