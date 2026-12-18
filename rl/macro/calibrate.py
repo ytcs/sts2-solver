@@ -129,13 +129,13 @@ def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42, fil
 
 
 @torch.no_grad()
-def eval_metrics(net, obs, cls, goals, idx, kind=None, mb=1024, amp=False):
+def eval_metrics(net, obs, cls, goals, idx, kind=None, row_w=None, mb=1024, amp=False):
     net.eval()
     is_eg = isinstance(net, EntityTransformer) and net.entity_goals
     C, SEC = net.C, net.SEC
     e_off, e_stride, e_max = SEC["enemies"][0], C["ENEMY_F"], C["OBS_MAX_ENEMIES"]
     p_win = np.empty(len(idx), np.float32)
-    nll_sum = 0.0
+    nll_arr = np.empty(len(idx), np.float32)
     for s0 in range(0, len(idx), mb):
         ib = idx[s0:s0 + mb]
         ob_np = obs[ib]
@@ -151,9 +151,12 @@ def eval_metrics(net, obs, cls, goals, idx, kind=None, mb=1024, amp=False):
                 ol = net.heads_out(ot, E=E_b, L=64, has_dec=False)
         pr = torch.softmax(ol.float(), 1)
         p_win[s0:s0 + len(ib)] = (1.0 - pr[:, 0]).cpu().numpy()
-        nll_sum += float(-(hl_gauss(ct) * F.log_softmax(ol.float(), 1)).sum(1).sum().item())
+        nll_arr[s0:s0 + len(ib)] = (-(hl_gauss(ct) * F.log_softmax(ol.float(), 1)).sum(1)).cpu().numpy()
     y = (cls[idx] > 0).astype(np.float32)
-    brier = float(np.mean((p_win - y) ** 2))
+    w = row_w[idx] if row_w is not None else np.ones(len(idx), np.float32)
+    w_sum = float(w.sum()) + 1e-9
+    brier = float(np.sum(w * (p_win - y) ** 2) / w_sum)
+    nll_w = float(np.sum(w * nll_arr) / w_sum)
     order = np.argsort(p_win)
     dec_bias = []
     for d in range(10):
@@ -169,7 +172,7 @@ def eval_metrics(net, obs, cls, goals, idx, kind=None, mb=1024, amp=False):
             sel = (ki == kv)
             if sel.any():
                 by_k[kn] = (float(p_win[sel].mean()), float(y[sel].mean()), int(sel.sum()))
-    return dict(nll=nll_sum / max(len(idx), 1), brier=brier, dec_mean=float(np.mean(dec_bias)), dec_max=float(np.max(dec_bias)),
+    return dict(nll=nll_w, brier=brier, dec_mean=float(np.mean(dec_bias)), dec_max=float(np.max(dec_bias)),
                 pred_win=float(p_win.mean()), true_win=float(y.mean()), by_k=by_k)
 
 
@@ -217,7 +220,7 @@ def main():
     def _fmt_k(m):
         return " ".join(f"{k}={p:.2f}/{t:.2f}(n={n})" for k, (p, t, n) in m.get("by_k", {}).items())
 
-    before = eval_metrics(net, obs, cls, goals, hold_idx, kind=kind, mb=a.mb, amp=a.amp)
+    before = eval_metrics(net, obs, cls, goals, hold_idx, kind=kind, row_w=row_w, mb=a.mb, amp=a.amp)
     print(f"Calibrate {a.init} on {N:,} rows ({n_base:,} fights x {a.shuffles} shuf, load {time.time()-t0:.1f}s)", flush=True)
     print(f"  before: nll={before['nll']:.4f} brier={before['brier']:.4f} dec_bias={before['dec_mean']:.3f}(max {before['dec_max']:.3f}) "
           f"pred_win={before['pred_win']:.3f} true_win={before['true_win']:.3f} | {_fmt_k(before)}", flush=True)
@@ -303,13 +306,15 @@ def main():
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
 
-        m_ep = eval_metrics(net, obs, cls, goals, hold_idx, kind=kind, mb=a.mb, amp=a.amp)
+        m_ep = eval_metrics(net, obs, cls, goals, hold_idx, kind=kind, row_w=row_w, mb=a.mb, amp=a.amp)
         if m_ep["nll"] < best_nll:
             best_nll = m_ep["nll"]
             best_sd = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+        if ep in (1, 3, 6, 9, a.epochs):
+            print(f"  ep {ep:2d}/{a.epochs}: wnll={m_ep['nll']:.4f} wbrier={m_ep['brier']:.4f} | {_fmt_k(m_ep)}", flush=True)
 
     net.load_state_dict(best_sd)
-    after = eval_metrics(net, obs, cls, goals, hold_idx, kind=kind, mb=a.mb, amp=a.amp)
+    after = eval_metrics(net, obs, cls, goals, hold_idx, kind=kind, row_w=row_w, mb=a.mb, amp=a.amp)
     print(f"  after : nll={after['nll']:.4f} brier={after['brier']:.4f} dec_bias={after['dec_mean']:.3f}(max {after['dec_max']:.3f}) "
           f"pred_win={after['pred_win']:.3f} true_win={after['true_win']:.3f} | {_fmt_k(after)}", flush=True)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
