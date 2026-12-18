@@ -237,9 +237,13 @@ def main():
     row_w = np.concatenate([row_w_real, np.full(n_aug, 1.5, np.float32)]) if n_aug > 0 else row_w_real
     row_w /= row_w.mean()
 
+    w_ho_np = row_w[ho_i]
+    w_ho_sum = float(w_ho_np.sum())
+    ho_boss = (kind_np[ho_i] == 2)
     t_win_ho = 1.0 - P_t[ho_i, 0]
-    brier_teacher = float(np.mean((t_win_ho - true_win[ho_i]) ** 2))
-    print(f"  Teacher holdout (n={nh}): brier={brier_teacher:.4f} pred_win={t_win_ho.mean():.3f} true_win={true_win[ho_i].mean():.3f}", flush=True)
+    brier_teacher = float(np.sum(w_ho_np * (t_win_ho - true_win[ho_i]) ** 2) / w_ho_sum)
+    brier_t_boss = float(np.mean((t_win_ho[ho_boss] - true_win[ho_i][ho_boss]) ** 2)) if ho_boss.any() else 0.0
+    print(f"  Teacher holdout (n={nh}, boss={int(ho_boss.sum())}): wbrier={brier_teacher:.4f} boss_brier={brier_t_boss:.4f} pred_win={t_win_ho.mean():.3f} true_win={true_win[ho_i].mean():.3f}", flush=True)
 
     if a.init:
         student = load_pred_lite(a.init, dev=DEV).train()
@@ -312,13 +316,14 @@ def main():
             ol, _, _, _ = student(bt, goals=gt)
             p_ho = torch.softmax(ol.float(), 1).cpu().numpy()
             pw_ho = 1.0 - p_ho[:, 0]
-            brier = float(np.mean((pw_ho - true_win[ho_i]) ** 2))
+            brier = float(np.sum(w_ho_np * (pw_ho - true_win[ho_i]) ** 2) / w_ho_sum)
+            boss_brier = float(np.mean((pw_ho[ho_boss] - true_win[ho_i][ho_boss]) ** 2)) if ho_boss.any() else brier
             mae_t = float(np.mean(np.abs(pw_ho - t_win_ho)))
             if brier < best_brier:
                 best_brier = brier
                 best_sd = {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}
         if ep in (1, 5, 10, 15, 20, a.epochs):
-            print(f"  ep {ep:2d}/{a.epochs}: brier={brier:.4f} (teacher={brier_teacher:.4f}, d={brier-brier_teacher:+.4f}) mae_vs_teacher={mae_t:.4f} pred_win={pw_ho.mean():.3f} ({time.time()-t0:.1f}s)", flush=True)
+            print(f"  ep {ep:2d}/{a.epochs}: wbrier={brier:.4f} boss_brier={boss_brier:.4f} (teacher={brier_teacher:.4f}) mae_t={mae_t:.4f} pred_win={pw_ho.mean():.3f} ({time.time()-t0:.1f}s)", flush=True)
 
     student.load_state_dict(best_sd)
     student.eval()
