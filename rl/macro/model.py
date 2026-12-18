@@ -897,7 +897,7 @@ class StaticMacroRunner:
                          trim: tuple[int, int, int], dev=DEV, amp: bool = True):
         """Copy contiguous host byte slab in 1 single H2D DMA + replay CUDA-graphed static compiled `MacroNet`."""
         n = spec[0][1][0]
-        if not self.enabled:
+        if not self.enabled or getattr(self.net, "_use_jagged", False):
             gpu_slab = host_slab_t.to(dev, non_blocking=True)
             bt = self._unpack_slab_gpu(gpu_slab, spec)
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):

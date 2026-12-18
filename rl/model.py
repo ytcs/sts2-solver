@@ -229,9 +229,11 @@ class Net(nn.Module):
         for k in ("sc", "esc", "inum"):
             self.register_buffer(f"{k}_rec", getattr(self, f"{k}_div").reciprocal(), persistent=False)
         self._pile_fused_w = None
+        self._pile_fused_ver = None
 
     def train(self, mode: bool = True):
         self._pile_fused_w = None
+        self._pile_fused_ver = None
         return super().train(mode)
 
     def encode(self, obs, E=None, L=None, has_dec=None, rows=None, rows_w=None):
@@ -692,9 +694,11 @@ class EntityTransformer(nn.Module):
         for k in ("sc", "esc", "inum"):
             self.register_buffer(f"{k}_rec", getattr(self, f"{k}_div").reciprocal(), persistent=False)
         self._pile_fused_w = None
+        self._pile_fused_ver = None
 
     def train(self, mode: bool = True):
         self._pile_fused_w = None
+        self._pile_fused_ver = None
         return super().train(mode)
 
     def _v3_creatures(self, obs, pw, E):
@@ -939,9 +943,12 @@ class EntityTransformer(nn.Module):
         p_w = torch.stack([1.0 - p_up, p_up], -1) / 4.0
         if not self.training:
             fw = self._pile_fused_w
-            if fw is None or fw.device != self.pile.emb.weight.device or fw.dtype != self.pile.emb.weight.dtype:
-                fw = torch.cat([self.pile.emb.weight, self.pile_x.emb.weight], dim=-1).contiguous()
+            ver = (self.pile.emb.weight._version, self.pile_x.emb.weight._version)
+            if fw is None or self._pile_fused_ver != ver or fw.device != self.pile.emb.weight.device or fw.dtype != self.pile.emb.weight.dtype:
+                with torch.no_grad():
+                    fw = torch.cat([self.pile.emb.weight, self.pile_x.emb.weight], dim=-1).contiguous()
                 self._pile_fused_w = fw
+                self._pile_fused_ver = ver
             nz_b = p_ids > 0
             full_p = (p_ids.unsqueeze(-1) + self.pile.offs * nz_b.unsqueeze(-1)).reshape(-1, L_max * 2)
             psw_p = (p_w * nz_b.unsqueeze(-1)).reshape(-1, L_max * 2)

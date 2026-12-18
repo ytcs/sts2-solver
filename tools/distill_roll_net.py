@@ -20,6 +20,8 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "rl"))
 import exit as ex  # noqa: E402
+import heads as H  # noqa: E402
+import sts2  # noqa: E402
 from model import DEV, EntityTransformer, FastRollNet, load  # noqa: E402
 
 
@@ -80,36 +82,53 @@ def main():
     use_amp = (DEV.type == "cuda")
     C, SEC = teacher.C, teacher.SEC
     e_off, e_stride, e_max, dec_col = SEC["enemies"][0], C["ENEMY_F"], C["OBS_MAX_ENEMIES"], SEC["decision"][0]
+    pile_offs = tuple(SEC[n][0] for n in ("draw", "discard", "exhaust"))
 
     def _shp(obs_np):
         occ = (obs_np[:, e_off:e_off + e_max * e_stride:e_stride] > 0.5).any(0)
         E_b = int(np.flatnonzero(occ)[-1]) + 1 if occ.any() else 1
+        L_b = 1
+        for po in pile_offs:
+            L_b = max(L_b, int((obs_np[:, po:po + 128:2] > 0).sum(1).max()))
+        L_b = min(64, max(1, L_b))
         d_rows = np.flatnonzero(obs_np[:, dec_col] > 0.5)
         if len(d_rows) == 0:
-            return dict(E=E_b, L=64, has_dec=False)
-        return dict(E=E_b, L=64, rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))
+            return dict(E=E_b, L=L_b, has_dec=False)
+        return dict(E=E_b, L=L_b, rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))
+
+    # Sample diverse entity goals when distilling entity_goals models so price_enc/pot_keep weights are well-trained!
+    ho_goals = H.sample_goals(rng, len(ho_obs), sts2.SETUP_RELICS, max_potions=C["MAX_POTIONS"], mode="mix") if is_eg else None
 
     # Replay all train rows ONCE and cache teacher top-probs ONCE (eliminates 4x Rust replays + 4x frozen teacher passes!)
     tr_obs_l, tr_mask_l, tr_tp_l = [], [], []
+    tr_g_l = {k: [] for k in ("hp_knots", "global_w", "pot_keep", "relic_goals")} if is_eg else None
     with torch.no_grad():
         for c0 in range(0, len(tr), a.chunk):
             rows = data.rows([tr[i] for i in range(c0, min(c0 + a.chunk, len(tr)))])
+            if not rows:
+                continue
             o_c, m_c = rows[0], rows[1]
             tr_obs_l.append(o_c)
             tr_mask_l.append(m_c)
+            g_c = H.sample_goals(rng, len(o_c), sts2.SETUP_RELICS, max_potions=C["MAX_POTIONS"], mode="mix") if is_eg else None
+            if is_eg:
+                for k in tr_g_l:
+                    tr_g_l[k].append(g_c[k])
             tp_c = np.empty((len(o_c), m_c.shape[1]), np.float16)
             for s0 in range(0, len(o_c), a.mb):
                 s1 = min(s0 + a.mb, len(o_c))
                 ob = torch.from_numpy(o_c[s0:s1]).to(DEV, non_blocking=True)
                 mk = torch.from_numpy(m_c[s0:s1]).to(DEV, non_blocking=True)
+                gt = ({k: torch.from_numpy(v[s0:s1]).to(DEV, non_blocking=True) for k, v in g_c.items()} if is_eg else None)
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
-                    t_lg = teacher(ob, mk, value=False, **_shp(o_c[s0:s1]))[0].float()
+                    t_lg = teacher(ob, mk, value=False, goals=gt, **_shp(o_c[s0:s1]))[0].float()
                 tp_c[s0:s1] = F.softmax(t_lg / a.temp, dim=-1).cpu().numpy().astype(np.float16)
             tr_tp_l.append(tp_c)
     tr_obs = np.concatenate(tr_obs_l, axis=0)
     tr_mask = np.concatenate(tr_mask_l, axis=0)
     tr_tp = np.concatenate(tr_tp_l, axis=0)
-    del tr_obs_l, tr_mask_l, tr_tp_l
+    tr_goals = {k: np.concatenate(v, axis=0) for k, v in tr_g_l.items()} if is_eg else None
+    del tr_obs_l, tr_mask_l, tr_tp_l, tr_g_l
     print(f"Cached {len(tr_obs):,} train rows + teacher targets in {time.time() - t0:.1f}s", flush=True)
 
     @torch.no_grad()
@@ -121,9 +140,10 @@ def main():
             shp = _shp(ho_obs[s0:s1])
             ob = torch.from_numpy(ho_obs[s0:s1]).to(DEV, non_blocking=True)
             mk = torch.from_numpy(ho_mask[s0:s1]).to(DEV, non_blocking=True)
+            gt = ({k: torch.from_numpy(v[s0:s1]).to(DEV, non_blocking=True) for k, v in ho_goals.items()} if is_eg else None)
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
-                t_lg = teacher(ob, mk, value=False, **shp)[0].float()
-                s_lg = student(ob, mk, value=False, **shp)[0].float()
+                t_lg = teacher(ob, mk, value=False, goals=gt, **shp)[0].float()
+                s_lg = student(ob, mk, value=False, goals=gt, **shp)[0].float()
             t_p = F.softmax(t_lg / a.temp, dim=-1)
             s_lp = F.log_softmax(s_lg / a.temp, dim=-1)
             t_lp = F.log_softmax(t_lg / a.temp, dim=-1)
@@ -149,8 +169,9 @@ def main():
             ob = torch.from_numpy(ob_np).to(DEV, non_blocking=True)
             mk = torch.from_numpy(tr_mask[ib]).to(DEV, non_blocking=True)
             t_p = torch.from_numpy(tr_tp[ib]).to(DEV, non_blocking=True).float()
+            gt = ({k: torch.from_numpy(v[ib]).to(DEV, non_blocking=True) for k, v in tr_goals.items()} if is_eg else None)
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
-                s_lg = student(ob, mk, value=False, **shp)[0].float()
+                s_lg = student(ob, mk, value=False, goals=gt, **shp)[0].float()
             s_lp = F.log_softmax(s_lg / a.temp, dim=-1)
             t_lp = torch.log(t_p.clamp(min=1e-8))
             loss = (t_p * (t_lp - s_lp)).sum(-1).mean()

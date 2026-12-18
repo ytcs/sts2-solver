@@ -1161,19 +1161,34 @@ impl Block {
             let best1 = scored[0].0;
             // Conservative paired-world early stop + certainty mop-up / hopeless-loss Stage-2 skip
             let w_cur = &sh.worth[self.scen as usize];
-            let (lo, hi) = if w_cur.table {
+            let (lo, hi_u) = if w_cur.table {
                 (w_cur.u[0], w_cur.u.iter().copied().fold(f32::NEG_INFINITY, f32::max))
             } else {
                 (cfg.loss, cfg.win + cfg.hp_bonus)
             };
-            let span = (hi - lo).max(1e-3);
+            let span = (hi_u - lo).max(1e-3);
             let margin = if w_cur.table {
                 0.45 * (span / (cfg.win + cfg.hp_bonus - cfg.loss)).max(0.05)
             } else {
                 0.45
             };
+            // Account for root potion + owned setup-relic bonuses so shadow-priced tables never trigger mop_up on sloppy wins
+            let root_pot_hi: f32 = if w_cur.table && w_cur.has_pot {
+                let r0 = root_of(&self.main, self.scen, self.exact_root);
+                (0..POT).filter(|&p| r0.pots[p] != u16::MAX).map(|p| w_cur.pot[p][HEAD_NB]).sum()
+            } else {
+                0.0
+            };
+            let root_sr_hi: f32 = if w_cur.table && w_cur.has_extra {
+                let (_, _, g0) = crate::EpisodeDetails::of(&self.main, &self.exact_root, OUTCOME_WIN);
+                (0..crate::N_SETUP_RELICS).filter(|&k| g0.relic_val[k] >= 0).map(|k| w_cur.relic_bonus[k].max(0.0)).sum()
+            } else {
+                0.0
+            };
+            let hi = hi_u + root_pot_hi + root_sr_hi;
+            let has_pos_global = w_cur.table && w_cur.has_extra && w_cur.global_w.iter().any(|&gw| gw > 1e-4);
             let b_slot = self.sh_slot[best1] as usize;
-            let mop_up = !self.known[best1] && best1 == 0 && (0..k).all(|f| self.sims[b_slot * k + f].est >= hi - 0.025 * span);
+            let mop_up = !has_pos_global && !self.known[best1] && best1 == 0 && (0..k).all(|f| self.sims[b_slot * k + f].est >= hi - 0.025 * span);
             let hopeless = scored.iter().all(|&(j, _)| {
                 if self.known[j] {
                     self.qs[j] <= lo + 0.02 * span

@@ -244,7 +244,7 @@ class Data:
             out[5].append(last)
             out[6].append(np.repeat(p["death"][p["f_scen"][fs]], np.diff(soff)))
             out[7].append(p["qw"][sel])
-        return [np.concatenate(x) for x in out]
+        return [np.concatenate(x) for x in out] if out[0] else []
 
 
 def hl_gauss(cls, sigma):
@@ -315,7 +315,7 @@ def train(a):
     @torch.no_grad()
     def _build_cached(fights, use_td: bool):
         """Replay Rust fights ONCE and precompute anchored policy + TD(lambda) targets in 1 fused `prior` pass."""
-        obs_l, mask_l, tp_l, tv_l, qw_l = [], [], [], [], []
+        obs_l, mask_l, tp_l, tv_l, qw_l, e_l, l_l, dec_l = [], [], [], [], [], [], [], []
         for c0 in range(0, len(fights), a.chunk):
             r = data.rows(fights[c0:c0 + a.chunk])
             if not r:
@@ -329,7 +329,7 @@ def train(a):
                 b1 = min(b0 + a.mb, n_c)
                 shp = _shp_from_meta(e_r[b0:b1], l_r[b0:b1], dec_r[b0:b1])
                 ob = torch.from_numpy(o_c[b0:b1]).to(DEV, non_blocking=True)
-                mk = torch.from_numpy(m_c[b0:b1]).to(DEV, non_blocking=True).long()
+                mk = torch.from_numpy(m_c[b0:b1]).to(DEV, non_blocking=True)
                 op = torch.from_numpy(op_c[b0:b1].astype(np.int64)).to(DEV, non_blocking=True)
                 sh = a.c * torch.from_numpy(qn_c[b0:b1]).to(DEV, non_blocking=True)
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
@@ -349,12 +349,21 @@ def train(a):
             else:
                 tv_c = tv_raw.astype(np.float16)
             obs_l.append(o_c); mask_l.append(m_c); tp_l.append(tp_c); tv_l.append(tv_c); qw_l.append(qw_c)
+            e_l.append(e_r); l_l.append(l_r); dec_l.append(dec_r)
         o_all = np.concatenate(obs_l, axis=0)
-        e_all, l_all, dec_all = _row_meta(o_all)
+        m_all = np.concatenate(mask_l, axis=0)
+        tp_all = np.concatenate(tp_l, axis=0)
+        tv_all = np.concatenate(tv_l, axis=0)
+        qw_all = np.concatenate(qw_l, axis=0)
+        on_gpu = (DEV.type == "cuda" and o_all.nbytes <= 6 * (1 << 30))
         return dict(
-            obs=o_all, mask=np.concatenate(mask_l, axis=0),
-            tp=np.concatenate(tp_l, axis=0), tv=np.concatenate(tv_l, axis=0),
-            qw=np.concatenate(qw_l, axis=0), e=e_all, l=l_all, dec=dec_all,
+            on_gpu=on_gpu,
+            obs=torch.from_numpy(o_all).to(DEV) if on_gpu else o_all,
+            mask=torch.from_numpy(m_all).to(DEV) if on_gpu else m_all,
+            tp=torch.from_numpy(tp_all).to(DEV) if on_gpu else tp_all,
+            tv=torch.from_numpy(tv_all).to(DEV) if on_gpu else tv_all,
+            qw=torch.from_numpy(qw_all).to(DEV) if on_gpu else qw_all,
+            e=np.concatenate(e_l, axis=0), l=np.concatenate(l_l, axis=0), dec=np.concatenate(dec_l, axis=0),
         )
 
     tr_c = _build_cached(tr, use_td=(a.value_target == "td"))
@@ -369,17 +378,27 @@ def train(a):
     opt = torch.optim.AdamW(groups, lr=a.lr, weight_decay=1e-4, fused=(DEV.type == "cuda"))
     print(f"{len(data)} fights ({len(tr)} train={len(tr_c['obs']):,} rows, {len(hold)} holdout={len(ho_c['obs']):,} rows) cached in {time.time() - t_cache0:.1f}s, init {a.init}, policy anchored (c={a.c:g}, q-gap weighted)", flush=True)
 
+    init_args = torch.load(a.init, map_location="cpu", weights_only=False).get("args", {})
+
     def _mb_loss(c_dict, ib, use_qw: bool):
         shp = _shp_from_meta(c_dict["e"][ib], c_dict["l"][ib], c_dict["dec"][ib])
-        ob = torch.from_numpy(c_dict["obs"][ib]).to(DEV, non_blocking=True)
-        mk = torch.from_numpy(c_dict["mask"][ib]).to(DEV, non_blocking=True).long()
-        tp = torch.from_numpy(c_dict["tp"][ib]).to(DEV, non_blocking=True).float()
-        tv = torch.from_numpy(c_dict["tv"][ib]).to(DEV, non_blocking=True).float()
+        if c_dict["on_gpu"]:
+            ibt = ib if isinstance(ib, slice) else torch.from_numpy(ib).to(DEV, non_blocking=True)
+            ob = c_dict["obs"][ibt]
+            mk = c_dict["mask"][ibt]
+            tp = c_dict["tp"][ibt].float()
+            tv = c_dict["tv"][ibt].float()
+            qw = c_dict["qw"][ibt] if (use_qw and a.qgap_weight) else None
+        else:
+            ob = torch.from_numpy(c_dict["obs"][ib]).to(DEV, non_blocking=True)
+            mk = torch.from_numpy(c_dict["mask"][ib]).to(DEV, non_blocking=True)
+            tp = torch.from_numpy(c_dict["tp"][ib]).to(DEV, non_blocking=True).float()
+            tv = torch.from_numpy(c_dict["tv"][ib]).to(DEV, non_blocking=True).float()
+            qw = torch.from_numpy(c_dict["qw"][ib]).to(DEV, non_blocking=True) if (use_qw and a.qgap_weight) else None
         with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
             lg, _, ol = net(ob, mk, outcome=True, **shp)[:3]
         pl_row = -(tp * F.log_softmax(lg.float(), 1).clamp(min=-30)).sum(1)
-        if use_qw and a.qgap_weight:
-            qw = torch.from_numpy(c_dict["qw"][ib]).to(DEV, non_blocking=True)
+        if qw is not None:
             pl = (pl_row * qw).sum() / qw.sum().clamp(min=1e-6)
         else:
             pl = pl_row.mean()
@@ -428,8 +447,7 @@ def train(a):
         st = (st_gpu / max(nb, 1)).cpu().numpy()
         ho_p, ho_v = evaluate()
         print(f"ep {ep + 1}/{a.epochs} rows {n_tr:,} policy {st[0]:.4f} outcome {st[1]:.4f} | holdout {ho_p:.4f} / {ho_v:.4f} lr {lr:.2e} ({time.time() - t0:.1f}s)", flush=True)
-        ck = torch.load(a.init, map_location="cpu", weights_only=False)
-        torch.save({"net": net.state_dict(), "args": ck.get("args", {}), "exit": vars(a) | {"epoch": ep}}, a.out)
+        torch.save({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "args": init_args, "exit": vars(a) | {"epoch": ep}}, a.out)
     print(f"-> {a.out}", flush=True)
 
 

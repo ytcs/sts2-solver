@@ -145,14 +145,14 @@ def encode_env_lite_into(e, views: dict[str, np.ndarray], idx: int, encounter: s
 def encode_scenarios_lite(scens: list[dict]) -> dict[str, np.ndarray]:
     """Encode a list of combat scenario dicts into compact numpy arrays for `PredLite` (~50x faster than FightStarts)."""
     B = len(scens)
-    deck_cid = np.zeros((B, MAX_DECK_SLOTS), np.int64)
-    deck_upg = np.zeros((B, MAX_DECK_SLOTS), np.int64)
-    deck_enc = np.zeros((B, MAX_DECK_SLOTS), np.int64)
+    deck_cid = np.zeros((B, MAX_DECK_SLOTS), np.int16)
+    deck_upg = np.zeros((B, MAX_DECK_SLOTS), np.uint8)
+    deck_enc = np.zeros((B, MAX_DECK_SLOTS), np.uint8)
     deck_cnt = np.zeros((B, MAX_DECK_SLOTS), np.float32)
-    rel_id = np.zeros((B, MAX_REL_SLOTS), np.int64)
-    pot_id = np.zeros((B, MAX_POTIONS), np.int64)
-    enc_id = np.zeros(B, np.int64)
-    char_id = np.zeros(B, np.int64)
+    rel_id = np.zeros((B, MAX_REL_SLOTS), np.int16)
+    pot_id = np.zeros((B, MAX_POTIONS), np.int16)
+    enc_id = np.zeros(B, np.int16)
+    char_id = np.zeros(B, np.uint8)
     scal = np.zeros((B, SCALAR_DIM), np.float32)
 
     for i, sc in enumerate(scens):

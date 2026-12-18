@@ -54,7 +54,8 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
             break
         active = np.flatnonzero(~done_mask)
         b_np = encode_run_batch([vec.envs[i] for i in active])
-        lg, _ = macro_net(to_device(b_np, dev=dev), policy=True, trim=batch_trim_lens(b_np))
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+            lg, _ = macro_net(to_device(b_np, dev=dev), policy=True, trim=batch_trim_lens(b_np))
         a_act = lg.argmax(1).cpu().numpy().astype(np.int32)
         actions = np.zeros(n_runs, np.int32)
         actions[active] = a_act
@@ -364,7 +365,7 @@ def train(a):
                                 _record_eps(ep_stats)
                             if still_c:
                                 any_still_c = True
-                                w_state[w] = ([], None, None, next_nc, (1, 1, 1))
+                                w_state[w] = ([], None, w_state[w][2], next_nc, (1, 1, 1))
                             else:
                                 prev_ch = w_state[w][2]
                                 merged_ch = (prev_ch + next_phi) if (prev_ch and next_phi) else (next_phi or prev_ch)
@@ -518,7 +519,7 @@ def train(a):
                         if parts:
                             used_slots = np.concatenate(parts)
                             new_vals = backend.predict_pbrs_shm(mp_pool.pl_pbrs, used_slots, PBRS_PROBES)
-                            slot_vals = np.empty(N * per_e, np.float32)
+                            slot_vals = np.zeros(N * per_e, np.float32)
                             slot_vals[used_slots] = new_vals
                             pid_m = mp_pool.phi_id
                             cpid = mp_pool.cur_phi_id

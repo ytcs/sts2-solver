@@ -528,13 +528,13 @@ class FastSearch:
         calls = []
         if n_pol:
             pk_arr = G["pol_kind"][:n_pol]
-            Ep, Lp = (GRAPH_E, 64) if ((pk_arr & 4) != 0).any() else (4, 32)
             sim = (pk_arr & 1) != 0
             dec = (pk_arr & 2) != 0
             split = self.roll_net is not self.net
             for use_main in ((False, True) if split else (None,)):
                 sel = np.ones(n_pol, bool) if use_main is None else (sim != use_main)
                 if sel.any():
+                    Ep, Lp = (GRAPH_E, 64) if ((pk_arr[sel] & 4) != 0).any() else (4, 32)
                     fn = self._pol_graph(self.net if (use_main or not split) else self.roll_net, g_dim=g_dim, E_cap=Ep, L_cap=Lp)
                     calls.append((fn, sel, fn.rows_plan(dec[sel])))
         if n_val:
