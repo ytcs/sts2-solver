@@ -962,7 +962,7 @@ def main():
     ap.add_argument("--progress-mode", choices=["linear", "convex"], default="convex", help="convex rewards Act 2/3 Boss kills heavily instead of cowardly Act 1/2 floor-farming")
     ap.add_argument("--progress-zero-win", type=float, default=0.25, help="win rate at which progress_coef reaches 0.0 (pure P(win) thereafter)")
     ap.add_argument("--pbrs-coef", type=float, default=0.0, help="annealed permanent deck-power shaping weight (zero HP/gold bias, zero death penalty)")
-    ap.add_argument("--pbrs-probes", type=int, choices=[1, 2, 4], default=2, help="number of boss probes per unique deck mutation (2 = Act1+Act2, 2x faster than 4)")
+    ap.add_argument("--pbrs-probes", type=int, choices=[1, 2, 3, 4], default=2, help="number of boss probes per unique deck mutation (2 = Act1+Act2, 3 = +TEST_SUBJECT, 4 = +Act0)")
     ap.add_argument("--single-boss", action="store_true", help="Option B curriculum bridge: win on Act 3 Boss #1 before flipping to full A10 double-boss")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--no-compile", action="store_true", help="disable static-bucket torch.compile on CUDA")
