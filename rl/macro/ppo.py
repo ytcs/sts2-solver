@@ -187,11 +187,6 @@ def train(a):
     net_params = list(net.parameters())
     ema_params = list(ema_net.parameters()) if ema_net is not None else []
     N, T = a.envs, a.horizon
-    run_net = StaticMacroRunner(net, compile_cuda=use_compile, train_b=a.mb, pol_b=N, state_b=1024)
-    run_ema = StaticMacroRunner(ema_net, compile_cuda=use_compile, train_b=a.mb, pol_b=N, state_b=1024) if ema_net is not None else None
-
-    opt = torch.optim.AdamW(net_params, lr=a.lr, weight_decay=a.wd, eps=1e-5, fused=(DEV.type == "cuda"))
-    amp = a.amp and DEV.type == "cuda"
     auto_w = min(12, max(4, (os.cpu_count() or 8) // 2))
     n_workers = a.workers if a.workers >= 0 else (auto_w if (a.backend == "predictor" and N >= 64) else 0)
     if a.backend != "predictor":
@@ -200,8 +195,16 @@ def train(a):
         n_workers = 1
     mp_pool = ParallelMacroPool(N, T, n_workers, seed=a.seed, character=a.character, progress_mode=a.progress_mode, is_eg=backend.is_eg, single_boss=a.single_boss) if n_workers > 0 else None
     vec = VecMacroEnv(N, backend, seed=a.seed, character=a.character, single_boss=a.single_boss) if mp_pool is None else None
+    n_groups = (a.groups if a.groups >= 1 else (2 if n_workers >= 2 else 1)) if mp_pool is not None else 1
+    groups_spec = mp_pool.group_slices(n_groups) if mp_pool is not None else []
+    pol_b = max((e1 - e0 for _, e0, e1 in groups_spec), default=N)
+    run_net = StaticMacroRunner(net, compile_cuda=use_compile, train_b=a.mb, pol_b=pol_b, state_b=1024)
+    run_ema = StaticMacroRunner(ema_net, compile_cuda=use_compile, train_b=a.mb, pol_b=pol_b, state_b=1024) if ema_net is not None else None
+
+    opt = torch.optim.AdamW(net_params, lr=a.lr, weight_decay=a.wd, eps=1e-5, fused=(DEV.type == "cuda"))
+    amp = a.amp and DEV.type == "cuda"
     n_params = sum(p.numel() for p in net_params)
-    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params), dev={DEV}, amp={amp}, compile={run_net.enabled}, workers={n_workers}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}(min_w={a.shadow_min_win:.2f}), single_boss={a.single_boss}", flush=True)
+    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params), dev={DEV}, amp={amp}, compile={run_net.enabled}, workers={n_workers}, groups={n_groups}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}(min_w={a.shadow_min_win:.2f}), single_boss={a.single_boss}, pbrs={a.pbrs_coef:.2f}(p={a.pbrs_probes})", flush=True)
 
     total_steps = 0
     ep_wins, ep_floors = [], []
@@ -222,12 +225,20 @@ def train(a):
     b_phi = np.zeros((T, N), np.float32)
     b_phi_id = np.full((T, N), -1, np.int32)
     deck_phi_cache = np.zeros(N, np.float32)
-    PBRS_PROBES = (
-        (0, 16, "VANTOM_BOSS", 0.20),
-        (1, 33, "KNOWLEDGE_DEMON_BOSS", 0.30),
-        (2, 50, "AEONGLASS_BOSS", 0.25),
-        (2, 50, "TEST_SUBJECT_BOSS", 0.25),
-    )
+    if a.pbrs_probes == 1:
+        PBRS_PROBES = ((2, 50, "AEONGLASS_BOSS", 1.0),)
+    elif a.pbrs_probes == 2:
+        PBRS_PROBES = (
+            (1, 33, "KNOWLEDGE_DEMON_BOSS", 0.45),
+            (2, 50, "AEONGLASS_BOSS", 0.55),
+        )
+    else:
+        PBRS_PROBES = (
+            (0, 16, "VANTOM_BOSS", 0.20),
+            (1, 33, "KNOWLEDGE_DEMON_BOSS", 0.30),
+            (2, 50, "AEONGLASS_BOSS", 0.25),
+            (2, 50, "TEST_SUBJECT_BOSS", 0.25),
+        )
 
     def _eval_pbrs_batch(base_scens: list[dict]) -> np.ndarray:
         """One-shot batched GPU evaluation of all unique permanent deck mutations in the rollout (25x faster than inline)."""
@@ -288,154 +299,172 @@ def train(a):
         use_sh_now = a.use_shadow and (upd > a.shadow_warmup) and (recent_win >= a.shadow_min_win)
         shadow_fn = (lambda c_envs: shadow_goals(s_net, c_envs, dev=DEV)) if use_sh_now else None
 
-        # Majority-scheduled rollout (zero-copy shared-memory parallel workers + deferred 1-shot PBRS)
+        # Async double-buffered (`groups=2`) majority-scheduled rollout (zero-copy shared-memory workers + deferred 1-shot PBRS)
         if mp_pool is not None:
-            w_state = mp_pool.begin_rollout(T, need_phi=use_pbrs)  # list of (dec_idx_w, t_arr_w, phi_meta_w, n_comb_w)
+            w_state: list[Any] = [None] * n_workers
             pbrs_scens: list[dict] = []
             cur_sig_id = np.full(N, -1, np.int32)
             prev_phi_val = deck_phi_cache.copy()
             if use_pbrs:
                 b_phi_id.fill(-1)
-            while True:
-                n_dec = sum(len(st_w[0]) for st_w in w_state)
-                n_comb = sum(st_w[3] for st_w in w_state)
-                if n_dec == 0 and n_comb == 0:
-                    break
-                # Majority scheduling: only run policy when dec >= comb (or no combats waiting) -> cuts barriers 3.65x!
-                if n_dec > 0 and (n_dec >= n_comb or n_comb == 0):
-                    dec_lists = [st_w[0] for st_w in w_state]
-                    active_ws = [w for w, dl in enumerate(dec_lists) if dl]
-                    t_arr = np.concatenate([w_state[w][1] for w in active_ws], axis=0)
-                    idx_arr = np.concatenate([np.asarray(dec_lists[w], np.int64) + mp_pool.offsets[w] for w in active_ws], axis=0)
-                    if use_pbrs:
-                        for w in active_ws:
-                            ch = w_state[w][2]
-                            if ch:
-                                off = mp_pool.offsets[w]
-                                for _, li, base in ch:
-                                    pbrs_scens.append(base)
-                                    cur_sig_id[off + li] = len(pbrs_scens) - 1
-                        b_phi_id[t_arr, idx_arr] = cur_sig_id[idx_arr]
-                    # Zero-gather / zero-pad GPU policy pass directly on full (N, ...) shared `mp_pool.pol`!
-                    with torch.inference_mode():
-                        lg_all, vl_all = run_net.eval_policy(mp_pool.pol, dev=DEV, amp=amp)
-                        if len(idx_arr) == N:
-                            lg, vl = lg_all, vl_all
+
+            def _record_recs(w_id: int, recs: list):
+                off = mp_pool.offsets[w_id]
+                for ti, li, r_val, d_f, ep_w, fl, ch in recs:
+                    gi = off + li
+                    b_rew[ti, gi] = r_val
+                    b_done[ti, gi] = d_f
+                    if ep_w is not None:
+                        ep_wins.append(ep_w)
+                        ep_floors.append(fl)
+                        if ch in ep_char_wins:
+                            ep_char_wins[ch].append(ep_w)
+
+            # Kick off all groups concurrently on CPU
+            g_inflight: list[tuple[str, list[int]] | None] = []
+            for ws, _e0, _e1 in groups_spec:
+                mp_pool.begin_rollout_send(ws, T, need_phi=use_pbrs)
+                g_inflight.append(("begin", ws))
+
+            while any(st is not None for st in g_inflight):
+                for g_i, (ws, e0, e1) in enumerate(groups_spec):
+                    inf = g_inflight[g_i]
+                    if inf is None:
+                        continue
+                    kind, wait_ws = inf
+                    res_map = mp_pool.recv_ws(wait_ws)
+                    if kind == "begin":
+                        for w, st_w in res_map.items():
+                            w_state[w] = st_w
+                    elif kind == "dec":
+                        for w, (recs, next_dec, next_t, next_phi, next_nc) in res_map.items():
+                            _record_recs(w, recs)
+                            w_state[w] = (next_dec, next_t, next_phi, next_nc)
+                    elif kind == "combat_apply":
+                        any_still_c = False
+                        for w, (recs, still_c, next_dec, next_t, next_phi, next_nc) in res_map.items():
+                            _record_recs(w, recs)
+                            if still_c:
+                                any_still_c = True
+                                w_state[w] = ([], None, None, next_nc)
+                            else:
+                                prev_ch = w_state[w][2]
+                                merged_ch = (prev_ch + next_phi) if (prev_ch and next_phi) else (next_phi or prev_ch)
+                                w_state[w] = (next_dec, next_t, merged_ch, next_nc)
+                        if any_still_c:
+                            mp_pool.combat_prep_send(ws, use_sh_now)
+                            g_inflight[g_i] = ("combat_prep", ws)
+                            continue
+                    elif kind == "combat_prep":
+                        preps = [res_map[w] for w in ws]
+                        all_scens = []
+                        counts_c = []
+                        sh_b_parts = []
+                        sh_q_counts = []
+                        sh_metas = []
+                        for active_c, fur_done, scens_w, sh_pack in preps:
+                            counts_c.append(len(active_c))
+                            all_scens.extend(scens_w)
+                            if use_sh_now and sh_pack is not None:
+                                sh_b_w, meta_w, fin_w, npots_w = sh_pack
+                                sh_metas.append((len(active_c), meta_w, fin_w, npots_w))
+                                if sh_b_w is not None:
+                                    sh_b_parts.append(sh_b_w)
+                                    sh_q_counts.append(sh_b_w["glob"].shape[0])
+                                else:
+                                    sh_q_counts.append(0)
+                            else:
+                                sh_metas.append(None)
+                                sh_q_counts.append(0)
+                        if not all_scens and not any(p[1] for p in preps):
+                            g_inflight[g_i] = None
+                            continue
+                        goals_all = None
+                        if use_sh_now and all_scens:
+                            if sh_b_parts:
+                                sh_keys = sh_b_parts[0].keys()
+                                sh_b_all = {k: np.concatenate([p[k] for p in sh_b_parts], axis=0) for k in sh_keys}
+                                with torch.inference_mode():
+                                    v_logits = s_net.eval_state(sh_b_all, dev=DEV, amp=amp)
+                                    v_win_all = torch.sigmoid(v_logits.float()).cpu().numpy()
+                            else:
+                                v_win_all = np.empty(0, np.float32)
+                            g_parts = []
+                            q_off = 0
+                            for w_m, q_cnt in zip(sh_metas, sh_q_counts):
+                                if w_m is not None:
+                                    _, meta_w, fin_w, npots_w = w_m
+                                    g_parts.append(unpack_shadow_goals(v_win_all[q_off:q_off + q_cnt], meta_w, fin_w, npots_w))
+                                    q_off += q_cnt
+                            if g_parts:
+                                goals_all = {k: np.concatenate([g[k] for g in g_parts], axis=0) for k in g_parts[0]}
+                        if all_scens:
+                            P_all, PK_all, SR_all, R_all = backend.predict_raw(all_scens, sub_goals=goals_all, rng=rng)
                         else:
-                            idx_t = torch.from_numpy(idx_arr).to(DEV, non_blocking=True)
-                            lg, vl = lg_all[idx_t], vl_all[idx_t]
-                        lp = F.log_softmax(lg.float(), dim=-1)
-                        act = torch.multinomial(lp.exp(), 1).squeeze(1)
-                        logp = lp.gather(1, act.unsqueeze(1)).squeeze(1)
-                        v_p = torch.sigmoid(vl.float())
-                    act_np = act.cpu().numpy()
-                    b_act[t_arr, idx_arr] = act_np
-                    b_logp[t_arr, idx_arr] = logp.cpu().numpy()
-                    b_val[t_arr, idx_arr] = v_p.cpu().numpy()
+                            P_all = PK_all = SR_all = R_all = None
+                        payloads = []
+                        c_off = 0
+                        for idx_w, (active_c, fur_done, _, _) in enumerate(preps):
+                            k_c = counts_c[idx_w]
+                            if k_c > 0:
+                                rt_w = goals_all["relic_goals"][c_off:c_off + k_c, :, 0] if goals_all is not None else None
+                                payloads.append((active_c, fur_done, P_all[c_off:c_off + k_c], PK_all[c_off:c_off + k_c], SR_all[c_off:c_off + k_c], R_all[c_off:c_off + k_c], rt_w))
+                                c_off += k_c
+                            else:
+                                payloads.append((active_c, fur_done, None, None, None, None, None))
+                        mp_pool.combat_apply_send(ws, payloads, prog_w, _char_probs(), need_phi=use_pbrs)
+                        g_inflight[g_i] = ("combat_apply", ws)
+                        continue
 
-                    acts_by_w = [None] * n_workers
-                    pos = 0
-                    for w in active_ws:
-                        k_w = len(dec_lists[w])
-                        acts_by_w[w] = act_np[pos:pos + k_w]
-                        pos += k_w
-                    res_map = mp_pool.dec_step(dec_lists, acts_by_w, prog_w, _char_probs(), need_phi=use_pbrs)
-                    for w, (recs, next_dec, next_t, next_phi, next_nc) in res_map.items():
-                        off = mp_pool.offsets[w]
-                        for ti, li, r_val, d_f, ep_w, fl, ch in recs:
-                            gi = off + li
-                            b_rew[ti, gi] = r_val
-                            b_done[ti, gi] = d_f
-                            if ep_w is not None:
-                                ep_wins.append(ep_w)
-                                ep_floors.append(fl)
-                                if ch in ep_char_wins:
-                                    ep_char_wins[ch].append(ep_w)
-                        w_state[w] = (next_dec, next_t, next_phi, next_nc)
-                    continue
-
-                # Majority of active envs are waiting at combat -> resolve in ONE large batched GPU wave!
-                preps = mp_pool.combat_prep(use_sh_now)
-                all_scens = []
-                counts_c = []
-                sh_b_parts = []
-                sh_q_counts = []
-                sh_metas = []
-                for active_c, fur_done, scens_w, sh_pack in preps:
-                    counts_c.append(len(active_c))
-                    all_scens.extend(scens_w)
-                    if use_sh_now and sh_pack is not None:
-                        sh_b_w, meta_w, fin_w, npots_w = sh_pack
-                        sh_metas.append((len(active_c), meta_w, fin_w, npots_w))
-                        if sh_b_w is not None:
-                            sh_b_parts.append(sh_b_w)
-                            sh_q_counts.append(sh_b_w["glob"].shape[0])
-                        else:
-                            sh_q_counts.append(0)
-                    else:
-                        sh_metas.append(None)
-                        sh_q_counts.append(0)
-                if not all_scens and not any(p[1] for p in preps):
-                    break
-
-                goals_all = None
-                if use_sh_now and all_scens:
-                    if sh_b_parts:
-                        sh_keys = sh_b_parts[0].keys()
-                        sh_b_all = {k: np.concatenate([p[k] for p in sh_b_parts], axis=0) for k in sh_keys}
+                    # Decide next op for group `g_i` (majority scheduling: dec >= comb -> GPU policy; else combat prep)
+                    n_dec = sum(len(w_state[w][0]) for w in ws)
+                    n_comb = sum(w_state[w][3] for w in ws)
+                    if n_dec == 0 and n_comb == 0:
+                        g_inflight[g_i] = None
+                        continue
+                    if n_dec > 0 and (n_dec >= n_comb or n_comb == 0):
+                        active_ws = [w for w in ws if w_state[w][0]]
+                        t_arr = np.concatenate([w_state[w][1] for w in active_ws], axis=0)
+                        idx_arr = np.concatenate([np.asarray(w_state[w][0], np.int64) + mp_pool.offsets[w] for w in active_ws], axis=0)
+                        if use_pbrs:
+                            for w in active_ws:
+                                ch = w_state[w][2]
+                                if ch:
+                                    off = mp_pool.offsets[w]
+                                    for _, li, base in ch:
+                                        pbrs_scens.append(base)
+                                        cur_sig_id[off + li] = len(pbrs_scens) - 1
+                            b_phi_id[t_arr, idx_arr] = cur_sig_id[idx_arr]
+                        g_n = e1 - e0
+                        local_idx = idx_arr - e0
                         with torch.inference_mode():
-                            v_logits = s_net.eval_state(sh_b_all, dev=DEV, amp=amp)
-                            v_win_all = torch.sigmoid(v_logits.float()).cpu().numpy()
-                    else:
-                        v_win_all = np.empty(0, np.float32)
-                    g_parts = []
-                    q_off = 0
-                    for w_m, q_cnt in zip(sh_metas, sh_q_counts):
-                        if w_m is not None:
-                            _, meta_w, fin_w, npots_w = w_m
-                            g_parts.append(unpack_shadow_goals(v_win_all[q_off:q_off + q_cnt], meta_w, fin_w, npots_w))
-                            q_off += q_cnt
-                    if g_parts:
-                        goals_all = {k: np.concatenate([g[k] for g in g_parts], axis=0) for k in g_parts[0]}
+                            lg_all, vl_all = run_net.eval_policy(mp_pool.pol_slice(e0, e1), dev=DEV, amp=amp)
+                            if len(local_idx) == g_n:
+                                lg, vl = lg_all, vl_all
+                            else:
+                                idx_t = torch.from_numpy(local_idx).to(DEV, non_blocking=True)
+                                lg, vl = lg_all[idx_t], vl_all[idx_t]
+                            lp = F.log_softmax(lg.float(), dim=-1)
+                            act = torch.multinomial(lp.exp(), 1).squeeze(1)
+                            logp = lp.gather(1, act.unsqueeze(1)).squeeze(1)
+                            v_p = torch.sigmoid(vl.float())
+                        act_np = act.cpu().numpy()
+                        b_act[t_arr, idx_arr] = act_np
+                        b_logp[t_arr, idx_arr] = logp.cpu().numpy()
+                        b_val[t_arr, idx_arr] = v_p.cpu().numpy()
 
-                if all_scens:
-                    P_all, PK_all, SR_all, R_all = backend.predict_raw(all_scens, sub_goals=goals_all, rng=rng)
-                else:
-                    P_all = PK_all = SR_all = R_all = None
-
-                payloads = []
-                c_off = 0
-                for w, (active_c, fur_done, _, _) in enumerate(preps):
-                    k_c = counts_c[w]
-                    if k_c > 0:
-                        rt_w = goals_all["relic_goals"][c_off:c_off + k_c, :, 0] if goals_all is not None else None
-                        payloads.append((active_c, fur_done, P_all[c_off:c_off + k_c], PK_all[c_off:c_off + k_c], SR_all[c_off:c_off + k_c], R_all[c_off:c_off + k_c], rt_w))
-                        c_off += k_c
+                        dec_lists = {w: w_state[w][0] for w in active_ws}
+                        acts_by_w = {}
+                        pos = 0
+                        for w in active_ws:
+                            k_w = len(dec_lists[w])
+                            acts_by_w[w] = act_np[pos:pos + k_w]
+                            pos += k_w
+                        sent_ws = mp_pool.dec_step_send(ws, dec_lists, acts_by_w, prog_w, _char_probs(), need_phi=use_pbrs)
+                        g_inflight[g_i] = ("dec", sent_ws)
                     else:
-                        payloads.append((active_c, fur_done, None, None, None, None, None))
-                ap_res = mp_pool.combat_apply(payloads, prog_w, _char_probs(), need_phi=use_pbrs)
-                any_still_c = False
-                for w, (recs, still_c, next_dec, next_t, next_phi, next_nc) in enumerate(ap_res):
-                    off = mp_pool.offsets[w]
-                    for ti, li, r_val, d_f, ep_w, fl, ch in recs:
-                        gi = off + li
-                        b_rew[ti, gi] = r_val
-                        b_done[ti, gi] = d_f
-                        if ep_w is not None:
-                            ep_wins.append(ep_w)
-                            ep_floors.append(fl)
-                            if ch in ep_char_wins:
-                                ep_char_wins[ch].append(ep_w)
-                    if still_c:
-                        any_still_c = True
-                        w_state[w] = ([], None, None, next_nc)
-                    else:
-                        # Preserve any queued PBRS changes that arrived before switching to combat
-                        prev_ch = w_state[w][2]
-                        merged_ch = (prev_ch + next_phi) if (prev_ch and next_phi) else (next_phi or prev_ch)
-                        w_state[w] = (next_dec, next_t, merged_ch, next_nc)
-                if any_still_c:
-                    continue
+                        mp_pool.combat_prep_send(ws, use_sh_now)
+                        g_inflight[g_i] = ("combat_prep", ws)
 
             with torch.inference_mode():
                 if use_pbrs:
@@ -722,10 +751,12 @@ def main():
     ap.add_argument("--progress-mode", choices=["linear", "convex"], default="convex", help="convex rewards Act 2/3 Boss kills heavily instead of cowardly Act 1/2 floor-farming")
     ap.add_argument("--progress-zero-win", type=float, default=0.25, help="win rate at which progress_coef reaches 0.0 (pure P(win) thereafter)")
     ap.add_argument("--pbrs-coef", type=float, default=0.0, help="annealed permanent deck-power shaping weight (zero HP/gold bias, zero death penalty)")
+    ap.add_argument("--pbrs-probes", type=int, choices=[1, 2, 4], default=2, help="number of boss probes per unique deck mutation (2 = Act1+Act2, 2x faster than 4)")
     ap.add_argument("--single-boss", action="store_true", help="Option B curriculum bridge: win on Act 3 Boss #1 before flipping to full A10 double-boss")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--no-compile", action="store_true", help="disable static-bucket torch.compile on CUDA")
-    ap.add_argument("--workers", type=int, default=-1, help="parallel CPU env/encoder workers (-1 = auto 4 for predictor N>=64, 0 = single-process)")
+    ap.add_argument("--workers", type=int, default=-1, help="parallel CPU env/encoder workers (-1 = auto for predictor N>=64, 0 = single-process)")
+    ap.add_argument("--groups", type=int, default=-1, help="async double-buffered rollout groups (-1 = auto 2 when workers>=2, 1 = synchronous)")
     ap.add_argument("--log-every", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--eval-runs", type=int, default=64)

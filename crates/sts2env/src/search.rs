@@ -215,6 +215,8 @@ pub struct SearchCfg {
     pub maxhp_cost: f32,
     // play-out moves from this many player turns after the root on take the policy's most likely move instead of a draw
     pub greedy_from: u32,
+    // if < 1.0 and top-1 root policy prob >= conf_skip, skip search rollouts and play top-1 immediately
+    pub conf_skip: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -255,6 +257,7 @@ impl Default for SearchCfg {
             gold_cost: 0.0,
             maxhp_cost: 0.0,
             greedy_from: u32::MAX,
+            conf_skip: 1.0,
         }
     }
 }
@@ -298,6 +301,7 @@ pub struct SearchStats {
     pub root_decisions: u64,
     pub searched: u64,
     pub forced_root: u64,
+    pub conf_skipped: u64,
     pub sim_steps: u64,
     pub forced_sim: u64,
     pub policy_rows: u64,
@@ -906,7 +910,11 @@ impl Block {
             n
         };
         self.stats.root_decisions += 1;
-        if n_legal <= 1 {
+        let conf_skip = n_legal > 1 && cfg.conf_skip < 1.0 && self.ok[0] && self.probs[0] >= cfg.conf_skip;
+        if n_legal <= 1 || conf_skip {
+            if conf_skip {
+                self.stats.conf_skipped += 1;
+            }
             let a = Action::from_index(self.opts[0] as usize);
             let rec = self.move_rec(self.opts[0], false, sh);
             let finished = match a {
@@ -2159,6 +2167,7 @@ impl SearchEngine {
             t.root_decisions += s.root_decisions;
             t.searched += s.searched;
             t.forced_root += s.forced_root;
+            t.conf_skipped += s.conf_skipped;
             t.sim_steps += s.sim_steps;
             t.forced_sim += s.forced_sim;
             t.policy_rows += s.policy_rows;

@@ -131,10 +131,12 @@ def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float =
 def eval_all_chars(macro_net, combat_net, runs_per_char: int = 20, seed: int = 50000,
                    use_shadow: bool = True, use_search: bool = False, M: int = 3, K: int = 8,
                    cover: bool = False, exact_turn: bool = False, record: bool = False,
-                   macro_lookahead: float = 0.0, adaptive_search: bool = False, deep_K: int = 32, futures: int = 0):
+                   macro_lookahead: float = 0.0, adaptive_search: bool = False, deep_K: int = 32, futures: int = 0,
+                   roll_net=None, conf_skip: float = 1.0, pred_net=None):
     backend = RealCombatBackend(
         combat_net, device=DEV, use_search=use_search, M=M, K=K, cover=cover, exact_turn=exact_turn,
         record=record, adaptive_search=adaptive_search, deep_K=deep_K, futures=futures,
+        roll_net=roll_net, conf_skip=conf_skip, pred_net=pred_net,
     )
     rng = np.random.default_rng(seed)
     envs: list[MacroRunEnv] = []
@@ -212,20 +214,26 @@ def main():
     ap.add_argument("--K", type=int, default=8)
     ap.add_argument("--cover", action="store_true")
     ap.add_argument("--exact-turn", action="store_true")
-    ap.add_argument("--adaptive-search", action="store_true", help="escalate Boss/Elite/low-HP fights to cover+deep_K+exact_turn")
+    ap.add_argument("--adaptive-search", action="store_true", help="route trivial hallways to fast K<=8 search and Boss/Elite/hard fights to cover+deep_K+exact_turn")
     ap.add_argument("--deep-K", type=int, default=32)
     ap.add_argument("--futures", type=int, default=0, help="total futures cap per decision (e.g. 128 -> ~2.5x faster with cover)")
+    ap.add_argument("--roll-ckpt", default=None, help="optional lightweight rollout policy checkpoint for FastSearch roll_net")
+    ap.add_argument("--conf-skip", type=float, default=1.0, help="skip root search when top-1 policy prob >= conf_skip (1.0 = disabled)")
+    ap.add_argument("--pred-ckpt", default=None, help="optional pred_fs checkpoint for difficulty-routed adaptive search")
     ap.add_argument("--macro-lookahead", type=float, default=0.0, help="weight on zero-leak 1-step V_macro(s_next) lookahead")
     ap.add_argument("--save-combats", default=None)
     a = ap.parse_args()
 
     mnet = load_macro(a.macro_ckpt, dev=DEV)
     cnet = load_combat(a.combat_ckpt).to(DEV).eval()
+    rnet = load_combat(a.roll_ckpt).to(DEV).eval() if a.roll_ckpt else None
+    pnet = load_combat(a.pred_ckpt).to(DEV).eval() if a.pred_ckpt else None
     res = eval_all_chars(
         mnet, cnet, runs_per_char=a.runs_per_char, seed=a.seed,
         use_shadow=a.use_shadow, use_search=a.use_search, M=a.M, K=a.K,
         cover=a.cover, exact_turn=a.exact_turn, record=bool(a.save_combats),
         macro_lookahead=a.macro_lookahead, adaptive_search=a.adaptive_search, deep_K=a.deep_K, futures=a.futures,
+        roll_net=rnet, conf_skip=a.conf_skip, pred_net=pnet,
     )
     print(f"=== REAL A10 FULL-RUN BENCHMARK (n={res['n']} = {a.runs_per_char}/char, {res['dt']:.1f}s, "
           f"shadow={a.use_shadow}, search={a.use_search}) ===", flush=True)

@@ -64,12 +64,19 @@ class FightStarts:
     def __init__(self, scenarios):
         self._st = _FightStarts([s if isinstance(s, str) else _ENC.encode(s) for s in scenarios])
         self.n = len(self._st)
-        self.obs = np.zeros((self.n, OBS_SIZE), np.float32)
-        self.mask = np.zeros((self.n, ACTIONS), np.uint8)
+        self._obs = None
+        self._mask = None
 
     def observe(self, seed):
-        self._st.observe(int(seed), self.obs, self.mask)
-        return self.obs, self.mask
+        if self._obs is None:
+            self._obs = np.zeros((self.n, OBS_SIZE), np.float32)
+            self._mask = np.zeros((self.n, ACTIONS), np.uint8)
+        self._st.observe(int(seed), self._obs, self._mask)
+        return self._obs, self._mask
+
+    def observe_shuffles_into(self, seeds, out_obs):
+        self._st.observe_shuffles_into([int(s) for s in seeds], out_obs)
+        return out_obs
 
 
 def replay(scenario, seed, actions):

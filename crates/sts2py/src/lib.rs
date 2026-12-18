@@ -171,6 +171,12 @@ impl FightStartsPy {
         let st = &self.starts;
         py.detach(|| st.observe(seed, o, m)).map_err(|e| PyValueError::new_err(format!("{e:?}")))
     }
+
+    fn observe_shuffles_into(&self, py: Python<'_>, seeds: Vec<u64>, mut obs: PyReadwriteArray2<f32>) -> PyResult<()> {
+        let o = obs.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let st = &self.starts;
+        py.detach(|| st.observe_shuffles_into(&seeds, o)).map_err(|e| PyValueError::new_err(format!("{e:?}")))
+    }
 }
 
 #[pyclass]
@@ -181,7 +187,7 @@ struct SearchEnginePy {
 #[pymethods]
 impl SearchEnginePy {
     #[new]
-    #[pyo3(signature = (scenarios_json, job_scen, job_seed, n_roots, m, k, roll_cap, max_steps, win, loss, hp_bonus, threads, record=false, starts=None, leaf_turns=1, turn_cap=0, val_w=1, worth=None, clairvoyant=false, cover=false, futures=0, exact=false, ex_loss=-0.9, ex_tie=0.0, ex_dets=8, ex_cap=5000, hp_cap=false, pot_cost=0.0, greedy_from=u32::MAX, stolen_cost=0.0, gold_cost=0.0, maxhp_cost=0.0))]
+    #[pyo3(signature = (scenarios_json, job_scen, job_seed, n_roots, m, k, roll_cap, max_steps, win, loss, hp_bonus, threads, record=false, starts=None, leaf_turns=1, turn_cap=0, val_w=1, worth=None, clairvoyant=false, cover=false, futures=0, exact=false, ex_loss=-0.9, ex_tie=0.0, ex_dets=8, ex_cap=5000, hp_cap=false, pot_cost=0.0, greedy_from=u32::MAX, stolen_cost=0.0, gold_cost=0.0, maxhp_cost=0.0, conf_skip=1.0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -218,11 +224,12 @@ impl SearchEnginePy {
         stolen_cost: f32,
         gold_cost: f32,
         maxhp_cost: f32,
+        conf_skip: f32,
     ) -> PyResult<Self> {
         let scs = parse_scenarios(py, &scenarios_json, true)?;
         let e = |x: numpy::NotContiguousError| PyValueError::new_err(x.to_string());
         let jobs: Vec<(u32, u64)> = job_scen.as_slice().map_err(e)?.iter().copied().zip(job_seed.as_slice().map_err(e)?.iter().copied()).collect();
-        let cfg = sts2env::search::SearchCfg { m, k, roll_cap, leaf_turns, max_steps, win, loss, hp_bonus, turn_cap, val_w, cover, futures, clairvoyant, exact: sts2env::search::ExactCfg { on: exact, loss: ex_loss, tie: ex_tie, dets: ex_dets, cap: ex_cap }, hp_cap, pot_cost, stolen_cost, gold_cost, maxhp_cost, greedy_from };
+        let cfg = sts2env::search::SearchCfg { m, k, roll_cap, leaf_turns, max_steps, win, loss, hp_bonus, turn_cap, val_w, cover, futures, clairvoyant, exact: sts2env::search::ExactCfg { on: exact, loss: ex_loss, tie: ex_tie, dets: ex_dets, cap: ex_cap }, hp_cap, pot_cost, stolen_cost, gold_cost, maxhp_cost, greedy_from, conf_skip };
         let starts: Vec<Option<sts2sim::Combat>> = starts.unwrap_or_default().into_iter().map(|o| o.map(|s| s.cx.clone())).collect();
         let n_scen = scs.len();
         let mut eng = sts2env::search::SearchEngine::new_with_starts(scs, starts, jobs, n_roots, cfg, threads, record).map_err(|e| PyValueError::new_err(format!("cannot create the search engine: {e:?}")))?;
@@ -373,6 +380,7 @@ impl SearchEnginePy {
         d.set_item("root_decisions", s.root_decisions)?;
         d.set_item("searched", s.searched)?;
         d.set_item("forced_root", s.forced_root)?;
+        d.set_item("conf_skipped", s.conf_skipped)?;
         d.set_item("sim_steps", s.sim_steps)?;
         d.set_item("forced_sim", s.forced_sim)?;
         d.set_item("policy_rows", s.policy_rows)?;

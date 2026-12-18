@@ -311,6 +311,50 @@ class ParallelMacroPool:
             c.send(("BEGIN_ROLLOUT", T, need_phi))
         return [c.recv() for c in self.conns]
 
+    def group_slices(self, n_groups: int) -> list[tuple[list[int], int, int]]:
+        """Partition workers into `n_groups` contiguous env-range slices: `(worker_ids, env_start, env_end)`."""
+        ng = max(1, min(int(n_groups), self.n_workers))
+        out = []
+        base, rem = divmod(self.n_workers, ng)
+        w0 = 0
+        for g in range(ng):
+            cnt = base + (1 if g < rem else 0)
+            ws = list(range(w0, w0 + cnt))
+            e0 = self.offsets[ws[0]]
+            e1 = self.offsets[ws[-1]] + self.counts[ws[-1]]
+            out.append((ws, e0, e1))
+            w0 += cnt
+        return out
+
+    def pol_slice(self, e0: int, e1: int) -> dict[str, np.ndarray]:
+        """Zero-copy slice view of shared-memory `self.pol` for envs `[e0:e1]`."""
+        return {k: v[e0:e1] for k, v in self.pol.items()}
+
+    def begin_rollout_send(self, ws: list[int], T: int, need_phi: bool = False):
+        for w in ws:
+            self.conns[w].send(("BEGIN_ROLLOUT", T, need_phi))
+
+    def dec_step_send(self, ws: list[int], dec_lists: dict[int, list[int]], acts_by_w: dict[int, np.ndarray],
+                      prog_w: float, char_probs, need_phi: bool = False) -> list[int]:
+        active = []
+        for w in ws:
+            dl = dec_lists.get(w)
+            if dl:
+                self.conns[w].send(("DEC_STEP", dl, acts_by_w[w], prog_w, char_probs, need_phi))
+                active.append(w)
+        return active
+
+    def combat_prep_send(self, ws: list[int], need_shadow: bool):
+        for w in ws:
+            self.conns[w].send(("COMBAT_PREP", need_shadow))
+
+    def combat_apply_send(self, ws: list[int], payloads: list[tuple], prog_w: float, char_probs, need_phi: bool = False):
+        for w, (active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w) in zip(ws, payloads):
+            self.conns[w].send(("COMBAT_APPLY", active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w, prog_w, char_probs, need_phi))
+
+    def recv_ws(self, ws: list[int]) -> dict[int, Any]:
+        return {w: self.conns[w].recv() for w in ws}
+
     def dec_step(self, dec_lists: list[list[int]], acts_by_w: list[np.ndarray], prog_w: float, char_probs, need_phi: bool = False):
         active_w = []
         for w, (c, dl, acts_w) in enumerate(zip(self.conns, dec_lists, acts_by_w)):

@@ -44,7 +44,21 @@ def collect(a):
     scen = [s for f in a.fights for s in json.load(open(f))]
     starts = json.load(open(a.starts)) if a.starts else [None] * len(scen)
     assert len(starts) == len(scen), f"--starts lists {len(starts)} states for {len(scen)} scenarios"
-    fs = FastSearch(load(a.ckpt), M=a.M, K=a.K, record=True, roots=a.roots, amp=True, cover=a.cover, futures=a.futures, exact_turn=a.exact_turn)
+    if a.pred_ckpt and a.win_band is not None:
+        from rl.macro.sim import PredictorBackend
+        lo, hi = float(a.win_band[0]), float(a.win_band[1])
+        pnet = load(a.pred_ckpt)
+        pb = PredictorBackend(pnet, shuffles=1)
+        P_pre, _, _, _ = pb.predict_raw(scen, fixed_seed=a.seed, shuffles_override=1)
+        pw = 1.0 - P_pre[:, 0]
+        keep = [i for i in range(len(scen)) if lo <= float(pw[i]) <= hi]
+        print(f"win-band [{lo:.2f}, {hi:.2f}] filter: kept {len(keep)}/{len(scen)} scenarios (mean pred_win {float(pw[keep].mean()) if keep else 0.0:.3f})", flush=True)
+        scen = [scen[i] for i in keep]
+        starts = [starts[i] for i in keep]
+        del pb, pnet
+    roll_net = load(a.roll_ckpt) if a.roll_ckpt else None
+    fs = FastSearch(load(a.ckpt), roll_net=roll_net, M=a.M, K=a.K, record=True, roots=a.roots, amp=True,
+                    cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, conf_skip=a.conf_skip)
     W = fs.M
     fs.warm()
     jobs = [(i, att) for att in range(a.attempts) for i in range(len(scen))]
@@ -394,6 +408,10 @@ def main():
     c.add_argument("--starts", help="JSON list, one entry per scenario of --fights (concatenated): null, or the recorded start the fight begins at "
                    "(`root`: a bench recipe or a sync state); the part stores them and training rebuilds each root from its fight's seed")
     c.add_argument("--save-cal-meta", action="store_true", help="also emit <stem>_NNN_cal.json + _cal_meta.npz for zero-cost Stage 5 predictor calibration")
+    c.add_argument("--roll-ckpt", default=None, help="optional lightweight rollout policy checkpoint for FastSearch roll_net")
+    c.add_argument("--conf-skip", type=float, default=1.0, help="skip root search when top-1 policy prob >= conf_skip (1.0 = disabled)")
+    c.add_argument("--pred-ckpt", default=None, help="optional pred_fs checkpoint for --win-band difficulty pre-filtering")
+    c.add_argument("--win-band", type=float, nargs=2, default=None, metavar=("LO", "HI"), help="keep scenarios with pred_win in [LO, HI]")
     t = sub.add_parser("train")
     t.add_argument("--init", required=True); t.add_argument("--data", nargs="+", required=True); t.add_argument("--out", required=True)
     t.add_argument("--epochs", type=int, default=4); t.add_argument("--chunk", type=int, default=2048); t.add_argument("--mb", type=int, default=2048)

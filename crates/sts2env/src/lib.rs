@@ -648,6 +648,36 @@ impl FightStarts {
                 })
         })
     }
+
+    pub fn observe_shuffles_into(&self, seeds: &[u64], obs: &mut [f32]) -> Result<(), EnvError> {
+        let (n, sh, osz) = (self.n, seeds.len(), OBS);
+        let total = n * sh;
+        if total == 0 {
+            return Ok(());
+        }
+        if obs.len() < total * osz {
+            return Err(EnvError::Buffer("obs buffer shorter than shuffles * n * OBS"));
+        }
+        let source = &self.source;
+        self.pool.install(|| {
+            obs[..total * osz]
+                .par_chunks_mut(osz)
+                .enumerate()
+                .try_for_each(|(row, o)| {
+                    let s_idx = row / n;
+                    let i = row - s_idx * n;
+                    let episode = BatchEnv::episode_seed(seeds[s_idx], i, 0);
+                    let sc = source.sample(i, episode);
+                    let mut cx = Combat::try_new_with(&sc, &source.1[i])?;
+                    let mut buf = sts2sim::engine::ActionBuf::new();
+                    let mut playable = 0u16;
+                    cx.legal_actions_ex(&mut buf, &mut playable);
+                    cx.observe_ex(o, Some(playable));
+                    cx.sync_overflow();
+                    Ok(())
+                })
+        })
+    }
 }
 
 #[inline(never)]

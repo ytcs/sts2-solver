@@ -14,7 +14,7 @@ assert NC == heads.NC and sts2.names()["head_bin"] == heads.BIN, "rl/heads.py an
 WORTH_POT = sts2.names()["worth_pot"]
 WORTH_EXTRA = sts2.names().get("worth_extra", 0)
 WORTH_W = 1 + NC * (1 + WORTH_POT)
-BUCKETS = (256, 512, 1024, 2048, 4096, 8192, 16384)
+BUCKETS = (256, 512, 1024, 2048)
 GRAPH_E = 8
 PILE_OFFS = tuple(SEC[n][0] for n in ("draw", "discard", "exhaust"))
 ENEMY_E4_OFF = SEC["enemies"][0] + 4 * C["ENEMY_F"]
@@ -290,12 +290,13 @@ class HostBuffers:
 
 class FastSearch:
     def __init__(self, net, M=3, K=8, max_steps=300, roots=512, groups=2, threads=None, roll_net=None, amp=False, record=False,
-                 leaf_turns=None, clairvoyant=False, cover=False, futures=0, exact_turn=None, hp_cap=False, pot_cost=0.0, greedy_from=None, stolen_cost=0.0, gold_cost=0.0, maxhp_cost=0.0):
+                 leaf_turns=None, clairvoyant=False, cover=False, futures=0, exact_turn=None, hp_cap=False, pot_cost=0.0, greedy_from=None, stolen_cost=0.0, gold_cost=0.0, maxhp_cost=0.0, conf_skip=1.0):
         self.net = net
         self.roll_net = roll_net if roll_net is not None else net
         self.cover, self.futures, self.hp_cap, self.pot_cost = bool(cover), int(futures), bool(hp_cap), float(pot_cost)
         self.stolen_cost, self.gold_cost, self.maxhp_cost = float(stolen_cost), float(gold_cost), float(maxhp_cost)
         self.greedy_from = 1 << 30 if greedy_from is None else int(greedy_from)
+        self.conf_skip = float(conf_skip)
         self.exact = None if not exact_turn else {**EXACT_TURN, **(exact_turn if isinstance(exact_turn, dict) else {})}
         self.M, self.K = (sts2.names()["max_m"] if self.cover else M), K
         self.leaf_turns = LEAF_TURNS if leaf_turns is None else leaf_turns
@@ -365,9 +366,8 @@ class FastSearch:
                 def logits_nodec(o, m, g_in):
                     return net(o, m, value=False, goals=_unpack_goals(g_in, n_sr), E=E_cap, L=L_cap, has_dec=False)[0]
                 if self.compile:
-                    # Only torch.compile hot zero-decision path (~95% of batches); rare `dec` paths run eager
-                    # inside CUDA graphs (0s compile vs ~90s+ SymPy dynamic-shape stall on `rows`/`cand_cross`).
-                    logits_nodec = torch.compile(logits_nodec, dynamic=True)
+                    # Static-shape compile (dynamic=False) for fixed GraphFn BUCKETS -> avoids Blackwell SymPy stall.
+                    logits_nodec = torch.compile(logits_nodec, dynamic=False)
 
                 def fn_dec(o, m, u, g_in, rows=None):
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
@@ -395,9 +395,8 @@ class FastSearch:
                 def logits_nodec(o, m):
                     return net(o, m, value=False, E=E_cap, L=L_cap, has_dec=False)[0]
                 if self.compile:
-                    # Only torch.compile hot zero-decision path (~95% of batches); rare `dec` paths run eager
-                    # inside CUDA graphs (0s compile vs ~90s+ SymPy dynamic-shape stall on `rows`/`cand_cross`).
-                    logits_nodec = torch.compile(logits_nodec, dynamic=True)
+                    # Static-shape compile (dynamic=False) for fixed GraphFn BUCKETS -> avoids Blackwell SymPy stall.
+                    logits_nodec = torch.compile(logits_nodec, dynamic=False)
 
                 def fn_dec(o, m, u, rows=None):
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
@@ -445,8 +444,8 @@ class FastSearch:
                         return torch.softmax(net.heads_out(o, goals=gs, E=E_cap, L=L_cap, has_dec=False), 1)
                     return net(o, None, policy=False, goals=gs, E=E_cap, L=L_cap, has_dec=False)[1].float()
                 if self.compile:
-                    # Only torch.compile hot zero-decision path (~95% of batches); rare `dec` paths run eager in CUDA graphs.
-                    val_nodec = torch.compile(val_nodec, dynamic=True)
+                    # Static-shape compile (dynamic=False) for fixed GraphFn BUCKETS -> avoids Blackwell SymPy stall.
+                    val_nodec = torch.compile(val_nodec, dynamic=False)
 
                 def fn_dec(o, m, g_in, rows=None):
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
@@ -472,8 +471,8 @@ class FastSearch:
                         return torch.softmax(net.heads_out(o, E=E_cap, L=L_cap, has_dec=False), 1)
                     return net(o, None, policy=False, E=E_cap, L=L_cap, has_dec=False)[1].float()
                 if self.compile:
-                    # Only torch.compile hot zero-decision path (~95% of batches); rare `dec` paths run eager in CUDA graphs.
-                    val_nodec = torch.compile(val_nodec, dynamic=True)
+                    # Static-shape compile (dynamic=False) for fixed GraphFn BUCKETS -> avoids Blackwell SymPy stall.
+                    val_nodec = torch.compile(val_nodec, dynamic=False)
 
                 def fn_dec(o, m, rows=None):
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
@@ -666,7 +665,7 @@ class FastSearch:
                                      record=self.record, starts=starts, leaf_turns=self.leaf_turns,
                                      turn_cap=heads.TURN_CAP, val_w=run_val_w, worth=wt, clairvoyant=self.clairvoyant,
                                      cover=self.cover, futures=self.futures, hp_cap=self.hp_cap, pot_cost=self.pot_cost, greedy_from=self.greedy_from, stolen_cost=self.stolen_cost, gold_cost=self.gold_cost,
-                                     maxhp_cost=self.maxhp_cost,
+                                     maxhp_cost=self.maxhp_cost, conf_skip=self.conf_skip,
                                      **({} if self.exact is None else {"exact": True, **{"ex_" + k: v for k, v in self.exact.items()}}))
             shared = eng.shared_rows()
             while len(self._bufs) <= gi:

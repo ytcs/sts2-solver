@@ -2408,9 +2408,17 @@ class PredictorBackend:
         starts = sts2.FightStarts(scens)
         n = len(scens)
         seed0 = int(fixed_seed) if fixed_seed is not None else int(rng.integers(0, 1 << 30))
-        o_list = [starts.observe(seed0 + s * 997)[0].copy() for s in range(sh)]
-        obs = np.concatenate(o_list, axis=0)
-        M = len(obs)
+        M = sh * n
+        buf = getattr(self, "_obs_buf", None)
+        if buf is None or buf.shape[0] < M:
+            buf = np.empty((max(M, 1024), sts2.OBS_SIZE), np.float32)
+            self._obs_buf = buf
+        obs = buf[:M]
+        if hasattr(starts, "observe_shuffles_into"):
+            starts.observe_shuffles_into([seed0 + s * 997 for s in range(sh)], obs)
+        else:
+            for s in range(sh):
+                obs[s * n:(s + 1) * n] = starts.observe(seed0 + s * 997)[0]
 
         P_out = np.empty((M, H.NC), np.float32)
         PK_out = np.ones((M, MAX_POTIONS), np.float32)
@@ -2547,29 +2555,35 @@ class RealCombatBackend:
 
     def __init__(self, net, device=None, use_search: bool = False, M: int = 3, K: int = 8, cover: bool = False,
                  exact_turn: bool = False, batch: int = 256, record: bool = False,
-                 adaptive_search: bool = False, deep_K: int = 32, futures: int = 0):
+                 adaptive_search: bool = False, deep_K: int = 32, futures: int = 0,
+                 roll_net=None, conf_skip: float = 1.0, pred_net=None):
         from model import DEV, EntityTransformer
         self.net = net.eval()
+        self.roll_net = roll_net.eval() if roll_net is not None else None
         self.device = device or DEV
         self.use_search = use_search
         self.M, self.K, self.cover, self.exact_turn = M, K, cover, exact_turn
         self.adaptive_search = bool(adaptive_search)
         self.deep_K = int(deep_K)
         self.futures = int(futures)
+        self.conf_skip = float(conf_skip)
+        self.pred_backend = PredictorBackend(pred_net, device=self.device, shuffles=1) if pred_net is not None else None
         self.batch = batch
         self.record = record
         self.is_eg = isinstance(net, EntityTransformer) and net.entity_goals
         self.recorded_scenarios: list[dict] = []
         self._fs_cache: dict[tuple, Any] = {}
 
-    def _get_fs(self, no_w: bool, M: int, K: int, cover: bool, exact_turn: bool):
+    def _get_fs(self, no_w: bool, M: int, K: int, cover: bool, exact_turn: bool, futures: int | None = None, conf_skip: float | None = None):
         from fastsearch import FastSearch
-        key = (no_w, M, K, cover, exact_turn)
+        fut = self.futures if futures is None else int(futures)
+        cs = self.conf_skip if conf_skip is None else float(conf_skip)
+        key = (no_w, M, K, cover, exact_turn, fut, round(cs, 4))
         fs = self._fs_cache.get(key)
         if fs is None:
             fs = FastSearch(
-                self.net, M=M, K=K, cover=cover, exact_turn=exact_turn, futures=self.futures, hp_cap=True,
-                roots=256, groups=2, amp=(self.device.type == "cuda"),
+                self.net, roll_net=self.roll_net, M=M, K=K, cover=cover, exact_turn=exact_turn, futures=fut, hp_cap=True,
+                roots=256, groups=2, amp=(self.device.type == "cuda"), conf_skip=cs,
                 pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
                 gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0),
             )
@@ -2607,15 +2621,29 @@ class RealCombatBackend:
             seeds = np.array([e.pending_combat["seed"] for e in sub_envs], np.uint64)
             res = np.zeros((n, 9), np.float32)
             det = np.zeros((n, sts2.DETAILS_COLS), np.float32)
-            if self.adaptive_search and not self.cover:
-                deep_i = [i for i, e in enumerate(sub_envs)
-                          if e.pending_combat["kind"] in ("boss", "elite") or (e.hp / max(1.0, float(e.max_hp)) < 0.55)]
-                fast_i = [i for i in range(n) if i not in set(deep_i)]
+            if self.adaptive_search:
+                hall_idx = [i for i, e in enumerate(sub_envs)
+                            if e.pending_combat["kind"] not in ("boss", "elite") and (e.hp / max(1.0, float(e.max_hp)) >= 0.60)]
+                hard_hall = set()
+                if hall_idx and self.pred_backend is not None:
+                    h_sc = [scens[i] for i in hall_idx]
+                    h_g = ({k: v[hall_idx] for k, v in sub_goals.items()} if sub_goals is not None else None)
+                    P_h, _, _, _ = self.pred_backend.predict_raw(h_sc, sub_goals=h_g, fixed_seed=77, shuffles_override=1)
+                    for pos_h, i in enumerate(hall_idx):
+                        if (1.0 - float(P_h[pos_h, 0])) < 0.95:
+                            hard_hall.add(i)
+                fast_set = set(hall_idx) - hard_hall
+                fast_i = [i for i in range(n) if i in fast_set]
+                deep_i = [i for i in range(n) if i not in fast_set]
                 parts = []
                 if fast_i:
-                    parts.append((fast_i, self._get_fs(no_w, self.M, self.K, False, self.exact_turn)))
+                    fast_k = min(self.K, 8)
+                    fast_fut = min(self.futures, 32) if self.futures else 0
+                    fast_cs = min(self.conf_skip, 0.95)
+                    parts.append((fast_i, self._get_fs(no_w, min(self.M, 3), fast_k, False, False, futures=fast_fut, conf_skip=fast_cs)))
                 if deep_i:
-                    parts.append((deep_i, self._get_fs(no_w, self.M, self.deep_K, True, True)))
+                    deep_cs = min(self.conf_skip, 0.98) if self.conf_skip < 1.0 else 1.0
+                    parts.append((deep_i, self._get_fs(no_w, self.M, self.deep_K, True, True, futures=self.futures, conf_skip=deep_cs)))
             else:
                 parts = [(list(range(n)), self._get_fs(no_w, self.M, self.K, self.cover, self.exact_turn))]
             for idxs, fs in parts:

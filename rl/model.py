@@ -546,6 +546,15 @@ class TxBlock(nn.Module):
         x = x + self.proj(y.transpose(1, 2).reshape(B, S_, D))
         return x + self.ffn(self.n2(x))
 
+    def forward_jagged(self, x_nj):
+        h = self.n1(x_nj)
+        qkv = self.qkv(h).unflatten(-1, (3, self.nhead, self.hd))
+        q, k, v = qkv.unbind(2)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        y = F.scaled_dot_product_attention(q, k, v)
+        x_nj = x_nj + self.proj(y.transpose(1, 2).flatten(-2))
+        return x_nj + self.ffn(self.n2(x_nj))
+
 
 class CrossBlock(nn.Module):
     """Pre-norm cross-attention block for choice candidates attending to transformed combat entities."""

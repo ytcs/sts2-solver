@@ -537,6 +537,43 @@ class MacroNet(nn.Module):
 
         self.opt_head = mlp(2 * d, d, 1)
         self.val_head = mlp(d, d, 1)
+        self._use_jagged = os.environ.get("STS2_MACRO_JAGGED", "0") == "1"
+
+    def _run_blocks(self, x: torch.Tensor, valid: torch.Tensor, unpack_opts: torch.Tensor | None = None):
+        """Run all Transformer blocks + final_norm. Returns `(g_o, o_o_or_None)`.
+        When `STS2_MACRO_JAGGED=1` on CUDA, packs only valid tokens into a nested jagged tensor for true
+        FlashAttention-2 varlen SDPA + zero padded FFN compute."""
+        if self._use_jagged and x.is_cuda:
+            lens = valid.sum(1, dtype=torch.int64)
+            offsets = F.pad(lens.cumsum(0), (1, 0))
+            vals = x[valid]
+            nj = torch.nested.nested_tensor_from_jagged(vals, offsets)
+            for blk in self.blocks:
+                nj = blk.forward_jagged(nj)
+            nj = self.final_norm(nj)
+            out_v = nj.values()
+            g_o = out_v[offsets[:-1]]
+            if unpack_opts is None:
+                return g_o, None
+            B, M = unpack_opts.shape
+            o_o = out_v.new_zeros(B, M, self.d)
+            # Options occupy the tail of each row in exact `unpack_opts` order
+            n_opt = unpack_opts.sum(1, dtype=torch.int64)
+            # Gather tail tokens per row into flat active option buffer
+            opt_flat = torch.zeros(int(n_opt.sum().item()), dtype=torch.int64, device=x.device)
+            if opt_flat.numel() > 0:
+                opt_offs = F.pad(n_opt.cumsum(0), (1, 0))
+                row_starts = offsets[1:] - n_opt
+                pos = torch.arange(opt_flat.numel(), device=x.device)
+                row_id = torch.repeat_interleave(torch.arange(B, device=x.device), n_opt)
+                opt_flat = row_starts[row_id] + (pos - opt_offs[row_id])
+                o_o[unpack_opts] = out_v[opt_flat]
+            return g_o, o_o
+        attn_mask = valid[:, None, None, :]
+        for blk in self.blocks:
+            x = blk(x, attn_mask)
+        x = self.final_norm(x)
+        return x[:, 0], (x[:, -MAX_OPTIONS:] if unpack_opts is not None else None)
 
     @torch.no_grad()
     def init_from_combat(self, combat_ckpt: str, target_rms: float = 0.35):
@@ -705,13 +742,9 @@ class MacroNet(nn.Module):
                 ent_p_pk = ent_p
 
             x_opt = torch.cat([g_t_opt, ent_opt, o_t], 1)
-            v_opt_m = torch.cat([ones_b1, ent_p_pk, o_p], 1)[:, None, None, :]
-            for blk in self.blocks:
-                x_opt = blk(x_opt, v_opt_m)
-            x_opt = self.final_norm(x_opt)
-            g_o = x_opt[:, 0]
+            v_opt_m = torch.cat([ones_b1, ent_p_pk, o_p], 1)
+            g_o, o_o = self._run_blocks(x_opt, v_opt_m, unpack_opts=o_p)
             vl_opt = self.val_head(g_o.float()).squeeze(-1)
-            o_o = x_opt[:, -MAX_OPTIONS:]
             logits = self.opt_head(torch.cat([o_o, g_o.unsqueeze(1).expand(-1, MAX_OPTIONS, -1)], -1)).squeeze(-1)
             logits = logits.masked_fill(~o_p, -1e9)
 
@@ -725,11 +758,9 @@ class MacroNet(nn.Module):
                 if pk_idx is not None:
                     ent_st = ent_st.gather(1, pk_idx.unsqueeze(-1).expand(-1, -1, self.d))
             x_st = torch.cat([g_t_st, ent_st], 1)
-            v_st_m = torch.cat([ones_b1, ent_p_pk], 1)[:, None, None, :]
-            for blk in self.blocks:
-                x_st = blk(x_st, v_st_m)
-            x_st = self.final_norm(x_st)
-            vl_st = self.val_head(x_st[:, 0].float()).squeeze(-1)
+            v_st_m = torch.cat([ones_b1, ent_p_pk], 1)
+            g_st_o, _ = self._run_blocks(x_st, v_st_m, unpack_opts=None)
+            vl_st = self.val_head(g_st_o.float()).squeeze(-1)
             return logits, vl_opt, vl_st
 
         g_in = batch["glob"]
@@ -742,9 +773,17 @@ class MacroNet(nn.Module):
         g_t = (g_base + h_cur + tw[0]).unsqueeze(1)
         m_t = h_map[b_idx.unsqueeze(1), mrc[..., 0], mrc[..., 1]] + tw[6]
 
+        ent = torch.cat([b_t, el_t, d_t, r_t, p_t, m_t, ev_t], 1)
+        ent_p = torch.cat([b_p, el_p, d_p, r_p, p_p, m_p, ev_p], 1)
+        if ent.shape[1] > 120:
+            pk_idx = torch.topk(ent_p.to(torch.uint8), 120, dim=1, sorted=False).indices
+            ent = ent.gather(1, pk_idx.unsqueeze(-1).expand(-1, -1, self.d))
+            ent_p = ent_p.gather(1, pk_idx)
+
         if state_only:
-            x = torch.cat([g_t, b_t, el_t, d_t, r_t, p_t, m_t, ev_t], 1)
-            valid = torch.cat([ones_b1, b_p, el_p, d_p, r_p, p_p, m_p, ev_p], 1)
+            x = torch.cat([g_t, ent], 1)
+            valid = torch.cat([ones_b1, ent_p], 1)
+            o_p = None
         else:
             o_p = batch["opt_mask"]
             orc = batch["opt_map_rc"]
@@ -762,19 +801,13 @@ class MacroNet(nn.Module):
                 o_parts.append(self.card_feats[batch["opt_cid"]])
                 o_parts.append(self.rel_feats[batch["opt_rid"]])
             o_t = self.opt_enc(torch.cat(o_parts, -1)) + o_map + tw[8]
-            x = torch.cat([g_t, b_t, el_t, d_t, r_t, p_t, m_t, ev_t, o_t], 1)
-            valid = torch.cat([ones_b1, b_p, el_p, d_p, r_p, p_p, m_p, ev_p, o_p], 1)
+            x = torch.cat([g_t, ent, o_t], 1)
+            valid = torch.cat([ones_b1, ent_p, o_p], 1)
 
-        attn_mask = valid[:, None, None, :]
-        for blk in self.blocks:
-            x = blk(x, attn_mask)
-        x = self.final_norm(x)
-
-        g_o = x[:, 0]
+        g_o, o_o = self._run_blocks(x, valid, unpack_opts=(None if (state_only or not policy) else o_p))
         v_logit = self.val_head(g_o.float()).squeeze(-1)
         if state_only or not policy:
             return None, v_logit
-        o_o = x[:, -MAX_OPTIONS:]
         logits = self.opt_head(torch.cat([o_o, g_o.unsqueeze(1).expand(-1, MAX_OPTIONS, -1)], -1)).squeeze(-1)
         logits = logits.masked_fill(~o_p, -1e9)
         return logits, v_logit
