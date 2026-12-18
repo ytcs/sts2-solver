@@ -100,12 +100,15 @@ def _causal_xray(be: PredLiteBackend, ref_scens: list[dict]):
         def f(b):
             dk = copy.deepcopy(b["deck"])
             n = 0
-            for c in dk:
-                if isinstance(c, dict) and int(c.get("upgrade", 0)) == 0:
+            for i, c in enumerate(dk):
+                if isinstance(c, str):
+                    dk[i] = {"id": c, "upgrade": 1}
+                    n += 1
+                elif isinstance(c, dict) and int(c.get("upgrade", 0)) == 0:
                     c["upgrade"] = 1
                     n += 1
-                    if n >= k:
-                        break
+                if n >= k:
+                    break
             b["deck"] = dk
             return b
         return f

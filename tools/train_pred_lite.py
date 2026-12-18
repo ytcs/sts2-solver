@@ -99,6 +99,7 @@ def main():
     ap.add_argument("--version", type=int, default=1, help="1=DeepSet MLP, 2=+static card/relic metadata + K-query synergy cross-attn")
     ap.add_argument("--dropout", type=float, default=0.0, help="dropout in ResMLP blocks (recommended 0.10 for v2)")
     ap.add_argument("--wd", type=float, default=2e-4, help="AdamW weight decay (recommended 1e-3 for v2)")
+    ap.add_argument("--emb-lr-mult", type=float, default=1.0, help="LR multiplier on teacher-initialized card/relic/potion embeddings (0.0 freezes them)")
     ap.add_argument("--res-cap", type=float, default=0.0, help=">0 trains bounded residual logit correction on top of pred_fs teacher (e.g. 2.0)")
     ap.add_argument("--file-weights", type=float, nargs="+", default=None, help="optional per-file loss weights matching --combats")
     ap.add_argument("--boss-weight", type=float, default=2.5)
@@ -265,7 +266,20 @@ def main():
     g_w = torch.from_numpy(row_w).to(DEV)
     ho_t = torch.from_numpy(ho_i).to(DEV)
 
-    opt = torch.optim.AdamW(student.parameters(), lr=a.lr, weight_decay=a.wd, fused=(DEV.type == "cuda"))
+    emb_names = ("card_emb", "upg_emb", "enc_emb", "rel_emb", "pot_emb")
+    emb_p, other_p = [], []
+    for pn, p in student.named_parameters():
+        if any(pn.startswith(en + ".") for en in emb_names):
+            if a.emb_lr_mult <= 0.0:
+                p.requires_grad_(False)
+            else:
+                emb_p.append(p)
+        else:
+            other_p.append(p)
+    pgroups = [{"params": other_p, "lr": a.lr, "lr_mult": 1.0}]
+    if emb_p:
+        pgroups.append({"params": emb_p, "lr": a.lr * a.emb_lr_mult, "lr_mult": a.emb_lr_mult})
+    opt = torch.optim.AdamW(pgroups, lr=a.lr, weight_decay=a.wd, fused=(DEV.type == "cuda"))
     use_amp = (DEV.type == "cuda")
     best_brier = 1e9
     best_sd = None
@@ -284,7 +298,7 @@ def main():
         student.train()
         lr_now = a.lr * max(0.05, 0.5 * (1.0 + np.cos(np.pi * (ep - 1) / max(a.epochs, 1))))
         for pg in opt.param_groups:
-            pg["lr"] = lr_now
+            pg["lr"] = lr_now * pg.get("lr_mult", 1.0)
         order = torch.from_numpy(tr_i[rng.permutation(len(tr_i))]).to(DEV)
         for s0 in range(0, len(order), a.mb):
             ib = order[s0:s0 + a.mb]

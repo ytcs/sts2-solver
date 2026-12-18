@@ -337,6 +337,12 @@ def train(a):
             (1, 33, "KNOWLEDGE_DEMON_BOSS", 0.45),
             (2, 50, "AEONGLASS_BOSS", 0.55),
         )
+    elif a.pbrs_probes == 3:
+        PBRS_PROBES = (
+            (1, 33, "KNOWLEDGE_DEMON_BOSS", 0.35),
+            (2, 50, "AEONGLASS_BOSS", 0.30),
+            (2, 50, "TEST_SUBJECT_BOSS", 0.35),
+        )
     else:
         PBRS_PROBES = (
             (0, 16, "VANTOM_BOSS", 0.20),
