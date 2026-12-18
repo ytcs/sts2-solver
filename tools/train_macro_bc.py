@@ -605,7 +605,7 @@ def cmd_train(a):
             batch = {k: v[ib] for k, v in obs_g.items()}
             y = act_g[ib]
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                lg, _ = m_net(batch, value=False)
+                lg, _ = m_net(batch)
             loss = F.cross_entropy(lg.float(), y, reduction="sum")
             pred = lg.argmax(1)
             ok = (pred == y).cpu().numpy()
@@ -643,7 +643,7 @@ def cmd_train(a):
             y = act_g[ib]
             wt = w_g[ib]
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                lg, _ = net(batch, value=False)
+                lg, _ = net(batch)
             ce = F.cross_entropy(lg.float(), y, label_smoothing=a.smooth, reduction="none")
             loss = (ce * wt).mean()
             opt.zero_grad(set_to_none=True)
