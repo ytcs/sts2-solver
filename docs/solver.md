@@ -3,10 +3,10 @@ In: deck, relics, potions, HP, encounter (A10). Out: play maximising the fight o
 
 | file | role |
 |---|---|
-| `rl/model.py` | policy/value nets: legacy `Net` and `EntityTransformer` (SDPA entity transformer over `obs_v4` with entity-attached macro goals: global HP curve + resource weights, per-potion `keep_value`, stateful relic `(target_val, setup_bonus)`, pointer head) |
+| `rl/model.py` | policy/value nets: legacy `Net` and CUDA-graph-safe `EntityTransformer` (SDPA entity transformer over `obs_v4` with entity-attached macro goals, zero-init `doom_v4`, and zero-init `1/N` draw-density `pile_mean_enc`, pointer head) |
 | `rl/heads.py` | outcome head (`NC`, `BIN` must match Rust: asserted), concave HP utility, macro goal/reward pricing, and resource scales |
 | `rl/ppo.py` | blind combat PPO trainer in `sts2.VecEnv` with entity-attached macro goal sampling, HL-Gauss distributional loss, resource/potion/relic auxiliary heads, and EMA |
-| `rl/fastsearch.py` | `FastSearch`: networks for the Rust state machine; CUDA graphs per padded batch, `torch.compile`, bf16, copy-stream uploads |
+| `rl/fastsearch.py` | `FastSearch`: networks for the Rust state machine; pure CUDA graphs per padded batch (`2.8s` warmup, `zero_dec` + compact `(E=4,L=32)` buckets; optional `STS2_FS_COMPILE=1`), bf16, copy-stream uploads |
 | `rl/solver.py` | `Solver`: batch solver |
 | `rl/predictor.py` | fight-start outcome distribution for macro pricing |
 | `rl/exit.py` | training (expert iteration) |
