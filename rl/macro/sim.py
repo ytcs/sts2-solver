@@ -2342,10 +2342,11 @@ class HeuristicBackend:
 class PredictorBackend:
     """Fast GPU Dyna surrogate backend: 1 batched forward pass of Stage 4/5 net per combat (~1,000+ runs/s)."""
 
-    def __init__(self, net, device=None, shuffles: int = 2, batch: int = 2048, compile_net: bool = True):
+    def __init__(self, net, device=None, shuffles: int = 2, batch: int = 2048, compile_net: bool = True, res_net=None):
         import torch
         from model import DEV, EntityTransformer
         self.net = net.eval()
+        self.res_net = res_net.eval() if res_net is not None else None
         self.device = device or DEV
         self.shuffles = shuffles
         self.batch = batch
@@ -2472,12 +2473,26 @@ class PredictorBackend:
                         ol = self.net.heads_out(ob, E=E_b, L=L_b, has_dec=False)
                         P_out[b:b + take] = torch.softmax(ol.float(), 1).cpu().numpy()
 
-        return (
-            P_out.reshape(sh, n, H.NC).mean(0),
-            PK_out.reshape(sh, n, MAX_POTIONS).mean(0),
-            SR_out.reshape(sh, n, len(SETUP_RELICS)).mean(0),
-            R_out.reshape(sh, n, H.N_GLOBAL_W).mean(0),
-        )
+        P_avg = P_out.reshape(sh, n, H.NC).mean(0)
+        PK_avg = PK_out.reshape(sh, n, MAX_POTIONS).mean(0)
+        SR_avg = SR_out.reshape(sh, n, len(SETUP_RELICS)).mean(0)
+        R_avg = R_out.reshape(sh, n, H.N_GLOBAL_W).mean(0)
+        if self.res_net is not None:
+            from .pred_lite import encode_scenarios_lite
+            enc_l = encode_scenarios_lite(scens)
+            use_amp = (self.device.type == "cuda")
+            P_res = np.empty((n, H.NC), np.float32)
+            with torch.no_grad():
+                for s0 in range(0, n, self.batch):
+                    s1 = min(s0 + self.batch, n)
+                    bt = {k: torch.from_numpy(v[s0:s1]).to(self.device, non_blocking=True) for k, v in enc_l.items()}
+                    gt = ({k: torch.from_numpy(v[s0:s1]).to(self.device, non_blocking=True) for k, v in sub_goals.items()} if sub_goals is not None else None)
+                    bp = torch.from_numpy(P_avg[s0:s1]).to(self.device, non_blocking=True)
+                    with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                        ol_r, _, _, _ = self.res_net(bt, goals=gt, base_P=bp)
+                    P_res[s0:s1] = torch.softmax(ol_r.float(), 1).cpu().numpy()
+            P_avg = P_res
+        return P_avg, PK_avg, SR_avg, R_avg
 
     @classmethod
     def apply_predicted_one(cls, env: MacroRunEnv, probs: np.ndarray, pk_row: np.ndarray, sr_row: np.ndarray,

@@ -178,7 +178,11 @@ def train(a):
             pl_opt = torch.optim.AdamW(pl_net.parameters(), lr=6e-4, weight_decay=2e-4, fused=(DEV.type == "cuda"))
     else:
         cnet = load_combat(a.combat_ckpt)
-        backend = PredictorBackend(cnet, device=DEV, shuffles=a.shuffles, compile_net=use_compile) if a.backend == "predictor" else RealCombatBackend(cnet, device=DEV)
+        rnet_pred = None
+        if a.res_ckpt:
+            from rl.macro.pred_lite import load_pred_lite
+            rnet_pred = load_pred_lite(a.res_ckpt, dev=DEV)
+        backend = PredictorBackend(cnet, device=DEV, shuffles=a.shuffles, compile_net=use_compile, res_net=rnet_pred) if a.backend == "predictor" else RealCombatBackend(cnet, device=DEV)
 
     def _refresh_pred_lite(scens_new: list[dict], seed_tag: int):
         """Online trust-region distillation: keep PredLite locked onto calibrated pred_fs on-policy fights (~2-3s)."""
@@ -915,6 +919,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", choices=["predictor", "pred_lite", "real", "heuristic"], default="predictor")
     ap.add_argument("--combat-ckpt", default=None)
+    ap.add_argument("--res-ckpt", default=None, help="optional PredLiteNet residual checkpoint (res_cap>0) fused on top of --backend predictor")
     ap.add_argument("--init", default=None)
     ap.add_argument("--out", default="models/macro_v1.pt")
     ap.add_argument("--character", default=None)

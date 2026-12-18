@@ -139,7 +139,7 @@ def _causal_xray(be: PredLiteBackend, ref_scens: list[dict]):
         return f
 
     _add("+2 Common Attacks", _add_cards({
-        "IRONCLAD": ["ANGER", "CLEAVE"], "SILENT": ["DAGGER_THROW", "SLICE"],
+        "IRONCLAD": ["ANGER", "POMMEL_STRIKE"], "SILENT": ["DAGGER_THROW", "SLICE"],
         "DEFECT": ["BALL_LIGHTNING", "BEAM_CELL"], "REGENT": ["SLASH", "SUN_STRIKE"],
         "NECROBINDER": ["BONE_SHARD", "SOUL_STRIKE"], "FOOL": ["STRIKE_FOOL", "STRIKE_FOOL"],
     }))
@@ -159,12 +159,19 @@ def _causal_xray(be: PredLiteBackend, ref_scens: list[dict]):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pred", required=True)
+    ap.add_argument("--base-fs", default=None, help="optional pred_fs base checkpoint when --pred has res_cap>0")
     ap.add_argument("--sets", nargs="+", required=True, help="name:path/to/combats.json pairs")
     a = ap.parse_args()
 
     net = load_pred_lite(a.pred, dev=DEV)
-    be = PredLiteBackend(net, device=DEV, compile_net=False)
-    print(f"Loaded {a.pred} (PredLiteNet v{net.version}, dropout={getattr(net, 'dropout', 0.0)})")
+    if a.base_fs:
+        from model import load as load_combat
+        from rl.macro.sim import PredictorBackend
+        be = PredictorBackend(load_combat(a.base_fs).to(DEV).eval(), device=DEV, shuffles=2, compile_net=False, res_net=net)
+        print(f"Loaded HYBRID {a.base_fs} + {a.pred} (PredLiteNet v{net.version}, res_cap={net.res_cap}, dropout={getattr(net, 'dropout', 0.0)})")
+    else:
+        be = PredLiteBackend(net, device=DEV, compile_net=False)
+        print(f"Loaded {a.pred} (PredLiteNet v{net.version}, dropout={getattr(net, 'dropout', 0.0)})")
 
     first_scens = None
     for spec in a.sets:

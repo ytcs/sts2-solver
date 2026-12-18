@@ -99,6 +99,7 @@ def main():
     ap.add_argument("--version", type=int, default=1, help="1=DeepSet MLP, 2=+static card/relic metadata + K-query synergy cross-attn")
     ap.add_argument("--dropout", type=float, default=0.0, help="dropout in ResMLP blocks (recommended 0.10 for v2)")
     ap.add_argument("--wd", type=float, default=2e-4, help="AdamW weight decay (recommended 1e-3 for v2)")
+    ap.add_argument("--res-cap", type=float, default=0.0, help=">0 trains bounded residual logit correction on top of pred_fs teacher (e.g. 2.0)")
     ap.add_argument("--file-weights", type=float, nargs="+", default=None, help="optional per-file loss weights matching --combats")
     ap.add_argument("--boss-weight", type=float, default=2.5)
     ap.add_argument("--elite-weight", type=float, default=1.5)
@@ -248,7 +249,7 @@ def main():
     if a.init:
         student = load_pred_lite(a.init, dev=DEV).train()
     else:
-        student = PredLiteNet(d=a.d, e=a.e, n_blocks=a.blocks, version=a.version, dropout=a.dropout).to(DEV)
+        student = PredLiteNet(d=a.d, e=a.e, n_blocks=a.blocks, version=a.version, dropout=a.dropout, res_cap=a.res_cap).to(DEV)
         _init_from_teacher(student, teacher)
     n_p = sum(p.numel() for p in student.parameters())
     print(f"Training PredLiteNet v{student.version} ({n_p:,} params) for {a.epochs} ep...", flush=True)
@@ -290,7 +291,7 @@ def main():
             bt = {k: v[ib] for k, v in g_enc.items()}
             gt = ({k: v[ib] for k, v in g_goals.items()} if g_goals is not None else None)
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
-                ol, rn, pkl, srl = student(bt, goals=gt)
+                ol, rn, pkl, srl = student(bt, goals=gt, base_P=(g_Pt[ib] if student.res_cap > 0.0 else None))
             lp = F.log_softmax(ol.float(), 1)
             wt = g_w[ib]
             # Blend soft 4-shuffle teacher + hard realized target (pure teacher soft target on synthetic cf rows cls < 0)
@@ -313,7 +314,7 @@ def main():
         with torch.no_grad():
             bt = {k: v[ho_t] for k, v in g_enc.items()}
             gt = ({k: v[ho_t] for k, v in g_goals.items()} if g_goals is not None else None)
-            ol, _, _, _ = student(bt, goals=gt)
+            ol, _, _, _ = student(bt, goals=gt, base_P=(g_Pt[ho_t] if student.res_cap > 0.0 else None))
             p_ho = torch.softmax(ol.float(), 1).cpu().numpy()
             pw_ho = 1.0 - p_ho[:, 0]
             brier = float(np.sum(w_ho_np * (pw_ho - true_win[ho_i]) ** 2) / w_ho_sum)
@@ -327,11 +328,14 @@ def main():
 
     student.load_state_dict(best_sd)
     student.eval()
-    _causal_gate(PredLiteBackend(student, device=DEV), scens)
+    if student.res_cap > 0.0:
+        _causal_gate(PredictorBackend(teacher, device=DEV, shuffles=2, compile_net=False, res_net=student), scens)
+    else:
+        _causal_gate(PredLiteBackend(student, device=DEV), scens)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     torch.save({
         "net": best_sd,
-        "args": dict(d=student.d, e=student.e, n_blocks=student.n_blocks, version=student.version, dropout=student.dropout),
+        "args": dict(d=student.d, e=student.e, n_blocks=student.n_blocks, version=student.version, dropout=student.dropout, res_cap=student.res_cap),
         "train": vars(a),
         "brier": best_brier,
         "brier_teacher": brier_teacher,

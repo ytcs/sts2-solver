@@ -320,13 +320,14 @@ class _QueryCrossAttn(nn.Module):
 class PredLiteNet(nn.Module):
     """Fast DeepSet + optional v2 Static-Metadata & K-Query Synergy Cross-Attention combat surrogate."""
 
-    def __init__(self, d: int = 256, e: int = 48, n_blocks: int = 3, version: int = 1, dropout: float = 0.0):
+    def __init__(self, d: int = 256, e: int = 48, n_blocks: int = 3, version: int = 1, dropout: float = 0.0, res_cap: float = 0.0):
         super().__init__()
         self.d = d
         self.e = e
         self.n_blocks = n_blocks
         self.version = int(version)
         self.dropout = float(dropout)
+        self.res_cap = float(res_cap)
         self.n_sr = len(SETUP_RELICS)
         self.card_emb = nn.Embedding(len(CARD_ID) + 1, e, padding_idx=0)
         self.upg_emb = nn.Embedding(4, 12)
@@ -359,18 +360,21 @@ class PredLiteNet(nn.Module):
 
         # Inputs: deck_mean (d/2) + deck_sum (d/2) + deck_max (d/2) + rel_sum (d/2) + rel_mean (d/2)
         #         + pot_sum (64) + enc_emb (64) + char_emb (24) + scal (SCALAR_DIM) + goals_summary (16) [+ v2 attn+comp]
-        in_dim = 5 * (d // 2) + 64 + 64 + 24 + SCALAR_DIM + 16 + extra_in
+        in_dim = 5 * (d // 2) + 64 + 64 + 24 + SCALAR_DIM + 16 + extra_in + (H.NC if self.res_cap > 0.0 else 0)
         self.goal_proj = nn.Sequential(nn.Linear(H.HP_KNOTS + H.N_GLOBAL_W + MAX_POTIONS, 32), nn.GELU(), nn.Linear(32, 16))
         self.in_proj = nn.Sequential(nn.Linear(in_dim, d), nn.GELU())
         self.blocks = nn.ModuleList([_ResMLP(d, dropout=self.dropout) for _ in range(n_blocks)])
         self.final_norm = nn.LayerNorm(d)
 
         self.outcome_head = nn.Linear(d, H.NC)
+        if self.res_cap > 0.0:
+            nn.init.zeros_(self.outcome_head.weight)
+            nn.init.zeros_(self.outcome_head.bias)
         self.res_head = nn.Linear(d, H.N_GLOBAL_W)
         self.pot_keep_head = nn.Sequential(nn.Linear(d + 64 + 1, 64), nn.GELU(), nn.Linear(64, 1))
         self.sr_head = nn.Linear(d, self.n_sr)
 
-    def forward(self, b: dict[str, torch.Tensor], goals: dict[str, torch.Tensor] | None = None):
+    def forward(self, b: dict[str, torch.Tensor], goals: dict[str, torch.Tensor] | None = None, base_P: torch.Tensor | None = None):
         dc = b["deck_cid"].long()
         d_mask = (dc > 0).float()
         cnt = b["deck_cnt"] * d_mask  # exact copy counts per unique card spec
@@ -454,6 +458,9 @@ class PredLiteNet(nn.Module):
             q = self.q_attn2(q, kv, kv_m)
             feats.extend([comp, q.reshape(B, -1)])
 
+        if self.res_cap > 0.0:
+            bp = base_P.to(ch.dtype) if base_P is not None else dc.new_full((B, H.NC), 1.0 / H.NC, dtype=ch.dtype)
+            feats.append(bp)
         x = torch.cat(feats, dim=-1)
         h = self.in_proj(x)
         for blk in self.blocks:
@@ -462,6 +469,8 @@ class PredLiteNet(nn.Module):
         hf = h.float()
 
         ol = self.outcome_head(hf)
+        if self.res_cap > 0.0 and base_P is not None:
+            ol = torch.log(base_P.float().clamp(min=1e-6)) + self.res_cap * torch.tanh(ol / self.res_cap)
         rn = self.res_head(hf)
         pk_ctx = torch.cat([hf.unsqueeze(1).expand(-1, MAX_POTIONS, -1), ph.float(), (pk_in.float() * 3.0).unsqueeze(-1)], dim=-1)
         pkl = self.pot_keep_head(pk_ctx).squeeze(-1)
@@ -478,6 +487,7 @@ def load_pred_lite(path: str, dev=DEV) -> PredLiteNet:
         n_blocks=int(a.get("n_blocks", 3)),
         version=int(a.get("version", 1)),
         dropout=float(a.get("dropout", 0.0)),
+        res_cap=float(a.get("res_cap", 0.0)),
     )
     net.load_state_dict(ck["net"], strict=True)
     return net.to(dev).eval()
