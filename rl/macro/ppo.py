@@ -836,6 +836,10 @@ def train(a):
                     vf_loss = vf_opt
 
                 loss = pg_loss + a.vf_coef * vf_loss - ent_now * ent_loss
+                if a.z_loss > 0.0:
+                    om_f = bt["opt_mask"].float()
+                    lg_m = lg.float().masked_fill(~bt["opt_mask"], 0.0)
+                    loss = loss + a.z_loss * ((lg_m * lg_m).sum() / om_f.sum().clamp(min=1.0))
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net_params, 1.0)
@@ -937,6 +941,7 @@ def main():
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.015)
     ap.add_argument("--ent-end", type=float, default=0.002)
+    ap.add_argument("--z-loss", type=float, default=0.0, help="logit L2 z-loss on legal options to prevent logit blowup / softmax death (e.g. 2e-4)")
     ap.add_argument("--ema", type=float, default=0.995)
     ap.add_argument("--shuffles", type=int, default=2)
     ap.add_argument("--use-shadow", action="store_true", help="derive entity goals from V_macro shadow prices before each combat")
