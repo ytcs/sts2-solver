@@ -361,6 +361,7 @@ pub struct BatchEnv {
     reward_cfg: RewardConfig,
     max_steps: u32,
     base_seed: u64,
+    auto_reset: bool,
     pool: &'static rayon::ThreadPool,
 }
 
@@ -397,6 +398,7 @@ fn step_one(
     cfg: RewardConfig,
     max_steps: u32,
     base: u64,
+    auto_reset: bool,
     source: &dyn ScenarioSource,
     env: usize,
     slot: &mut Slot,
@@ -457,6 +459,9 @@ fn step_one(
         slot.last_res = res;
         slot.last_goals = goals;
         slot.last_details = det;
+        if !auto_reset {
+            return;
+        }
         slot.episode += 1;
         slot.steps = 0;
         let seed = BatchEnv::episode_seed(base, env, slot.episode);
@@ -495,7 +500,11 @@ impl BatchEnv {
                 })
                 .collect()
         });
-        Ok(BatchEnv { slots: slots?, source, reward_cfg, max_steps, base_seed, pool })
+        Ok(BatchEnv { slots: slots?, source, reward_cfg, max_steps, base_seed, auto_reset: true, pool })
+    }
+
+    pub fn set_auto_reset(&mut self, auto_reset: bool) {
+        self.auto_reset = auto_reset;
     }
 
     #[inline]
@@ -576,6 +585,7 @@ impl BatchEnv {
         let cfg = self.reward_cfg;
         let max_steps = self.max_steps;
         let base = self.base_seed;
+        let auto_reset = self.auto_reset;
         let source = &*self.source;
         let slots = &mut self.slots;
         self.pool.install(|| {
@@ -590,7 +600,7 @@ impl BatchEnv {
                 .zip(out.outcome[..n].par_iter_mut())
                 .zip(out.illegal[..n].par_iter_mut())
                 .for_each(|((((((((env, slot), &a), obs), mask), reward), done), outcome), illegal)| {
-                    step_one(cfg, max_steps, base, source, env, slot, a, obs, mask, reward, done, outcome, illegal)
+                    step_one(cfg, max_steps, base, auto_reset, source, env, slot, a, obs, mask, reward, done, outcome, illegal)
                 });
         });
         Ok(())

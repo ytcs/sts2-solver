@@ -14,11 +14,11 @@ _ENC = json.JSONEncoder(check_circular=False, separators=(",", ":"))
 
 
 class VecEnv:
-    def __init__(self, n_envs, scenarios, seed=0, max_steps=2000, win=1.0, loss=-1.0, hp_bonus=0.0, round_robin=False, turn_cap=0):
+    def __init__(self, n_envs, scenarios, seed=0, max_steps=2000, win=1.0, loss=-1.0, hp_bonus=0.0, round_robin=False, turn_cap=0, auto_reset=True):
         if isinstance(scenarios, dict):
             scenarios = [scenarios]
         self.n = n_envs
-        self._env = _BatchEnv(n_envs, [s if isinstance(s, str) else json.dumps(s) for s in scenarios], seed, max_steps, win, loss, hp_bonus, round_robin, turn_cap)
+        self._env = _BatchEnv(n_envs, [s if isinstance(s, str) else _ENC.encode(s) for s in scenarios], seed, max_steps, win, loss, hp_bonus, round_robin, turn_cap, auto_reset)
         self.obs = np.zeros((n_envs, OBS_SIZE), np.float32)
         self.mask = np.zeros((n_envs, ACTIONS), np.uint8)
         self.reward = np.zeros(n_envs, np.float32)

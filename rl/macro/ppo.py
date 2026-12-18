@@ -283,17 +283,25 @@ def train(a):
     N, T = a.envs, a.horizon
     auto_w = min(16, max(4, (os.cpu_count() or 8) // 2))
     is_pred_be = a.backend in ("predictor", "pred_lite")
+    is_real_be = (a.backend == "real")
     is_pl_be = (a.backend == "pred_lite")
-    n_workers = a.workers if a.workers >= 0 else (auto_w if (is_pred_be and N >= 64) else 0)
-    if not is_pred_be:
+    auto_real_w = min(8, max(4, (os.cpu_count() or 8) // 4))
+    if a.workers >= 0:
+        n_workers = a.workers if (is_pred_be or is_real_be) else 0
+    elif is_pred_be and N >= 64:
+        n_workers = auto_w
+    elif is_real_be and N >= 64:
+        n_workers = auto_real_w
+    else:
         n_workers = 0
-    elif a.pbrs_coef > 0.0 and n_workers == 0:
+    if is_pred_be and a.pbrs_coef > 0.0 and n_workers == 0:
         n_workers = 1
     n_groups = (a.groups if a.groups >= 1 else (2 if n_workers >= 2 else 1)) if n_workers > 0 else 1
     mp_pool = ParallelMacroPool(
         N, T, n_workers, seed=a.seed, character=a.character, progress_mode=a.progress_mode,
         is_eg=backend.is_eg, single_boss=a.single_boss,
         n_groups=n_groups, pred_lite=is_pl_be, pin_cuda=(DEV.type == "cuda"),
+        real_combat=is_real_be, real_boss_probe=(is_real_be and a.real_boss_probe),
     ) if n_workers > 0 else None
     vec = VecMacroEnv(N, backend, seed=a.seed, character=a.character, single_boss=a.single_boss) if mp_pool is None else None
     groups_spec = mp_pool.group_slices() if mp_pool is not None else []
@@ -469,12 +477,13 @@ def train(a):
                     elif kind == "combat_prep":
                         preps = [res_map[w] for w in ws]
                         all_scens = []
+                        all_rmeta = []
                         all_gidx = []
                         counts_c = []
                         sh_b_parts = []
                         sh_q_counts = []
                         sh_metas = []
-                        for w_id, (active_c, fur_done, scens_w, sh_pack) in zip(ws, preps):
+                        for w_id, (active_c, fur_done, scens_w, sh_pack, rmeta_w) in zip(ws, preps):
                             counts_c.append(len(active_c))
                             if is_pl_be:
                                 if active_c:
@@ -482,6 +491,8 @@ def train(a):
                                     all_gidx.extend(off_w + li for li in active_c)
                             elif scens_w:
                                 all_scens.extend(scens_w)
+                                if rmeta_w:
+                                    all_rmeta.extend(rmeta_w)
                             if use_sh_now and sh_pack is not None:
                                 sh_b_w, meta_w, fin_w, npots_w = sh_pack
                                 sh_metas.append((len(active_c), meta_w, fin_w, npots_w))
@@ -516,6 +527,19 @@ def train(a):
                                     q_off += q_cnt
                             if g_parts:
                                 goals_all = {k: np.concatenate([g[k] for g in g_parts], axis=0) for k in g_parts[0]}
+                        if is_real_be:
+                            rows_all = backend.resolve_scens(
+                                all_scens, all_rmeta, sub_goals=goals_all, seed=int(rng.integers(0, 1 << 31))
+                            ) if n_active_tot > 0 else []
+                            payloads = []
+                            c_off = 0
+                            for idx_w, (active_c, fur_done, _, _, _) in enumerate(preps):
+                                k_c = counts_c[idx_w]
+                                payloads.append((active_c, fur_done, rows_all[c_off:c_off + k_c] if k_c > 0 else []))
+                                c_off += k_c
+                            mp_pool.combat_apply_real_send(ws, payloads, prog_w, _char_probs(), need_phi=use_pbrs_now)
+                            g_inflight[g_i] = ("combat_apply", ws)
+                            continue
                         if n_active_tot > 0:
                             if is_pl_be:
                                 P_all, PK_all, SR_all, R_all = backend.predict_shm_rows(
@@ -527,7 +551,7 @@ def train(a):
                             P_all = PK_all = SR_all = R_all = None
                         payloads = []
                         c_off = 0
-                        for idx_w, (active_c, fur_done, _, _) in enumerate(preps):
+                        for idx_w, (active_c, fur_done, _, _, _) in enumerate(preps):
                             k_c = counts_c[idx_w]
                             if k_c > 0:
                                 rt_w = goals_all["relic_goals"][c_off:c_off + k_c, :, 0] if goals_all is not None else None
@@ -600,11 +624,21 @@ def train(a):
             t_pbrs0 = time.time()
             with torch.no_grad():
                 enc_res = mp_pool.encode_all(need_phi=use_pbrs_now)
+                if is_real_be and a.real_boss_probe and prog_w > 0.0 and hasattr(backend, "eval_boss_probe"):
+                    mp_dead_probes = []
+                    for _phi_w, _tr, dp_w in enc_res:
+                        if dp_w:
+                            mp_dead_probes.extend(dp_w)
+                    if mp_dead_probes:
+                        p_scores = backend.eval_boss_probe([x[2] for x in mp_dead_probes], seed=a.seed + upd * 997)
+                        for (ti, gi, _sc, act_k, bp_k), sc_v in zip(mp_dead_probes, p_scores):
+                            boss_b = 1.0 if (act_k >= 2 and bp_k >= 1) else (0.50 if act_k >= 2 else (0.20 if act_k >= 1 else 0.0))
+                            b_rew[ti, gi] = prog_w * (0.50 * float(sc_v) + 0.50 * boss_b)
                 if use_pbrs_now:
                     if is_pl_be:
                         parts = []
                         per_e = mp_pool.pbrs_per_env
-                        for w, (cnt_w, _tr) in enumerate(enc_res):
+                        for w, (cnt_w, _tr, _dp) in enumerate(enc_res):
                             if cnt_w > 0:
                                 b0 = mp_pool.offsets[w] * per_e
                                 parts.append(np.arange(b0, b0 + cnt_w, dtype=np.int64))
@@ -621,7 +655,7 @@ def train(a):
                             b_phi[:] = prev_phi_val[None, :]
                         last_phi = deck_phi_cache.copy()
                     else:
-                        for w, (ch, _tr) in enumerate(enc_res):
+                        for w, (ch, _tr, _dp) in enumerate(enc_res):
                             if ch:
                                 off = mp_pool.offsets[w]
                                 for _, li, base in ch:
@@ -652,7 +686,7 @@ def train(a):
         else:
             env_t = np.zeros(N, np.int32)
             pending_combat = np.zeros(N, np.bool_)
-            REAL_PROBES = ((2, 42, "AEONGLASS_BOSS"), (2, 42, "QUEEN_BOSS"), (1, 33, "KNOWLEDGE_DEMON_BOSS"))
+            REAL_PROBES = ((2, 42, "AEONGLASS_BOSS"), (2, 42, "QUEEN_BOSS"), (2, 42, "TEST_SUBJECT_BOSS"))
             dead_probes: list[tuple[int, int, dict, int, int]] = []
             probe_ctr = upd * 10000
             while True:
@@ -744,8 +778,8 @@ def train(a):
                 t_pr0 = time.time()
                 p_scores = backend.eval_boss_probe([x[2] for x in dead_probes], seed=a.seed + upd * 997)
                 for (ti, i, _sc, act_k, bp_k), sc_v in zip(dead_probes, p_scores):
-                    boss_b = 1.0 if (act_k >= 2 and bp_k >= 1) else (0.35 if act_k >= 2 else 0.0)
-                    b_rew[ti, i] = prog_w * (0.65 * float(sc_v) + 0.35 * boss_b)
+                    boss_b = 1.0 if (act_k >= 2 and bp_k >= 1) else (0.50 if act_k >= 2 else (0.20 if act_k >= 1 else 0.0))
+                    b_rew[ti, i] = prog_w * (0.50 * float(sc_v) + 0.50 * boss_b)
                 t_pbrs = time.time() - t_pr0
 
             with torch.no_grad():

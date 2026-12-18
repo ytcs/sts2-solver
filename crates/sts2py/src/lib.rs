@@ -30,17 +30,18 @@ struct BatchEnvPy {
 #[pymethods]
 impl BatchEnvPy {
     #[new]
-    #[pyo3(signature = (n_envs, scenarios_json, seed, max_steps, win, loss, hp_bonus, round_robin=false, turn_cap=0))]
+    #[pyo3(signature = (n_envs, scenarios_json, seed, max_steps, win, loss, hp_bonus, round_robin=false, turn_cap=0, auto_reset=true))]
     #[allow(clippy::too_many_arguments)]
-    fn new(py: Python<'_>, n_envs: usize, scenarios_json: Vec<String>, seed: u64, max_steps: u32, win: f32, loss: f32, hp_bonus: f32, round_robin: bool, turn_cap: u32) -> PyResult<Self> {
+    fn new(py: Python<'_>, n_envs: usize, scenarios_json: Vec<String>, seed: u64, max_steps: u32, win: f32, loss: f32, hp_bonus: f32, round_robin: bool, turn_cap: u32, auto_reset: bool) -> PyResult<Self> {
         let scs = parse_scenarios(py, &scenarios_json, true)?;
         let cfg = RewardConfig { win, loss, hp_bonus, turn_cap };
         if scs.is_empty() {
             return Err(PyValueError::new_err("no scenarios"));
         }
         let source: Box<dyn sts2env::ScenarioSource> = if round_robin { Box::new(RoundRobinScenario::with_extras(scs)) } else { Box::new(PoolScenario::with_extras(scs)) };
-        let env = BatchEnv::try_new(n_envs, source, cfg, max_steps, seed)
+        let mut env = BatchEnv::try_new(n_envs, source, cfg, max_steps, seed)
             .map_err(|e| PyValueError::new_err(format!("cannot create the env: {e:?}")))?;
+        env.set_auto_reset(auto_reset);
         Ok(BatchEnvPy { env })
     }
 

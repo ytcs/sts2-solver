@@ -63,7 +63,8 @@ def _trim_of(b_np: dict[str, np.ndarray]) -> tuple[int, int, int]:
 def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed: int, character: str | None,
                  progress_mode: str, is_eg: bool, single_boss: bool, pred_lite: bool, pbrs_per_env: int,
                  shm_name: str, buf_spec: list, pol_g_spec: list, aux_spec: list,
-                 pl_comb_spec: list | None, pl_pbrs_spec: list | None):
+                 pl_comb_spec: list | None, pl_pbrs_spec: list | None,
+                 real_combat: bool = False, real_boss_probe: bool = False):
     root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
     if root not in sys.path:
         sys.path.insert(0, root)
@@ -126,6 +127,22 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
     pending_combat = np.zeros(n_local, np.bool_)
     T = 0
     last_phi_sig: list[Any] = [None] * n_local
+    REAL_PROBES = ((2, 42, "AEONGLASS_BOSS"), (2, 42, "QUEEN_BOSS"), (2, 42, "TEST_SUBJECT_BOSS"))
+    probe_ctr = wid * 1000000
+    dead_probes: list[tuple[int, int, dict, int, int]] = []
+
+    def _finish_done(e: MacroRunEnv, ti: int, gi: int, prog_w: float, char_probs, ep_stats: list):
+        nonlocal probe_ctr
+        if (not e.won) and real_boss_probe and prog_w > 0.0:
+            act_p, fl_p, enc_p = REAL_PROBES[probe_ctr % len(REAL_PROBES)]
+            dead_probes.append((ti, gi, e.make_probe_scenario(enc_p, act=act_p, floor=fl_p, hp_frac=0.85, seed_tag=probe_ctr), e.act, e.boss_phase))
+            probe_ctr += 1
+            shm_rew[ti, gi] = 0.0
+        else:
+            shm_rew[ti, gi] = _shape_done(e, prog_w)
+        shm_done[ti, gi] = 1.0
+        ep_stats.append((1.0 if e.won else 0.0, int(e.floor), char_to_i.get(e.character, 0)))
+        e.reset(seed=_next_seed(), character=_sample_char(char_probs))
 
     def _phi_sig(e: MacroRunEnv):
         return (
@@ -204,6 +221,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                 env_t.fill(0)
                 pending_combat.fill(False)
                 pbrs_cur = 0
+                dead_probes = []
                 if pred_lite and shm_cur_phi is not None:
                     shm_cur_phi[offset_w:offset_w + n_local] = -1
                     if need_phi and shm_phi_id is not None:
@@ -218,10 +236,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                     gi = offset_w + i
                     e.step(int(acts_np[pos]))
                     if e.done:
-                        shm_rew[ti, gi] = _shape_done(e, prog_w)
-                        shm_done[ti, gi] = 1.0
-                        ep_stats.append((1.0 if e.won else 0.0, int(e.floor), char_to_i.get(e.character, 0)))
-                        e.reset(seed=_next_seed(), character=_sample_char(char_probs))
+                        _finish_done(e, ti, gi, prog_w, char_probs, ep_stats)
                         env_t[i] = ti + 1
                     elif e.stage == "combat":
                         pending_combat[i] = True
@@ -253,8 +268,44 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                     scens = None
                 else:
                     scens = [e.pending_combat["scenario"] for e in c_envs]
+                room_meta = [(e.pending_combat["kind"], e.act, e.boss_phase) for e in c_envs] if real_combat else None
                 sh_pack = build_shadow_queries(c_envs, fast=True) if (need_shadow and c_envs) else None
-                conn.send((active_c, fur_done, scens, sh_pack))
+                conn.send((active_c, fur_done, scens, sh_pack, room_meta))
+            elif op == "COMBAT_APPLY_REAL":
+                _, active_c, fur_done, rows_w, prog_w, char_probs, need_phi = cmd
+                ep_stats = []
+                still_c = False
+                for i in fur_done:
+                    e = envs[i]
+                    ti = int(env_t[i])
+                    gi = offset_w + i
+                    if e.done:
+                        _finish_done(e, ti, gi, prog_w, char_probs, ep_stats)
+                    else:
+                        shm_rew[ti, gi] = 0.0
+                        shm_done[ti, gi] = 0.0
+                    pending_combat[i] = False
+                    env_t[i] = ti + 1
+                for j, i in enumerate(active_c):
+                    e = envs[i]
+                    e.apply_combat_result(**rows_w[j])
+                    if e.stage == "combat" and not e.done:
+                        still_c = True
+                    else:
+                        ti = int(env_t[i])
+                        gi = offset_w + i
+                        if e.done:
+                            _finish_done(e, ti, gi, prog_w, char_probs, ep_stats)
+                        else:
+                            shm_rew[ti, gi] = 0.0
+                            shm_done[ti, gi] = 0.0
+                        pending_combat[i] = False
+                        env_t[i] = ti + 1
+                if still_c:
+                    conn.send((ep_stats, True, [], None, None, int(pending_combat.sum()), (1, 1, 1)))
+                else:
+                    next_dec, next_t, next_phi, next_nc, next_trim = _encode_dec(need_phi)
+                    conn.send((ep_stats, False, next_dec, next_t, next_phi, next_nc, next_trim))
             elif op == "COMBAT_APPLY":
                 _, active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w, prog_w, char_probs, need_phi = cmd
                 ep_stats = []
@@ -264,10 +315,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                     ti = int(env_t[i])
                     gi = offset_w + i
                     if e.done:
-                        shm_rew[ti, gi] = _shape_done(e, prog_w)
-                        shm_done[ti, gi] = 1.0
-                        ep_stats.append((1.0 if e.won else 0.0, int(e.floor), char_to_i.get(e.character, 0)))
-                        e.reset(seed=_next_seed(), character=_sample_char(char_probs))
+                        _finish_done(e, ti, gi, prog_w, char_probs, ep_stats)
                     else:
                         shm_rew[ti, gi] = 0.0
                         shm_done[ti, gi] = 0.0
@@ -283,10 +331,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                         ti = int(env_t[i])
                         gi = offset_w + i
                         if e.done:
-                            shm_rew[ti, gi] = _shape_done(e, prog_w)
-                            shm_done[ti, gi] = 1.0
-                            ep_stats.append((1.0 if e.won else 0.0, int(e.floor), char_to_i.get(e.character, 0)))
-                            e.reset(seed=_next_seed(), character=_sample_char(char_probs))
+                            _finish_done(e, ti, gi, prog_w, char_probs, ep_stats)
                         else:
                             shm_rew[ti, gi] = 0.0
                             shm_done[ti, gi] = 0.0
@@ -304,10 +349,12 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                 for k, v in b_all.items():
                     shm_pol[k][lg_off:lg_off + n_local] = v
                 phi_meta = _phi_update_for(list(range(n_local)), need_phi, write_step=False)
+                dp_out = dead_probes
+                dead_probes = []
                 if pred_lite:
-                    conn.send((pbrs_cur, trim))
+                    conn.send((pbrs_cur, trim, dp_out))
                 else:
-                    conn.send((phi_meta, trim))
+                    conn.send((phi_meta, trim, dp_out))
     finally:
         shm.close()
 
@@ -317,7 +364,8 @@ class ParallelMacroPool:
 
     def __init__(self, n_envs: int, horizon: int, n_workers: int, seed: int, character: str | None,
                  progress_mode: str, is_eg: bool, single_boss: bool = False,
-                 n_groups: int = 1, pred_lite: bool = False, pin_cuda: bool = False):
+                 n_groups: int = 1, pred_lite: bool = False, pin_cuda: bool = False,
+                 real_combat: bool = False, real_boss_probe: bool = False):
         assert n_workers >= 1 and n_envs >= n_workers
         import torch
         from rl.macro.model import encode_run_batch
@@ -327,6 +375,8 @@ class ParallelMacroPool:
         self.horizon = horizon
         self.n_workers = n_workers
         self.pred_lite = bool(pred_lite)
+        self.real_combat = bool(real_combat)
+        self.real_boss_probe = bool(real_boss_probe)
         self.pbrs_per_env = horizon + 2
 
         base, rem = divmod(n_envs, n_workers)
@@ -445,7 +495,8 @@ class ParallelMacroPool:
                 target=_worker_loop,
                 args=(child_c, w, self.offsets[w], w_lg_off[w], self.counts[w], seed, character,
                       progress_mode, is_eg, bool(single_boss), self.pred_lite, self.pbrs_per_env,
-                      self._shm.name, buf_spec, pol_specs[g], aux_spec, pl_comb_spec, pl_pbrs_spec),
+                      self._shm.name, buf_spec, pol_specs[g], aux_spec, pl_comb_spec, pl_pbrs_spec,
+                      self.real_combat, self.real_boss_probe),
                 daemon=True,
             )
             p.start()
@@ -508,6 +559,10 @@ class ParallelMacroPool:
     def combat_apply_send(self, ws: list[int], payloads: list[tuple], prog_w: float, char_probs, need_phi: bool = False):
         for w, (active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w) in zip(ws, payloads):
             self.conns[w].send(("COMBAT_APPLY", active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w, prog_w, char_probs, need_phi))
+
+    def combat_apply_real_send(self, ws: list[int], payloads: list[tuple], prog_w: float, char_probs, need_phi: bool = False):
+        for w, (active_c, fur_done, rows_w) in zip(ws, payloads):
+            self.conns[w].send(("COMBAT_APPLY_REAL", active_c, fur_done, rows_w, prog_w, char_probs, need_phi))
 
     def recv_ws(self, ws: list[int]) -> dict[int, Any]:
         return {w: self.conns[w].recv() for w in ws}
