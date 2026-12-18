@@ -2633,7 +2633,7 @@ class RealCombatBackend:
         self.exit_D = dict(fight=[], step=[], opts=[], q=[])
         self._fs_cache: dict[tuple, Any] = {}
         self._pol_graphs: dict[tuple[int, int, int], Any] = {}
-        self._pol_buckets = (16, 64, 256, 512, 1024)
+        self._pol_buckets = (16, 64, 128, 256, 512, 1024)
         self._pin_o = None
         self._pin_m = None
         self._pin_idx = None
@@ -2702,10 +2702,12 @@ class RealCombatBackend:
             self._pin_idx = torch.empty((cap,), dtype=torch.int64, pin_memory=True)
         return self._pin_o, self._pin_m, self._pin_idx
 
-    def _policy_argmax(self, obs: np.ndarray, mask: np.ndarray, g_t: dict[str, Any] | None, idx: np.ndarray) -> np.ndarray:
+    def _policy_argmax(self, obs: np.ndarray, mask: np.ndarray, g_t: dict[str, Any] | None,
+                       idx: np.ndarray, goal_idx: np.ndarray | None = None) -> np.ndarray:
         """Fast batched greedy combat policy with pinned DMA staging & CUDA-graph capture (0.15ms vs 1.5ms eager)."""
         import torch
         take = len(idx)
+        g_idx = idx if goal_idx is None else goal_idx
         use_amp = (self.device.type == "cuda")
         cap = self._pol_buckets[-1]
         if use_amp and take <= cap:
@@ -2718,7 +2720,7 @@ class RealCombatBackend:
             else:
                 np.take(obs, idx, axis=0, out=obs_b)
                 np.take(mask, idx, axis=0, out=mask_b)
-            pin_idx.numpy()[:take] = idx
+            pin_idx.numpy()[:take] = g_idx
             E_b, L_b, dec_b = self._obs_caps(obs_b)
             if self.is_eg and g_t is not None and (not dec_b) and E_b <= 8:
                 b_st = next(b for b in self._pol_buckets if b >= take)
@@ -2764,136 +2766,93 @@ class RealCombatBackend:
         mt = torch.from_numpy(mask_b).to(self.device, non_blocking=True)
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
             if self.is_eg and g_t is not None:
-                gb = {k: v[idx] for k, v in g_t.items()}
+                gb = {k: v[g_idx] for k, v in g_t.items()}
                 lg = self.net(ot, mt, value=False, goals=gb, E=E_b, L=L_b, has_dec=dec_b)[0]
             else:
                 lg = self.net(ot, mt, value=False, E=E_b, L=L_b, has_dec=dec_b)[0]
         return lg.argmax(1).cpu().numpy().astype(np.int32)
 
-    def _sum_ehp(self, ob: np.ndarray) -> np.ndarray:
-        e_off, e_str, e_max = self._enemy_off, self._enemy_stride, self._enemy_max
-        ev = ob[:, e_off:e_off + e_max * e_str].reshape(len(ob), e_max, e_str)
-        alive = (ev[:, :, 0] > 0.5) & (ev[:, :, 6] > 0.5)
-        return np.where(alive, np.clip(ev[:, :, 3], 0.0, 20000.0), 0.0).sum(axis=1)
-
-    def _compute_acts(self, obs: np.ndarray, mask: np.ndarray, finished: np.ndarray, g_t: dict[str, Any] | None) -> np.ndarray:
-        n = len(finished)
+    def _compute_acts_q(self, obs: np.ndarray, mask: np.ndarray, slot_job: np.ndarray, g_t: dict[str, Any] | None) -> np.ndarray:
+        n = len(slot_job)
         acts = np.full(n, -1, np.int32)
-        active = np.flatnonzero(~finished)
+        active = np.flatnonzero(slot_job >= 0)
         if len(active) == 0:
             return acts
-        m_act = mask[active]
-        m_cnt = m_act.sum(axis=1)
-        forced = m_cnt == 1
-        if forced.any():
-            acts[active[forced]] = m_act[forced].argmax(axis=1).astype(np.int32)
-            need_gpu = active[~forced]
-        else:
-            need_gpu = active
-        for b in range(0, len(need_gpu), self.batch):
-            ix = need_gpu[b:b + self.batch]
-            acts[ix] = self._policy_argmax(obs, mask, g_t, ix)
+        jobs = slot_job[active].astype(np.int64)
+        for b in range(0, len(active), self.batch):
+            ix = active[b:b + self.batch]
+            jx = jobs[b:b + self.batch]
+            acts[ix] = self._policy_argmax(obs, mask, g_t, ix, goal_idx=jx)
         return acts
 
     def _run_vec_policy(self, scens: list[dict], seed: int, g_np: dict[str, np.ndarray] | None, track_ehp: bool = False):
-        """Batched greedy combat rollout with auto_reset=False and 2-half GIL-free Rust/GPU overlap."""
+        """Queue-draining greedy combat rollout with in-Rust forced-action auto-skip and 2-half Rust/GPU overlap."""
         import torch
         from concurrent.futures import ThreadPoolExecutor
         n = len(scens)
         if n == 0:
             return (np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros((0, sts2.DETAILS_COLS), np.float32), None, None)
 
-        if n >= 64 and self.device.type == "cuda":
+        if n >= 256 and self.device.type == "cuda":
             if self._step_pool is None:
                 self._step_pool = ThreadPoolExecutor(max_workers=1)
             mid = n // 2
             slices = ((0, mid), (mid, n))
-            vecs = [
-                sts2.VecEnv(s1 - s0, scens[s0:s1], seed=int(seed) + h * 1000003, max_steps=300, round_robin=True, turn_cap=H.TURN_CAP, auto_reset=False)
+            qs = [
+                sts2.CombatQueue(scens[s0:s1], n_slots=min(s1 - s0, 128), seed=int(seed) + h * 1000003, max_steps=300, turn_cap=H.TURN_CAP)
                 for h, (s0, s1) in enumerate(slices)
             ]
-            obss, masks = [], []
-            for v in vecs:
-                o, m = v.reset()
+            obss, masks, sjs, act_cnts = [], [], [], []
+            for q in qs:
+                o, m, sj, ac = q.reset()
                 obss.append(o)
                 masks.append(m)
+                sjs.append(sj)
+                act_cnts.append(ac)
             g_ts = [
                 ({k: torch.from_numpy(val[s0:s1]).to(self.device) for k, val in g_np.items()} if (self.is_eg and g_np is not None) else None)
                 for s0, s1 in slices
             ]
-            fins = [np.zeros(s1 - s0, bool) for s0, s1 in slices]
-            ocs = [np.full(s1 - s0, -1, np.int32) for s0, s1 in slices]
-            steps = [0, 0]
-            done_all = [False, False]
-            ehp0s = [np.maximum(1.0, self._sum_ehp(o)) for o in obss] if track_ehp else None
-            min_ehps = [e.copy() for e in ehp0s] if track_ehp else None
             acts = [None, None]
-
-            def _apply_step(h: int, res_tuple):
-                o, m, _, dn, inf = res_tuple
-                obss[h], masks[h] = o, m
-                steps[h] += 1
-                newly = (~fins[h]) & (dn > 0)
-                if newly.any():
-                    ocs[h][newly] = inf["outcome"][newly].astype(np.int32)
-                    fins[h][newly] = True
-                if track_ehp:
-                    act_h = np.flatnonzero(~fins[h])
-                    if len(act_h):
-                        min_ehps[h][act_h] = np.minimum(min_ehps[h][act_h], self._sum_ehp(o[act_h]))
-                if fins[h].all() or steps[h] >= 305:
-                    done_all[h] = True
-
             with torch.no_grad():
-                acts[0] = self._compute_acts(obss[0], masks[0], fins[0], g_ts[0])
-                cur, nxt = 0, 1
-                fut = self._step_pool.submit(vecs[cur].step, acts[cur])
-                while True:
-                    if not done_all[nxt]:
-                        acts[nxt] = self._compute_acts(obss[nxt], masks[nxt], fins[nxt], g_ts[nxt])
-                    _apply_step(cur, fut.result())
-                    if done_all[0] and done_all[1]:
-                        break
-                    if not done_all[nxt]:
-                        cur, nxt = nxt, cur
-                        fut = self._step_pool.submit(vecs[cur].step, acts[cur])
-                    else:
-                        while not done_all[cur]:
-                            acts[cur] = self._compute_acts(obss[cur], masks[cur], fins[cur], g_ts[cur])
-                            _apply_step(cur, vecs[cur].step(acts[cur]))
-                        break
+                if act_cnts[0] > 0 or act_cnts[1] > 0:
+                    cur = 0 if act_cnts[0] > 0 else 1
+                    nxt = 1 - cur
+                    acts[cur] = self._compute_acts_q(obss[cur], masks[cur], sjs[cur], g_ts[cur])
+                    fut = self._step_pool.submit(qs[cur].step, acts[cur])
+                    while True:
+                        if act_cnts[nxt] > 0:
+                            acts[nxt] = self._compute_acts_q(obss[nxt], masks[nxt], sjs[nxt], g_ts[nxt])
+                        obss[cur], masks[cur], sjs[cur], act_cnts[cur] = fut.result()
+                        if act_cnts[0] == 0 and act_cnts[1] == 0:
+                            break
+                        if act_cnts[nxt] > 0:
+                            cur, nxt = nxt, cur
+                            fut = self._step_pool.submit(qs[cur].step, acts[cur])
+                        else:
+                            while act_cnts[cur] > 0:
+                                acts[cur] = self._compute_acts_q(obss[cur], masks[cur], sjs[cur], g_ts[cur])
+                                obss[cur], masks[cur], sjs[cur], act_cnts[cur] = qs[cur].step(acts[cur])
+                            break
+            r0 = qs[0].results()
+            r1 = qs[1].results()
+            return (
+                np.concatenate([r0[0], r1[0]], axis=0),
+                np.concatenate([r0[1], r1[1]], axis=0),
+                np.concatenate([r0[2], r1[2]], axis=0),
+                np.concatenate([r0[3], r1[3]], axis=0) if track_ehp else None,
+                np.concatenate([r0[4], r1[4]], axis=0) if track_ehp else None,
+            )
 
-            out_oc = np.concatenate(ocs, axis=0)
-            out_hp = np.concatenate([v.episode_info()["hp_end_abs"].astype(np.int32) for v in vecs], axis=0)
-            out_det = np.concatenate([v.episode_details().copy() for v in vecs], axis=0)
-            out_ehp0 = np.concatenate(ehp0s, axis=0) if track_ehp else None
-            out_min = np.concatenate(min_ehps, axis=0) if track_ehp else None
-            return out_oc, out_hp, out_det, out_ehp0, out_min
-
-        vec = sts2.VecEnv(n, scens, seed=int(seed), max_steps=300, round_robin=True, turn_cap=H.TURN_CAP, auto_reset=False)
-        obs, mask = vec.reset()
+        q = sts2.CombatQueue(scens, n_slots=min(n, 256), seed=int(seed), max_steps=300, turn_cap=H.TURN_CAP)
+        obs, mask, sj, ac = q.reset()
         g_t = ({k: torch.from_numpy(v).to(self.device) for k, v in g_np.items()} if (self.is_eg and g_np is not None) else None)
-        finished = np.zeros(n, bool)
-        outcomes = np.full(n, -1, np.int32)
-        ehp0 = np.maximum(1.0, self._sum_ehp(obs)) if track_ehp else None
-        min_ehp = ehp0.copy() if track_ehp else None
         with torch.no_grad():
-            for _ in range(305):
-                if finished.all():
-                    break
-                acts = self._compute_acts(obs, mask, finished, g_t)
-                obs, mask, _, done, info = vec.step(acts)
-                newly = (~finished) & (done > 0)
-                if newly.any():
-                    outcomes[newly] = info["outcome"][newly].astype(np.int32)
-                    finished[newly] = True
-                if track_ehp:
-                    act_i = np.flatnonzero(~finished)
-                    if len(act_i):
-                        min_ehp[act_i] = np.minimum(min_ehp[act_i], self._sum_ehp(obs[act_i]))
-        hp_ends = vec.episode_info()["hp_end_abs"].astype(np.int32)
-        det = vec.episode_details().copy()
-        return outcomes, hp_ends, det, ehp0, min_ehp
+            while ac > 0:
+                acts = self._compute_acts_q(obs, mask, sj, g_t)
+                obs, mask, sj, ac = q.step(acts)
+        oc, hp, det, e0, em = q.results()
+        return oc, hp, det, (e0 if track_ehp else None), (em if track_ehp else None)
 
     def _run_blind_subset(self, sub_envs, scens, sub_goals, idxs):
         """Fast blind VecEnv rollout for trivial >=96% hallway fights (~0.01s/fight vs ~0.3s FastSearch)."""

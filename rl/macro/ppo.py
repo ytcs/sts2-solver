@@ -302,7 +302,7 @@ def train(a):
         n_workers = 0
     if is_pred_be and a.pbrs_coef > 0.0 and n_workers == 0:
         n_workers = 1
-    n_groups = (a.groups if a.groups >= 1 else (2 if n_workers >= 2 else 1)) if n_workers > 0 else 1
+    n_groups = (a.groups if a.groups >= 1 else (1 if is_real_be else (2 if n_workers >= 2 else 1))) if n_workers > 0 else 1
     mp_pool = ParallelMacroPool(
         N, T, n_workers, seed=a.seed, character=a.character, progress_mode=a.progress_mode,
         is_eg=backend.is_eg, single_boss=a.single_boss,
@@ -575,7 +575,7 @@ def train(a):
                     if n_dec == 0 and n_comb == 0:
                         g_inflight[g_i] = None
                         continue
-                    if n_dec > 0 and (n_dec >= n_comb or n_comb == 0):
+                    if n_dec > 0 and (is_real_be or n_dec >= n_comb or n_comb == 0):
                         active_ws = [w for w in ws if w_state[w][0]]
                         t_arr = np.concatenate([w_state[w][1] for w in active_ws], axis=0)
                         idx_arr = np.concatenate([np.asarray(w_state[w][0], np.int64) + mp_pool.offsets[w] for w in active_ws], axis=0)

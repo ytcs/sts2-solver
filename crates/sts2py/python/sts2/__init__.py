@@ -1,7 +1,7 @@
 import json
 import numpy as np
 
-from ._sts2 import Sim, replay as _replay, replay_rows as _replay_rows, SearchEnginePy as _SearchEngine, BatchEnv as _BatchEnv, FightStartsPy as _FightStarts, obs_size, action_space, layout, names  # noqa: F401
+from ._sts2 import Sim, replay as _replay, replay_rows as _replay_rows, SearchEnginePy as _SearchEngine, BatchEnv as _BatchEnv, CombatQueue as _CombatQueue, FightStartsPy as _FightStarts, obs_size, action_space, layout, names  # noqa: F401
 
 OBS_SIZE = obs_size()
 ACTIONS = action_space()
@@ -56,6 +56,39 @@ class VecEnv:
     def episode_details(self):
         self._env.episode_details(self._details)
         return self._details
+
+
+class CombatQueue:
+    """Queue-draining batched combat runner with in-Rust forced-single-action auto-skip."""
+
+    def __init__(self, scenarios, n_slots=256, seed=0, max_steps=300, turn_cap=0):
+        if isinstance(scenarios, dict):
+            scenarios = [scenarios]
+        self._q = _CombatQueue([s if isinstance(s, str) else _ENC.encode(s) for s in scenarios], int(n_slots), int(seed), int(max_steps), int(turn_cap))
+        self.n_slots = self._q.n_slots()
+        self.n_jobs = self._q.n_jobs()
+        self.obs = np.zeros((self.n_slots, OBS_SIZE), np.float32)
+        self.mask = np.zeros((self.n_slots, ACTIONS), np.uint8)
+        self.slot_job = np.full((self.n_slots,), -1, np.int32)
+
+    def reset(self):
+        active = self._q.reset(self.obs, self.mask, self.slot_job)
+        return self.obs, self.mask, self.slot_job, active
+
+    def step(self, actions):
+        a = np.ascontiguousarray(actions, dtype=np.int32)
+        active = self._q.step(a, self.obs, self.mask, self.slot_job)
+        return self.obs, self.mask, self.slot_job, active
+
+    def results(self):
+        n = self.n_jobs
+        oc = np.empty(n, np.int8)
+        hp = np.empty(n, np.int32)
+        det = np.empty((n, DETAILS_COLS), np.float32)
+        e0 = np.empty(n, np.float32)
+        em = np.empty(n, np.float32)
+        self._q.results(oc, hp, det, e0, em)
+        return oc.astype(np.int32), hp, det, e0, em
 
 
 class FightStarts:

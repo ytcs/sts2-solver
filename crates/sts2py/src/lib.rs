@@ -2,7 +2,7 @@ use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray1, PyReadwriteAr
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 mod sim;
-use sts2env::{BatchEnv, PoolScenario, RewardConfig, RoundRobinScenario, StepOut};
+use sts2env::{BatchEnv, CombatQueue, PoolScenario, RewardConfig, RoundRobinScenario, StepOut};
 
 fn parse_scenarios(py: Python<'_>, scenarios_json: &[String], validate: bool) -> PyResult<Vec<(sts2sim::Scenario, sts2sim::ScenarioExtras)>> {
     use rayon::prelude::*;
@@ -541,13 +541,86 @@ fn layout(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
     Ok(d)
 }
 
+#[pyclass]
+struct CombatQueuePy {
+    q: CombatQueue,
+}
+
+#[pymethods]
+impl CombatQueuePy {
+    #[new]
+    #[pyo3(signature = (scenarios_json, n_slots, seed=0, max_steps=300, turn_cap=0))]
+    fn new(py: Python<'_>, scenarios_json: Vec<String>, n_slots: usize, seed: u64, max_steps: u32, turn_cap: u32) -> PyResult<Self> {
+        let scs = parse_scenarios(py, &scenarios_json, true)?;
+        let q = CombatQueue::try_new(scs, n_slots, seed, max_steps, turn_cap)
+            .map_err(|e| PyValueError::new_err(format!("cannot create combat queue: {e:?}")))?;
+        Ok(CombatQueuePy { q })
+    }
+
+    fn n_slots(&self) -> usize {
+        self.q.n_slots()
+    }
+
+    fn n_jobs(&self) -> usize {
+        self.q.n_jobs()
+    }
+
+    fn reset(
+        &mut self,
+        py: Python<'_>,
+        mut obs: PyReadwriteArray2<f32>,
+        mut mask: PyReadwriteArray2<u8>,
+        mut slot_job: PyReadwriteArray1<i32>,
+    ) -> PyResult<usize> {
+        let o = obs.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let m = mask.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let sj = slot_job.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let q = &mut self.q;
+        py.detach(|| q.reset(o, m, sj)).map_err(|e| PyValueError::new_err(format!("{e:?}")))
+    }
+
+    fn step(
+        &mut self,
+        py: Python<'_>,
+        actions: PyReadonlyArray1<i32>,
+        mut obs: PyReadwriteArray2<f32>,
+        mut mask: PyReadwriteArray2<u8>,
+        mut slot_job: PyReadwriteArray1<i32>,
+    ) -> PyResult<usize> {
+        let a = actions.as_slice().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let o = obs.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let m = mask.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let sj = slot_job.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let q = &mut self.q;
+        py.detach(|| q.step(a, o, m, sj)).map_err(|e| PyValueError::new_err(format!("{e:?}")))
+    }
+
+    fn results(
+        &self,
+        mut outcomes: PyReadwriteArray1<i8>,
+        mut hp_ends: PyReadwriteArray1<i32>,
+        mut details: PyReadwriteArray2<f32>,
+        mut ehp0: PyReadwriteArray1<f32>,
+        mut min_ehp: PyReadwriteArray1<f32>,
+    ) -> PyResult<()> {
+        let oc = outcomes.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let hp = hp_ends.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let dt = details.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let e0 = ehp0.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let em = min_ehp.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        self.q.results(oc, hp, dt, e0, em).map_err(|e| PyValueError::new_err(format!("{e:?}")))
+    }
+}
+
 #[pymodule]
 fn _sts2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BatchEnvPy>()?;
+    m.add_class::<CombatQueuePy>()?;
     m.add_class::<SearchEnginePy>()?;
     m.add_class::<FightStartsPy>()?;
     m.add_class::<sim::Sim>()?;
     m.add("BatchEnv", m.getattr("BatchEnvPy")?)?;
+    m.add("CombatQueue", m.getattr("CombatQueuePy")?)?;
     m.add_function(wrap_pyfunction!(obs_size, m)?)?;
     m.add_function(wrap_pyfunction!(replay, m)?)?;
     m.add_function(wrap_pyfunction!(replay_rows, m)?)?;
