@@ -233,54 +233,65 @@ def main():
             (head_p if any(name.startswith(h + ".") for h in head_names) else body_p).append(p)
         param_groups = [{"params": head_p, "lr": a.lr}, {"params": body_p, "lr": a.lr * 0.15}]
     params = [p for p in net.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(param_groups, weight_decay=1e-4)
+    opt = torch.optim.AdamW(param_groups, weight_decay=1e-4, fused=(DEV.type == "cuda"))
     sc_t = torch.tensor(H.GLOBAL_SCALE.tolist(), device=DEV, dtype=torch.float32)
     K_pot = sts2.names()["worth_pot"]
     bit_shifts = np.arange(K_pot, dtype=np.int64)[None, :]
 
     C, SEC = net.C, net.SEC
     e_off, e_stride, e_max = SEC["enemies"][0], C["ENEMY_F"], C["OBS_MAX_ENEMIES"]
+    # Precompute per-row E & binary masks and move dataset to GPU ONCE (~300-500 MB on 32GB Blackwell -> 3-4x faster!)
+    occ_all = obs[:, e_off:e_off + e_max * e_stride:e_stride] > 0.5
+    e_row_max = np.where(occ_all.any(1), e_max - np.argmax(occ_all[:, ::-1], axis=1), 1).astype(np.int32)
+    pr_all = ((p_root[:, None] >> bit_shifts) & 1).astype(np.float32)
+    pk_all = ((p_kept[:, None] >> bit_shifts) & 1).astype(np.float32)
+    win_all = (cls > 0).astype(np.float32)
+    sr_own_all = (sr_end >= 0).astype(np.float32) * win_all[:, None]
+    sr_tgt_all = goals["relic_goals"][:, :, 0] if goals is not None else np.zeros_like(sr_end)
+    sr_hit_all = (np.abs(sr_end - sr_tgt_all) < 0.5).astype(np.float32)
+
+    g_obs = torch.from_numpy(obs).to(DEV, non_blocking=True)
+    g_cls = torch.from_numpy(cls).to(DEV, non_blocking=True)
+    g_res_t = torch.from_numpy(g_res).to(DEV, non_blocking=True) / sc_t
+    g_rw = torch.from_numpy(row_w).to(DEV, non_blocking=True)
+    g_pr = torch.from_numpy(pr_all * win_all[:, None]).to(DEV, non_blocking=True)
+    g_pk = torch.from_numpy(pk_all).to(DEV, non_blocking=True)
+    g_sro = torch.from_numpy(sr_own_all).to(DEV, non_blocking=True)
+    g_srh = torch.from_numpy(sr_hit_all).to(DEV, non_blocking=True)
+    g_goals = ({k: torch.from_numpy(v).to(DEV, non_blocking=True) for k, v in goals.items()} if goals is not None else None)
+
     best_nll = before["nll"]
     best_sd = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
     for ep in range(1, a.epochs + 1):
         net.train()
         order = tr_idx[rng.permutation(len(tr_idx))]
+        order_t = torch.from_numpy(order).to(DEV, non_blocking=True)
         for s0 in range(0, len(order), a.mb):
-            ib = order[s0:s0 + a.mb]
-            ob_np = obs[ib]
-            occ = (ob_np[:, e_off:e_off + e_max * e_stride:e_stride] > 0.5).any(0)
-            E_b = int(np.flatnonzero(occ)[-1]) + 1 if occ.any() else 1
-            ot = torch.from_numpy(ob_np).to(DEV, non_blocking=True)
-            ct = torch.from_numpy(cls[ib]).to(DEV, non_blocking=True)
-            rt = torch.from_numpy(g_res[ib]).to(DEV, non_blocking=True) / sc_t
+            s1 = min(s0 + a.mb, len(order))
+            ib = order[s0:s1]
+            ibt = order_t[s0:s1]
+            E_b = int(e_row_max[ib].max())
+            ot = g_obs[ibt]
+            ct = g_cls[ibt]
+            rt = g_res_t[ibt]
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=a.amp and DEV.type == "cuda"):
-                if is_eg and goals is not None:
-                    gb = {k: torch.from_numpy(v[ib]).to(DEV, non_blocking=True) for k, v in goals.items()}
+                if is_eg and g_goals is not None:
+                    gb = {k: v[ibt] for k, v in g_goals.items()}
                     ol, rn, pkl, srl, _, _ = net.heads_out_goals(ot, gb, E=E_b, L=64, has_dec=False)
                 else:
                     ol = net.heads_out(ot, E=E_b, L=64, has_dec=False)
                     rn = pkl = srl = None
-            wt = torch.from_numpy(row_w[ib]).to(DEV)
+            wt = g_rw[ibt]
             loss = (-(hl_gauss(ct) * F.log_softmax(ol.float(), 1)).sum(1) * wt).mean()
             if rn is not None:
                 loss = loss + 0.25 * F.huber_loss(rn.float(), rt, delta=1.0)
             if pkl is not None:
-                win_m = (cls[ib] > 0)
-                if win_m.any():
-                    pr_b = ((p_root[ib][win_m, None] >> bit_shifts) & 1).astype(np.float32)
-                    pk_b = ((p_kept[ib][win_m, None] >> bit_shifts) & 1).astype(np.float32)
-                    if pr_b.sum() > 0:
-                        pr_t = torch.from_numpy(pr_b).to(DEV)
-                        pk_t = torch.from_numpy(pk_b).to(DEV)
-                        loss = loss + 0.25 * (F.binary_cross_entropy_with_logits(pkl[win_m].float(), pk_t, reduction="none") * pr_t).sum() / pr_t.sum().clamp(min=1.0)
-                    sr_v = sr_end[ib][win_m]
-                    sr_owned = sr_v >= 0
-                    if sr_owned.any():
-                        sr_tgt = goals["relic_goals"][ib][win_m, :, 0]
-                        sr_hit = (np.abs(sr_v - sr_tgt) < 0.5).astype(np.float32)
-                        om = torch.from_numpy(sr_owned.astype(np.float32)).to(DEV)
-                        ht = torch.from_numpy(sr_hit).to(DEV)
-                        loss = loss + 0.25 * (F.binary_cross_entropy_with_logits(srl[win_m].float(), ht, reduction="none") * om).sum() / om.sum().clamp(min=1.0)
+                pr_t = g_pr[ibt]
+                pk_t = g_pk[ibt]
+                loss = loss + 0.25 * (F.binary_cross_entropy_with_logits(pkl.float(), pk_t, reduction="none") * pr_t).sum() / pr_t.sum().clamp(min=1.0)
+                om = g_sro[ibt]
+                ht = g_srh[ibt]
+                loss = loss + 0.25 * (F.binary_cross_entropy_with_logits(srl.float(), ht, reduction="none") * om).sum() / om.sum().clamp(min=1.0)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)

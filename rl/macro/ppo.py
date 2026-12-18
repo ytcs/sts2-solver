@@ -491,7 +491,13 @@ def train(a):
                 else:
                     last_np = mp_pool.encode_all(need_phi=False)
                     last_phi = np.zeros(N, np.float32)
-                _, last_vl = run_net.eval_policy(last_np, dev=DEV, amp=amp)
+                if N <= pol_b:
+                    _, last_vl = run_net.eval_policy(last_np, dev=DEV, amp=amp)
+                else:
+                    last_vl = torch.cat([
+                        run_net.eval_policy({k: v[s0:s0 + pol_b] for k, v in last_np.items()}, dev=DEV, amp=amp)[1]
+                        for s0 in range(0, N, pol_b)
+                    ], dim=0)
                 last_val = torch.sigmoid(last_vl.float()).cpu().numpy()
         else:
             env_t = np.zeros(N, np.int32)
@@ -571,7 +577,13 @@ def train(a):
 
             with torch.no_grad():
                 last_np = encode_run_batch(vec.envs)
-                _, last_vl = run_net.eval_policy(last_np, dev=DEV, amp=amp)
+                if N <= pol_b:
+                    _, last_vl = run_net.eval_policy(last_np, dev=DEV, amp=amp)
+                else:
+                    last_vl = torch.cat([
+                        run_net.eval_policy({k: v[s0:s0 + pol_b] for k, v in last_np.items()}, dev=DEV, amp=amp)[1]
+                        for s0 in range(0, N, pol_b)
+                    ], dim=0)
                 last_val = torch.sigmoid(last_vl.float()).cpu().numpy()
                 last_phi = np.zeros(N, np.float32)
 

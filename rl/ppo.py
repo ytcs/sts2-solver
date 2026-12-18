@@ -94,15 +94,19 @@ def evaluate_policy(net, scenarios, n_eval=256, seed=9001, max_steps=300, price_
 
     # Fight-start win probability prediction for Brier calibration
     p0 = np.empty(n, np.float32)
+    use_amp = (DEV.type == "cuda")
     for b in range(0, n, batch):
-        ot = torch.from_numpy(obs[b:b + batch]).to(DEV)
-        if is_eg:
-            gb = {k: v[b:b + batch] for k, v in g_t.items()}
-            ol = net.heads_out(ot, goals=gb)
-        elif is_tx:
-            ol = net.heads_out(ot, price=pr_t[b:b + batch])
-        else:
-            ol = net.heads_out(ot)
+        ob_b = obs[b:b + batch]
+        shp = _host_shape_kwargs(ob_b, DEV) if is_tx else {}
+        ot = torch.from_numpy(ob_b).to(DEV, non_blocking=True)
+        with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
+            if is_eg:
+                gb = {k: v[b:b + batch] for k, v in g_t.items()}
+                ol = net.heads_out(ot, goals=gb, **shp)
+            elif is_tx:
+                ol = net.heads_out(ot, price=pr_t[b:b + batch], **shp)
+            else:
+                ol = net.heads_out(ot)
         p0[b:b + batch] = 1.0 - torch.softmax(ol.float(), 1)[:, 0].cpu().numpy()
 
     finished = np.zeros(n, bool)
@@ -117,15 +121,18 @@ def evaluate_policy(net, scenarios, n_eval=256, seed=9001, max_steps=300, price_
         active = np.flatnonzero(~finished)
         for b in range(0, len(active), batch):
             idx = active[b:b + batch]
-            ot = torch.from_numpy(obs[idx]).to(DEV)
-            mt = torch.from_numpy(mask[idx]).to(DEV)
-            if is_eg:
-                gb = {k: v[idx] for k, v in g_t.items()}
-                lg = net(ot, mt, value=False, goals=gb)[0]
-            elif is_tx:
-                lg = net(ot, mt, value=False, price=pr_t[idx])[0]
-            else:
-                lg = net(ot, mt, value=False)[0]
+            ob_b = obs[idx]
+            shp = _host_shape_kwargs(ob_b, DEV) if is_tx else {}
+            ot = torch.from_numpy(ob_b).to(DEV, non_blocking=True)
+            mt = torch.from_numpy(mask[idx]).to(DEV, non_blocking=True)
+            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
+                if is_eg:
+                    gb = {k: v[idx] for k, v in g_t.items()}
+                    lg = net(ot, mt, value=False, goals=gb, **shp)[0]
+                elif is_tx:
+                    lg = net(ot, mt, value=False, price=pr_t[idx], **shp)[0]
+                else:
+                    lg = net(ot, mt, value=False)[0]
             acts[idx] = lg.argmax(1).cpu().numpy().astype(np.int32)
         obs, mask, _r, done, info = env.step(acts)
         newly = (~finished) & (done > 0)

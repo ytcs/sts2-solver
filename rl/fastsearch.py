@@ -490,7 +490,7 @@ class FastSearch:
                 )
         return self._graphs[key]
 
-    def _upload(self, G, n_pol, n_val, plans):
+    def _upload(self, G, n_pol, n_val, plans, track_scen=False):
         main = torch.cuda.current_stream()
         k = 0
         for p in plans:
@@ -503,6 +503,8 @@ class FastSearch:
             s = G["shared"]
             up.append(G["obs_t"][s - n_val:s].to(DEV, non_blocking=True) if n_val else None)
             up.append(G["ix_t"][:k].to(DEV, non_blocking=True) if k else None)
+            up.append(G["pol_scen_t"][:n_pol].to(DEV, non_blocking=True).long() if (track_scen and n_pol) else None)
+            up.append(G["val_scen_t"][:n_val].to(DEV, non_blocking=True).long() if (track_scen and n_val) else None)
         main.wait_stream(self._copy)
         for t in up:
             if t is not None:
@@ -516,7 +518,7 @@ class FastSearch:
                 else:
                     rows[-1].append(up[4][k:k + len(r)])
                     k += len(r)
-        return up[:4], rows, k
+        return up[:4], rows, k, up[5], up[6]
 
     @torch.no_grad()
     def _evaluate_graphs(self, G, n_pol, n_val, g_flat_t=None, leaf_extra=False):
@@ -544,9 +546,9 @@ class FastSearch:
             # Evaluate vrows directly (no 14MB GPU .flip(0) copy on obs!); flip the tiny (n_val, vw) output at the end!
             v_dec = (G["val_kind"][:n_val][::-1] & 2) != 0
             vplan = vfn.rows_plan(v_dec)
-        (obs, mask, u, vrows), rows, ix_used = self._upload(G, n_pol, n_val, [c[2] for c in calls] + ([vplan] if n_val else []))
-        pg_flat = g_flat_t[G["pol_scen_t"][:n_pol].to(DEV, non_blocking=True).long()] if (n_pol and g_flat_t is not None) else None
-        vg_flat = g_flat_t[G["val_scen_t"][:n_val].to(DEV, non_blocking=True).long().flip(0)] if (n_val and g_flat_t is not None) else None
+        (obs, mask, u, vrows), rows, ix_used, p_sc, v_sc = self._upload(G, n_pol, n_val, [c[2] for c in calls] + ([vplan] if n_val else []), track_scen=(g_flat_t is not None))
+        pg_flat = g_flat_t[p_sc] if (p_sc is not None and g_flat_t is not None) else None
+        vg_flat = g_flat_t[v_sc.flip(0)] if (v_sc is not None and g_flat_t is not None) else None
         if n_pol:
             res = torch.empty(n_pol, 2 * M + 1, device=DEV)
             sel_off = ix_used
@@ -666,10 +668,19 @@ class FastSearch:
         job_seed = np.ascontiguousarray(job_seed, np.uint64)
         nj = len(job_scen)
         sj = [json.dumps(s) for s in scenarios]
+        # Longest-first job scheduling (Act 2 Boss -> Act 1 Boss -> Act 0 Boss -> Elite -> Hallway) eliminates tail-drain stragglers!
+        if nj > self.roots and len(scenarios) > 1:
+            sc_prio = [
+                (2 if "BOSS" in s.get("encounter", "") else (1 if "ELITE" in s.get("encounter", "") else 0)) * 10 + int(s.get("act", 0))
+                for s in scenarios
+            ]
+            order = np.argsort([-sc_prio[int(s)] for s in job_scen], kind="stable")
+        else:
+            order = np.arange(nj)
         groups = []
         self._runs = []
         for gi in range(self.groups):
-            idx = np.arange(gi, nj, self.groups)
+            idx = order[gi::self.groups]
             if len(idx) == 0:
                 continue
             nb = min(max(1, self.roots // self.groups), len(idx))

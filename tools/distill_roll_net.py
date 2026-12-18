@@ -71,17 +71,52 @@ def main():
 
     opt = torch.optim.AdamW(student.parameters(), lr=a.lr, weight_decay=1e-4, fused=(DEV.type == "cuda"))
     use_amp = (DEV.type == "cuda")
+    C, SEC = teacher.C, teacher.SEC
+    e_off, e_stride, e_max, dec_col = SEC["enemies"][0], C["ENEMY_F"], C["OBS_MAX_ENEMIES"], SEC["decision"][0]
+
+    def _shp(obs_np):
+        occ = (obs_np[:, e_off:e_off + e_max * e_stride:e_stride] > 0.5).any(0)
+        E_b = int(np.flatnonzero(occ)[-1]) + 1 if occ.any() else 1
+        d_rows = np.flatnonzero(obs_np[:, dec_col] > 0.5)
+        if len(d_rows) == 0:
+            return dict(E=E_b, L=64, has_dec=False)
+        return dict(E=E_b, L=64, rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))
+
+    # Replay all train rows ONCE and cache teacher top-probs ONCE (eliminates 4x Rust replays + 4x frozen teacher passes!)
+    tr_obs_l, tr_mask_l, tr_tp_l = [], [], []
+    with torch.no_grad():
+        for c0 in range(0, len(tr), a.chunk):
+            rows = data.rows([tr[i] for i in range(c0, min(c0 + a.chunk, len(tr)))])
+            o_c, m_c = rows[0], rows[1]
+            tr_obs_l.append(o_c)
+            tr_mask_l.append(m_c)
+            tp_c = np.empty((len(o_c), m_c.shape[1]), np.float16)
+            for s0 in range(0, len(o_c), a.mb):
+                s1 = min(s0 + a.mb, len(o_c))
+                ob = torch.from_numpy(o_c[s0:s1]).to(DEV, non_blocking=True)
+                mk = torch.from_numpy(m_c[s0:s1]).to(DEV, non_blocking=True)
+                with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
+                    t_lg = teacher(ob, mk, value=False, **_shp(o_c[s0:s1]))[0].float()
+                tp_c[s0:s1] = F.softmax(t_lg / a.temp, dim=-1).cpu().numpy().astype(np.float16)
+            tr_tp_l.append(tp_c)
+    tr_obs = np.concatenate(tr_obs_l, axis=0)
+    tr_mask = np.concatenate(tr_mask_l, axis=0)
+    tr_tp = np.concatenate(tr_tp_l, axis=0)
+    del tr_obs_l, tr_mask_l, tr_tp_l
+    print(f"Cached {len(tr_obs):,} train rows + teacher targets in {time.time() - t0:.1f}s", flush=True)
 
     @torch.no_grad()
     def eval_ho():
         student.eval()
         kl_s, top1_s, tot = 0.0, 0.0, 0
         for s0 in range(0, len(ho_obs), a.mb):
-            ob = torch.from_numpy(ho_obs[s0:s0 + a.mb]).to(DEV)
-            mk = torch.from_numpy(ho_mask[s0:s0 + a.mb]).to(DEV)
+            s1 = min(s0 + a.mb, len(ho_obs))
+            shp = _shp(ho_obs[s0:s1])
+            ob = torch.from_numpy(ho_obs[s0:s1]).to(DEV, non_blocking=True)
+            mk = torch.from_numpy(ho_mask[s0:s1]).to(DEV, non_blocking=True)
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
-                t_lg = teacher(ob, mk, value=False)[0].float()
-                s_lg = student(ob, mk, value=False)[0].float()
+                t_lg = teacher(ob, mk, value=False, **shp)[0].float()
+                s_lg = student(ob, mk, value=False, **shp)[0].float()
             t_p = F.softmax(t_lg / a.temp, dim=-1)
             s_lp = F.log_softmax(s_lg / a.temp, dim=-1)
             t_lp = F.log_softmax(t_lg / a.temp, dim=-1)
@@ -95,33 +130,29 @@ def main():
 
     for ep in range(a.epochs):
         student.train()
-        order = rng.permutation(len(tr))
         lr_now = a.lr * max(0.05, 0.5 * (1.0 + np.cos(np.pi * ep / max(a.epochs, 1))))
         for pg in opt.param_groups:
             pg["lr"] = lr_now
         loss_s, nb = 0.0, 0
-        for c0 in range(0, len(tr), a.chunk):
-            rows = data.rows([tr[i] for i in order[c0:c0 + a.chunk]])
-            obs, mask = rows[0], rows[1]
-            sh = rng.permutation(len(obs))
-            for s0 in range(0, len(obs), a.mb):
-                ib = sh[s0:s0 + a.mb]
-                ob = torch.from_numpy(obs[ib]).to(DEV, non_blocking=True)
-                mk = torch.from_numpy(mask[ib]).to(DEV, non_blocking=True)
-                with torch.no_grad(), torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
-                    t_lg = teacher(ob, mk, value=False)[0].float()
-                with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
-                    s_lg = student(ob, mk, value=False)[0].float()
-                t_p = F.softmax(t_lg / a.temp, dim=-1)
-                s_lp = F.log_softmax(s_lg / a.temp, dim=-1)
-                t_lp = F.log_softmax(t_lg / a.temp, dim=-1)
-                loss = (t_p * (t_lp - s_lp)).sum(-1).mean()
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
-                opt.step()
-                loss_s += loss.item()
-                nb += 1
+        sh = rng.permutation(len(tr_obs))
+        for s0 in range(0, len(tr_obs), a.mb):
+            ib = sh[s0:s0 + a.mb]
+            ob_np = tr_obs[ib]
+            shp = _shp(ob_np)
+            ob = torch.from_numpy(ob_np).to(DEV, non_blocking=True)
+            mk = torch.from_numpy(tr_mask[ib]).to(DEV, non_blocking=True)
+            t_p = torch.from_numpy(tr_tp[ib]).to(DEV, non_blocking=True).float()
+            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
+                s_lg = student(ob, mk, value=False, **shp)[0].float()
+            s_lp = F.log_softmax(s_lg / a.temp, dim=-1)
+            t_lp = torch.log(t_p.clamp(min=1e-8))
+            loss = (t_p * (t_lp - s_lp)).sum(-1).mean()
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+            opt.step()
+            loss_s += loss.item()
+            nb += 1
         ho_kl, ho_acc = eval_ho()
         print(f"ep {ep + 1}/{a.epochs}: train_kl={loss_s / max(nb, 1):.4f} holdout_kl={ho_kl:.4f} top1_agree={100*ho_acc:.2f}% lr={lr_now:.2e} ({time.time() - t0:.1f}s)", flush=True)
 
