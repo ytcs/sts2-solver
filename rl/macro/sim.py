@@ -2722,9 +2722,9 @@ class RealCombatBackend:
                 np.take(mask, idx, axis=0, out=mask_b)
             pin_idx.numpy()[:take] = g_idx
             E_b, L_b, dec_b = self._obs_caps(obs_b)
-            if self.is_eg and g_t is not None and (not dec_b) and E_b <= 8:
+            if self.is_eg and g_t is not None:
                 b_st = next(b for b in self._pol_buckets if b >= take)
-                gkey = (b_st, E_b, L_b)
+                gkey = (b_st, E_b, L_b, dec_b)
                 entry = self._pol_graphs.get(gkey)
                 if entry is None:
                     st_o = torch.zeros((b_st, obs.shape[1]), dtype=torch.float32, device=self.device)
@@ -2734,11 +2734,11 @@ class RealCombatBackend:
                     s.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(s), torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                         for _ in range(3):
-                            self.net(st_o, st_m, value=False, goals=st_g, E=E_b, L=L_b, has_dec=False)[0].argmax(1)
+                            self.net(st_o, st_m, value=False, goals=st_g, E=E_b, L=L_b, has_dec=dec_b)[0].argmax(1)
                     torch.cuda.current_stream().wait_stream(s)
                     cg = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(cg), torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                        st_out = self.net(st_o, st_m, value=False, goals=st_g, E=E_b, L=L_b, has_dec=False)[0].argmax(1)
+                        st_out = self.net(st_o, st_m, value=False, goals=st_g, E=E_b, L=L_b, has_dec=dec_b)[0].argmax(1)
                     entry = (cg, st_o, st_m, st_g, st_out)
                     self._pol_graphs[gkey] = entry
                 cg, st_o, st_m, st_g, st_out = entry
@@ -2793,13 +2793,13 @@ class RealCombatBackend:
         if n == 0:
             return (np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros((0, sts2.DETAILS_COLS), np.float32), None, None)
 
-        if n >= 256 and self.device.type == "cuda":
+        if n >= 512 and self.device.type == "cuda":
             if self._step_pool is None:
                 self._step_pool = ThreadPoolExecutor(max_workers=1)
             mid = n // 2
             slices = ((0, mid), (mid, n))
             qs = [
-                sts2.CombatQueue(scens[s0:s1], n_slots=min(s1 - s0, 128), seed=int(seed) + h * 1000003, max_steps=300, turn_cap=H.TURN_CAP)
+                sts2.CombatQueue(scens[s0:s1], n_slots=min(s1 - s0, 512), seed=int(seed) + h * 1000003, max_steps=300, turn_cap=H.TURN_CAP)
                 for h, (s0, s1) in enumerate(slices)
             ]
             obss, masks, sjs, act_cnts = [], [], [], []
@@ -2844,7 +2844,7 @@ class RealCombatBackend:
                 np.concatenate([r0[4], r1[4]], axis=0) if track_ehp else None,
             )
 
-        q = sts2.CombatQueue(scens, n_slots=min(n, 256), seed=int(seed), max_steps=300, turn_cap=H.TURN_CAP)
+        q = sts2.CombatQueue(scens, n_slots=min(n, 512), seed=int(seed), max_steps=300, turn_cap=H.TURN_CAP)
         obs, mask, sj, ac = q.reset()
         g_t = ({k: torch.from_numpy(v).to(self.device) for k, v in g_np.items()} if (self.is_eg and g_np is not None) else None)
         with torch.no_grad():
