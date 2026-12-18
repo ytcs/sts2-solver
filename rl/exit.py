@@ -110,6 +110,18 @@ def collect(a):
         eng = None
         fs._runs = []
         _save(f"{stem}_{k:03d}.npz", cs, F_, D, cover=a.cover, starts=ss)
+        if a.save_cal_meta and fs.details is not None:
+            cal_json = f"{stem}_{k:03d}_cal.json"
+            cal_meta = f"{stem}_{k:03d}_cal_meta.npz"
+            json.dump(cs, open(cal_json, "w"))
+            oc_c = np.rint(res[:, 1]).astype(np.int8)
+            won_c = (oc_c == 1) | (oc_c == 5)
+            hp_c = np.where(won_c, np.rint(res[:, 6]).astype(np.int32), 0)
+            np.savez_compressed(
+                cal_meta,
+                idx=np.arange(len(cs), dtype=np.int32),
+                oc=oc_c, hp_end=hp_c, seed=jd, details=fs.details.astype(np.float32),
+            )
         lens = res[:, 4]
         top = np.argsort(-lens)[:3]
         rate = len(cs) / dt
@@ -381,6 +393,7 @@ def main():
     c.add_argument("--first-timeout", type=float, default=30.0, help="watchdog limit in minutes for the first two chunks")
     c.add_argument("--starts", help="JSON list, one entry per scenario of --fights (concatenated): null, or the recorded start the fight begins at "
                    "(`root`: a bench recipe or a sync state); the part stores them and training rebuilds each root from its fight's seed")
+    c.add_argument("--save-cal-meta", action="store_true", help="also emit <stem>_NNN_cal.json + _cal_meta.npz for zero-cost Stage 5 predictor calibration")
     t = sub.add_parser("train")
     t.add_argument("--init", required=True); t.add_argument("--data", nargs="+", required=True); t.add_argument("--out", required=True)
     t.add_argument("--epochs", type=int, default=4); t.add_argument("--chunk", type=int, default=2048); t.add_argument("--mb", type=int, default=2048)

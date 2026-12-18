@@ -131,10 +131,10 @@ def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float =
 def eval_all_chars(macro_net, combat_net, runs_per_char: int = 20, seed: int = 50000,
                    use_shadow: bool = True, use_search: bool = False, M: int = 3, K: int = 8,
                    cover: bool = False, exact_turn: bool = False, record: bool = False,
-                   macro_lookahead: float = 0.0, adaptive_search: bool = False, deep_K: int = 32):
+                   macro_lookahead: float = 0.0, adaptive_search: bool = False, deep_K: int = 32, futures: int = 0):
     backend = RealCombatBackend(
         combat_net, device=DEV, use_search=use_search, M=M, K=K, cover=cover, exact_turn=exact_turn,
-        record=record, adaptive_search=adaptive_search, deep_K=deep_K,
+        record=record, adaptive_search=adaptive_search, deep_K=deep_K, futures=futures,
     )
     rng = np.random.default_rng(seed)
     envs: list[MacroRunEnv] = []
@@ -214,6 +214,7 @@ def main():
     ap.add_argument("--exact-turn", action="store_true")
     ap.add_argument("--adaptive-search", action="store_true", help="escalate Boss/Elite/low-HP fights to cover+deep_K+exact_turn")
     ap.add_argument("--deep-K", type=int, default=32)
+    ap.add_argument("--futures", type=int, default=0, help="total futures cap per decision (e.g. 128 -> ~2.5x faster with cover)")
     ap.add_argument("--macro-lookahead", type=float, default=0.0, help="weight on zero-leak 1-step V_macro(s_next) lookahead")
     ap.add_argument("--save-combats", default=None)
     a = ap.parse_args()
@@ -224,7 +225,7 @@ def main():
         mnet, cnet, runs_per_char=a.runs_per_char, seed=a.seed,
         use_shadow=a.use_shadow, use_search=a.use_search, M=a.M, K=a.K,
         cover=a.cover, exact_turn=a.exact_turn, record=bool(a.save_combats),
-        macro_lookahead=a.macro_lookahead, adaptive_search=a.adaptive_search, deep_K=a.deep_K,
+        macro_lookahead=a.macro_lookahead, adaptive_search=a.adaptive_search, deep_K=a.deep_K, futures=a.futures,
     )
     print(f"=== REAL A10 FULL-RUN BENCHMARK (n={res['n']} = {a.runs_per_char}/char, {res['dt']:.1f}s, "
           f"shadow={a.use_shadow}, search={a.use_search}) ===", flush=True)

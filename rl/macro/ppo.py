@@ -197,17 +197,20 @@ def train(a):
         n_workers = 0
     elif a.pbrs_coef > 0.0 and n_workers == 0:
         n_workers = 1
-    mp_pool = ParallelMacroPool(N, n_workers, seed=a.seed, character=a.character, progress_mode=a.progress_mode, is_eg=backend.is_eg, single_boss=a.single_boss) if n_workers > 0 else None
+    mp_pool = ParallelMacroPool(N, T, n_workers, seed=a.seed, character=a.character, progress_mode=a.progress_mode, is_eg=backend.is_eg, single_boss=a.single_boss) if n_workers > 0 else None
     vec = VecMacroEnv(N, backend, seed=a.seed, character=a.character, single_boss=a.single_boss) if mp_pool is None else None
     n_params = sum(p.numel() for p in net_params)
-    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params), dev={DEV}, amp={amp}, compile={run_net.enabled}, workers={n_workers}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}, single_boss={a.single_boss}", flush=True)
+    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params), dev={DEV}, amp={amp}, compile={run_net.enabled}, workers={n_workers}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}(min_w={a.shadow_min_win:.2f}), single_boss={a.single_boss}", flush=True)
 
     total_steps = 0
     ep_wins, ep_floors = [], []
     ep_char_wins = {ch: [] for ch in CHARACTERS}
     t_start = time.time()
-    tmpl = mp_pool.encode_all() if mp_pool is not None else encode_run_batch(vec.envs[:1])
-    buf = {k: np.empty((T, N) + v.shape[1:], dtype=v.dtype) for k, v in tmpl.items()}
+    if mp_pool is not None:
+        buf = mp_pool.buf
+    else:
+        tmpl = encode_run_batch(vec.envs[:1])
+        buf = {k: np.empty((T, N) + v.shape[1:], dtype=v.dtype) for k, v in tmpl.items()}
     b_act = np.empty((T, N), np.int64)
     b_logp = np.empty((T, N), np.float32)
     b_val = np.empty((T, N), np.float32)
@@ -286,25 +289,22 @@ def train(a):
         recent_win = float(np.mean(ep_wins[-500:])) if ep_wins else 0.0
         prog_w = a.progress_coef * max(0.0, 1.0 - recent_win / max(a.progress_zero_win, 1e-6)) if a.progress_coef > 0 else 0.0
         s_net = run_ema if run_ema is not None else run_net
-        use_sh_now = a.use_shadow and (upd > a.shadow_warmup) and (recent_win >= 0.02 or upd > (a.updates * 2) // 3)
+        use_sh_now = a.use_shadow and (upd > a.shadow_warmup) and (recent_win >= a.shadow_min_win)
         shadow_fn = (lambda c_envs: shadow_goals(s_net, c_envs, dev=DEV)) if use_sh_now else None
 
-        # Combat-barrier rollout (parallel across `mp_pool` workers when enabled, else single-process `vec`)
+        # Combat-barrier rollout (zero-copy shared-memory parallel workers when enabled, else single-process `vec`)
         if mp_pool is not None:
-            w_state = mp_pool.begin_rollout(T, need_phi=use_pbrs)  # list of (dec_idx_w, t_arr_w, b_np_w, phi_meta_w)
+            w_state = mp_pool.begin_rollout(T, need_phi=use_pbrs)  # list of (dec_idx_w, t_arr_w, phi_meta_w)
             while True:
                 if any(st_w[0] for st_w in w_state):
-                    # Concatenate active non-combat batches across all workers for one batched GPU policy pass
                     dec_lists = [st_w[0] for st_w in w_state]
                     active_ws = [w for w, dl in enumerate(dec_lists) if dl]
-                    keys = w_state[active_ws[0]][2].keys()
-                    b_np = {k: np.concatenate([w_state[w][2][k] for w in active_ws], axis=0) for k in keys}
                     t_arr = np.concatenate([w_state[w][1] for w in active_ws], axis=0)
                     idx_arr = np.concatenate([np.asarray(dec_lists[w], np.int64) + mp_pool.offsets[w] for w in active_ws], axis=0)
-                    for k, v in b_np.items():
-                        buf[k][t_arr, idx_arr] = v
+                    # Workers already wrote `buf[k][t_arr, idx_arr]` & `mp_pool.pol[k][idx_arr]` directly in shared memory!
+                    b_np = mp_pool.pol if len(idx_arr) == N else {k: v[idx_arr] for k, v in mp_pool.pol.items()}
                     if use_pbrs:
-                        b_phi[t_arr, idx_arr] = _update_phi_from_meta([st_w[3] for st_w in w_state], active_ws, idx_arr)
+                        b_phi[t_arr, idx_arr] = _update_phi_from_meta([st_w[2] for st_w in w_state], active_ws, idx_arr)
                     with torch.no_grad():
                         lg, vl = run_net.eval_policy(b_np, dev=DEV, amp=amp)
                         lp = F.log_softmax(lg.float(), dim=-1)
@@ -323,7 +323,7 @@ def train(a):
                         acts_by_w[w] = act_np[pos:pos + k_w]
                         pos += k_w
                     res_map = mp_pool.dec_step(dec_lists, acts_by_w, prog_w, _char_probs(), need_phi=use_pbrs)
-                    for w, (recs, next_dec, next_t, next_b, next_phi) in res_map.items():
+                    for w, (recs, next_dec, next_t, next_phi) in res_map.items():
                         off = mp_pool.offsets[w]
                         for ti, li, r_val, d_f, ep_w, fl, ch in recs:
                             gi = off + li
@@ -334,7 +334,7 @@ def train(a):
                                 ep_floors.append(fl)
                                 if ch in ep_char_wins:
                                     ep_char_wins[ch].append(ep_w)
-                        w_state[w] = (next_dec, next_t, next_b, next_phi)
+                        w_state[w] = (next_dec, next_t, next_phi)
                     continue
 
                 # All unfinished envs across all workers are waiting at combat -> resolve in ONE batched GPU wave
@@ -398,7 +398,7 @@ def train(a):
                         payloads.append((active_c, fur_done, None, None, None, None, None))
                 ap_res = mp_pool.combat_apply(payloads, prog_w, _char_probs(), need_phi=use_pbrs)
                 any_still_c = False
-                for w, (recs, still_c, next_dec, next_t, next_b, next_phi) in enumerate(ap_res):
+                for w, (recs, still_c, next_dec, next_t, next_phi) in enumerate(ap_res):
                     off = mp_pool.offsets[w]
                     for ti, li, r_val, d_f, ep_w, fl, ch in recs:
                         gi = off + li
@@ -411,9 +411,9 @@ def train(a):
                                 ep_char_wins[ch].append(ep_w)
                     if still_c:
                         any_still_c = True
-                        w_state[w] = ([], None, None, None)
+                        w_state[w] = ([], None, None)
                     else:
-                        w_state[w] = (next_dec, next_t, next_b, next_phi)
+                        w_state[w] = (next_dec, next_t, next_phi)
                 if any_still_c:
                     # Drain chained Act 3 Boss #1 -> #2 combats before stepping non-combat envs
                     continue
@@ -677,6 +677,7 @@ def main():
     ap.add_argument("--shuffles", type=int, default=2)
     ap.add_argument("--use-shadow", action="store_true", help="derive entity goals from V_macro shadow prices before each combat")
     ap.add_argument("--shadow-warmup", type=int, default=0, help="updates to warm up V_macro before activating shadow_goals")
+    ap.add_argument("--shadow-min-win", type=float, default=0.20, help="skip expensive shadow_goals during Macro PPO rollout until recent_win reaches this threshold")
     ap.add_argument("--progress-coef", type=float, default=0.40, help="cold-start floor/act progress weight (anneals to 0 as win_rate rises)")
     ap.add_argument("--progress-mode", choices=["linear", "convex"], default="convex", help="convex rewards Act 2/3 Boss kills heavily instead of cowardly Act 1/2 floor-farming")
     ap.add_argument("--progress-zero-win", type=float, default=0.25, help="win rate at which progress_coef reaches 0.0 (pure P(win) thereafter)")

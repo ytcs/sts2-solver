@@ -28,6 +28,7 @@ def main():
     ap.add_argument("--scenarios", required=True)
     ap.add_argument("--K", type=int, default=32)
     ap.add_argument("--M", type=int, default=3)
+    ap.add_argument("--futures", type=int, default=0, help="total futures cap per decision (e.g. 128 -> ~2.5x faster with cover)")
     ap.add_argument("--cover", action="store_true", default=True)
     ap.add_argument("--exact-turn", action="store_true", default=True)
     ap.add_argument("--seed", type=int, default=42000)
@@ -37,7 +38,7 @@ def main():
     scens = json.load(open(a.scenarios))
     n = len(scens)
     net = load_combat(a.combat_ckpt).to(DEV).eval()
-    fs = FastSearch(net, M=a.M, K=a.K, cover=a.cover, exact_turn=a.exact_turn, amp=(DEV.type == "cuda"), groups=2)
+    fs = FastSearch(net, M=a.M, K=a.K, cover=a.cover, exact_turn=a.exact_turn, futures=a.futures, amp=(DEV.type == "cuda"), groups=2)
 
     oc_all = np.zeros(n, np.int8)
     hp_all = np.zeros(n, np.int32)

@@ -2529,7 +2529,7 @@ class RealCombatBackend:
 
     def __init__(self, net, device=None, use_search: bool = False, M: int = 3, K: int = 8, cover: bool = False,
                  exact_turn: bool = False, batch: int = 256, record: bool = False,
-                 adaptive_search: bool = False, deep_K: int = 32):
+                 adaptive_search: bool = False, deep_K: int = 32, futures: int = 0):
         from model import DEV, EntityTransformer
         self.net = net.eval()
         self.device = device or DEV
@@ -2537,6 +2537,7 @@ class RealCombatBackend:
         self.M, self.K, self.cover, self.exact_turn = M, K, cover, exact_turn
         self.adaptive_search = bool(adaptive_search)
         self.deep_K = int(deep_K)
+        self.futures = int(futures)
         self.batch = batch
         self.record = record
         self.is_eg = isinstance(net, EntityTransformer) and net.entity_goals
@@ -2549,7 +2550,7 @@ class RealCombatBackend:
         fs = self._fs_cache.get(key)
         if fs is None:
             fs = FastSearch(
-                self.net, M=M, K=K, cover=cover, exact_turn=exact_turn, hp_cap=True,
+                self.net, M=M, K=K, cover=cover, exact_turn=exact_turn, futures=self.futures, hp_cap=True,
                 roots=256, groups=2, amp=(self.device.type == "cuda"),
                 pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
                 gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0),
