@@ -38,7 +38,7 @@ def _stack_batches(batches: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray
 
 @torch.no_grad()
 def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 7777, character: str | None = None,
-                  use_shadow: bool = False, dev=DEV, single_boss: bool = False):
+                  use_shadow: bool = False, dev=DEV, single_boss: bool = False, record_scens: list[dict] | None = None):
     """Run `n_runs` complete A10 runs greedily and report true win rate, act reached, and floors."""
     was_train = macro_net.training
     macro_net.eval()
@@ -95,6 +95,10 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
         # Drain chained combats (e.g. Act 3 Boss #1 -> Boss #2)
         while combat_idx:
             c_envs = [vec.envs[i] for i in combat_idx]
+            if record_scens is not None:
+                for ce in c_envs:
+                    if ce.pending_combat and not ce.pending_combat.get("fur_coat"):
+                        record_scens.append(ce.pending_combat["scenario"])
             g = shadow_fn(c_envs) if shadow_fn is not None else None
             backend.resolve_batch(c_envs, goals_list=g, rng=vec.rng)
             next_c = []
@@ -158,15 +162,91 @@ def train(a):
         torch.backends.cudnn.allow_tf32 = True
     rng = np.random.default_rng(a.seed)
     use_compile = (not a.no_compile) and (DEV.type == "cuda")
+    teacher_be = None
+    pl_net = None
+    pl_opt = None
+    pl_buf: list[tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     if a.backend == "heuristic":
         backend = HeuristicBackend()
     elif a.backend == "pred_lite":
-        from rl.macro.pred_lite import PredLiteBackend, load_pred_lite
+        from rl.macro.pred_lite import PredLiteBackend, encode_scenarios_lite, load_pred_lite
         pl_net = load_pred_lite(a.combat_ckpt, dev=DEV)
         backend = PredLiteBackend(pl_net, device=DEV, compile_net=use_compile)
+        if a.teacher_ckpt:
+            t_cnet = load_combat(a.teacher_ckpt)
+            teacher_be = PredictorBackend(t_cnet, device=DEV, shuffles=2, compile_net=use_compile)
+            pl_opt = torch.optim.AdamW(pl_net.parameters(), lr=6e-4, weight_decay=2e-4, fused=(DEV.type == "cuda"))
     else:
         cnet = load_combat(a.combat_ckpt)
         backend = PredictorBackend(cnet, device=DEV, shuffles=a.shuffles, compile_net=use_compile) if a.backend == "predictor" else RealCombatBackend(cnet, device=DEV)
+
+    def _refresh_pred_lite(scens_new: list[dict], seed_tag: int):
+        """Online trust-region distillation: keep PredLite locked onto calibrated pred_fs on-policy fights (~2-3s)."""
+        import heads as H_mod
+        if not scens_new or pl_net is None or teacher_be is None or pl_opt is None:
+            return
+        t_rf = time.time()
+        # Add counterfactual deck perturbations on up to 60 Act 1/2 Bosses to preserve causal deck-tightening slope
+        aug_sc = []
+        boss_sc = [s for s in scens_new if "BOSS" in s.get("encounter", "") and int(s.get("act", 0)) >= 1]
+        for s0 in boss_sc[:60]:
+            dk = list(s0.get("deck", []))
+            basics = [j for j, c in enumerate(dk) if (c["id"] if isinstance(c, dict) else str(c)).startswith(("STRIKE_", "DEFEND_"))]
+            if len(basics) >= 2:
+                drop = set(basics[:2])
+                aug_sc.append(dict(s0, deck=[c for j, c in enumerate(dk) if j not in drop]))
+            if len(dk) <= 40:
+                aug_sc.append(dict(s0, deck=dk + dk))
+            ch_s = s0.get("character", "IRONCLAD")
+            aug_sc.append(dict(s0, deck=(dk + [{"id": f"STRIKE_{ch_s}", "upgrade": 0}] * 3 + [{"id": f"DEFEND_{ch_s}", "upgrade": 0}] * 3)[:80]))
+        sc_all = scens_new + aug_sc
+        P_t, PK_t, SR_t, R_t = teacher_be.predict_raw(sc_all, fixed_seed=seed_tag, shuffles_override=2)
+        R_tn = (R_t / H_mod.GLOBAL_SCALE[None, :]).astype(np.float32)
+        enc_n = encode_scenarios_lite(sc_all)
+        wt_n = np.array([2.5 if "BOSS" in s.get("encounter", "") else (1.8 if "ELITE" in s.get("encounter", "") else 1.0) for s in sc_all], np.float32)
+        # Measure PredLite vs pred_fs gap BEFORE refresh on newly visited fights
+        P_pre, _, _, _ = backend.predict_encoded({k: v[:len(scens_new)] for k, v in enc_n.items()})
+        mae_pre = float(np.mean(np.abs((1.0 - P_pre[:, 0]) - (1.0 - P_t[:len(scens_new), 0]))))
+        bias_pre = float(np.mean((1.0 - P_pre[:, 0]) - (1.0 - P_t[:len(scens_new), 0])))
+        pl_buf.append((enc_n, P_t.astype(np.float32), PK_t.astype(np.float32), SR_t.astype(np.float32), R_tn, wt_n))
+        # Trim rolling buffer to `a.teacher_buf_max` (keep oldest anchor chunk + most recent chunks)
+        tot_rows = sum(len(x[1]) for x in pl_buf)
+        while len(pl_buf) > 2 and tot_rows > a.teacher_buf_max:
+            tot_rows -= len(pl_buf[1][1])
+            pl_buf.pop(1)
+        # Stack and train in-place on GPU (~1s for 12 epochs!)
+        cat_enc = {k: torch.from_numpy(np.concatenate([x[0][k] for x in pl_buf], axis=0)).to(DEV) for k in enc_n}
+        cat_P = torch.from_numpy(np.concatenate([x[1] for x in pl_buf], axis=0)).to(DEV)
+        cat_PK = torch.from_numpy(np.concatenate([x[2] for x in pl_buf], axis=0)).to(DEV)
+        cat_SR = torch.from_numpy(np.concatenate([x[3] for x in pl_buf], axis=0)).to(DEV)
+        cat_R = torch.from_numpy(np.concatenate([x[4] for x in pl_buf], axis=0)).to(DEV)
+        cat_w = torch.from_numpy(np.concatenate([x[5] for x in pl_buf], axis=0)).to(DEV)
+        cat_w = cat_w / cat_w.mean().clamp(min=1e-6)
+        n_buf = int(cat_P.shape[0])
+        pl_net.train()
+        for _ep in range(a.teacher_refresh_epochs):
+            perm_g = torch.randperm(n_buf, device=DEV)
+            for s0 in range(0, n_buf, 512):
+                ib = perm_g[s0:s0 + 512]
+                bt_p = {k: v[ib] for k, v in cat_enc.items()}
+                with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=(DEV.type == "cuda")):
+                    ol, rn, pkl, srl = pl_net(bt_p, goals=None)
+                lp_p = F.log_softmax(ol.float(), 1)
+                lo = (-(cat_P[ib] * lp_p).sum(1) * cat_w[ib]).mean()
+                lr_ = F.huber_loss(rn.float(), cat_R[ib], delta=1.0)
+                lpk = F.binary_cross_entropy_with_logits(pkl.float(), cat_PK[ib])
+                lsr = F.binary_cross_entropy_with_logits(srl.float(), cat_SR[ib])
+                loss_p = lo + 0.25 * lr_ + 0.25 * lpk + 0.25 * lsr
+                pl_opt.zero_grad(set_to_none=True)
+                loss_p.backward()
+                torch.nn.utils.clip_grad_norm_(pl_net.parameters(), 1.0)
+                pl_opt.step()
+        pl_net.eval()
+        P_post, _, _, _ = backend.predict_encoded({k: v[:len(scens_new)] for k, v in enc_n.items()})
+        mae_post = float(np.mean(np.abs((1.0 - P_post[:, 0]) - (1.0 - P_t[:len(scens_new), 0]))))
+        bias_post = float(np.mean((1.0 - P_post[:, 0]) - (1.0 - P_t[:len(scens_new), 0])))
+        print(f"  [PredLite refresh] +{len(scens_new)} (+{len(aug_sc)} cf) fights (buf={n_buf}): "
+              f"mae {mae_pre:.4f}->{mae_post:.4f} bias {bias_pre:+.4f}->{bias_post:+.4f} ({time.time() - t_rf:.1f}s)", flush=True)
 
     if a.init:
         net = load_macro(a.init, dev=DEV, force_map_ctx=a.map_ctx).train()
@@ -793,17 +873,34 @@ def train(a):
 
         if a.eval_every > 0 and (upd % a.eval_every == 0 or upd == a.updates):
             ev_net = ema_net if ema_net is not None else net
-            ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss)
-            bc = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
-            print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
-                  f"a2={ev['a2_clear']:.2f} a3b1={ev['a3b1_clear']:.2f} deck={ev['deck']:.1f}(b{ev['basics']:.1f}/u{ev['upgs']:.1f}) "
-                  f"h/s={ev['heals']}/{ev['smiths']} rem={ev['shop_rems']} sk={ev['card_skips']}/{ev['card_takes']+ev['card_skips']} | {bc}", flush=True)
+            if teacher_be is not None:
+                rec_sc: list[dict] = []
+                ev_t = evaluate_runs(ev_net, teacher_be, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss, record_scens=rec_sc)
+                bc_t = " ".join(f"{k[:3]}={v:.2f}(f{ev_t['by_char_floor'][k]:.0f})" for k, v in ev_t["by_char"].items())
+                print(f"  eval(pred_fs, n={ev_t['n']}, {ev_t['dt']:.1f}s): win={ev_t['win']:.3f} act={ev_t['act']:.2f} floor={ev_t['floor']:.1f} "
+                      f"a2={ev_t['a2_clear']:.2f} a3b1={ev_t['a3b1_clear']:.2f} deck={ev_t['deck']:.1f}(b{ev_t['basics']:.1f}/u{ev_t['upgs']:.1f}) "
+                      f"h/s={ev_t['heals']}/{ev_t['smiths']} rem={ev_t['shop_rems']} sk={ev_t['card_skips']}/{ev_t['card_takes']+ev_t['card_skips']} | {bc_t}", flush=True)
+                _refresh_pred_lite(rec_sc, seed_tag=7000 + upd)
+            else:
+                ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss)
+                bc = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
+                print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
+                      f"a2={ev['a2_clear']:.2f} a3b1={ev['a3b1_clear']:.2f} deck={ev['deck']:.1f}(b{ev['basics']:.1f}/u{ev['upgs']:.1f}) "
+                      f"h/s={ev['heals']}/{ev['smiths']} rem={ev['shop_rems']} sk={ev['card_skips']}/{ev['card_takes']+ev['card_skips']} | {bc}", flush=True)
+        elif teacher_be is not None and a.teacher_refresh_every > 0 and upd % a.teacher_refresh_every == 0:
+            ev_net = ema_net if ema_net is not None else net
+            rec_sc = []
+            evaluate_runs(ev_net, teacher_be, n_runs=min(a.eval_runs, 96), seed=9500 + upd, character=a.character, use_shadow=False, dev=DEV, single_boss=a.single_boss, record_scens=rec_sc)
+            _refresh_pred_lite(rec_sc, seed_tag=7000 + upd)
 
         if a.save_every > 0 and (upd % a.save_every == 0 or upd == a.updates):
             save_macro(a.out, net, net_args, total_steps)
             if ema_net is not None:
                 stem, ext = os.path.splitext(a.out)
                 save_macro(f"{stem}_ema{ext}", ema_net, net_args, total_steps)
+            if pl_net is not None and teacher_be is not None:
+                stem, ext = os.path.splitext(a.out)
+                torch.save({"net": {k: v.detach().cpu() for k, v in pl_net.state_dict().items()}, "args": dict(d=pl_net.d, e=pl_net.e, n_blocks=pl_net.n_blocks)}, f"{stem}_pred_lite{ext}")
 
     if mp_pool is not None:
         mp_pool.close()
@@ -858,6 +955,10 @@ def main():
     ap.add_argument("--vl-st-ep0", action=argparse.BooleanOptionalAction, default=True, help="compute auxiliary V_state pass on epoch 0 only")
     ap.add_argument("--vl-st-frac", type=float, default=0.25, help="fraction of epoch-0 minibatches computing auxiliary V_state pass")
     ap.add_argument("--reset-remove", action="store_true", help="reset opt_kind_emb[REMOVE] <- CARD when resuming from a collapsed-REMOVE checkpoint")
+    ap.add_argument("--teacher-ckpt", default=None, help="calibrated pred_fs teacher for live eval(pred_fs) + online PredLite trust-region refresh")
+    ap.add_argument("--teacher-refresh-every", type=int, default=20, help="updates between online PredLite teacher refreshes")
+    ap.add_argument("--teacher-refresh-epochs", type=int, default=12, help="in-place GPU epochs per PredLite refresh")
+    ap.add_argument("--teacher-buf-max", type=int, default=20000, help="rolling replay buffer size for online PredLite refresh")
     ap.add_argument("--log-every", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--eval-runs", type=int, default=64)
