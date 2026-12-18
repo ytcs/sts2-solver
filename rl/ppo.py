@@ -226,7 +226,7 @@ def train(a):
         torch.backends.cudnn.allow_tf32 = True
     net_params = list(net.parameters())
     ema_params = list(ema_net.parameters()) if ema_net is not None else []
-    opt = torch.optim.AdamW(net_params, lr=a.lr, weight_decay=a.wd, eps=1e-5)
+    opt = torch.optim.AdamW(net_params, lr=a.lr, weight_decay=a.wd, eps=1e-5, fused=(DEV.type == "cuda"))
     amp = a.amp and DEV.type == "cuda"
     use_compile = a.compile and DEV.type == "cuda"
     fwd_net = torch.compile(net, dynamic=True) if use_compile else net
@@ -497,13 +497,15 @@ def train(a):
                 ent_loss = (ent * ch_t).sum() / ch_sum
                 vf_loss = F.mse_loss(val.float(), ret_t)
 
-                valid_ep = cls_t >= 0
-                if valid_ep.any():
-                    tv = hl_gauss(cls_t[valid_ep], a.sigma)
-                    dist_loss = -(tv * F.log_softmax(ol[valid_ep].float(), 1)).sum(1).mean()
-                    res_loss = F.smooth_l1_loss(rn[valid_ep].float(), res_t[valid_ep]) if rn is not None else torch.zeros((), device=DEV)
+                # Branchless GPU masks (eliminates 3 GPU->CPU sync stalls per minibatch)
+                valid_ep = (cls_t >= 0).float()
+                v_sum = valid_ep.sum().clamp(min=1.0)
+                cls_safe = cls_t.clamp(min=0)
+                tv = hl_gauss(cls_safe, a.sigma)
+                dist_loss = (-(tv * F.log_softmax(ol.float(), 1)).sum(1) * valid_ep).sum() / v_sum
+                if rn is not None:
+                    res_loss = (F.smooth_l1_loss(rn.float(), res_t, reduction="none").mean(1) * valid_ep).sum() / v_sum
                 else:
-                    dist_loss = torch.zeros((), device=DEV)
                     res_loss = torch.zeros((), device=DEV)
 
                 pk_loss = torch.zeros((), device=DEV)
@@ -513,12 +515,10 @@ def train(a):
                     cur_pot_p = (ot[:, POT_OFF:POT_OFF + POT_K * 2:2] > 0.5).float()
                     pkm = torch.from_numpy(f_pkm[ib]).to(DEV, non_blocking=True) * cur_pot_p
                     pkt = torch.from_numpy(f_pkt[ib]).to(DEV, non_blocking=True)
-                    if pkm.sum() > 0:
-                        pk_loss = (F.binary_cross_entropy_with_logits(pk_l.float(), pkt, reduction="none") * pkm).sum() / pkm.sum()
+                    pk_loss = (F.binary_cross_entropy_with_logits(pk_l.float(), pkt, reduction="none") * pkm).sum() / pkm.sum().clamp(min=1.0)
                     srm = torch.from_numpy(f_srm[ib]).to(DEV, non_blocking=True)
                     srt = torch.from_numpy(f_srt[ib]).to(DEV, non_blocking=True)
-                    if srm.sum() > 0:
-                        sr_loss = (F.binary_cross_entropy_with_logits(sr_l.float(), srt, reduction="none") * srm).sum() / srm.sum()
+                    sr_loss = (F.binary_cross_entropy_with_logits(sr_l.float(), srt, reduction="none") * srm).sum() / srm.sum().clamp(min=1.0)
 
                 loss = (pg_loss + a.vf_coef * vf_loss + a.dist_coef * dist_loss + a.res_coef * res_loss
                         + a.entity_coef * (pk_loss + sr_loss) - ent_now * ent_loss)

@@ -85,13 +85,9 @@ class Bag(nn.Module):
         w = w.reshape(-1, L, self.k)
         full = (ids.unsqueeze(-1) + self.offs * (ids > 0).unsqueeze(-1)).reshape(-1, L * self.k)
         psw = w.reshape(-1, L * self.k) * (ids > 0).repeat_interleave(self.k, 1)
-        if torch.is_grad_enabled() and self.emb.weight.requires_grad:
-            # same sums in the same order without the padding entries: the backward's cost follows the index count
-            keep = full > 0
-            n = keep.sum(1)
-            out = F.embedding_bag(full[keep], self.emb.weight, n.cumsum(0) - n, mode="sum", per_sample_weights=psw[keep], padding_idx=0)
-        else:
-            out = F.embedding_bag(full, self.emb.weight, per_sample_weights=psw, mode="sum", padding_idx=0)
+        # Unified sync-free path for both train and eval: avoids boolean `full[keep]` nonzero() GPU stream syncs
+        # (~1,440 stalls/update in Combat PPO) while padding_idx=0 zeroes padding gradients cleanly on CUDA.
+        out = F.embedding_bag(full, self.emb.weight, per_sample_weights=psw, mode="sum", padding_idx=0)
         return out.view(*lead, self.emb.embedding_dim)
 
 

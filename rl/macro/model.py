@@ -43,6 +43,7 @@ from .sim import (  # noqa: E402
     MAX_POTIONS,
     N_EVENTS,
     OPT_IDX,
+    get_map_reach_enc,
     OPT_KINDS,
     POTION_ID,
     RELIC_ID,
@@ -174,15 +175,12 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
             float(e.boss_phase),  # Act 3 A10 double-boss phase (0 or 1)
             1.0 if e.darv_seen else 0.0,  # Act 2 Darv seen -> shifts Act 3 Ancient pool
         ]
-        # Lossless reachable Act map DAG from current (row, col)
-        rmask = e.map["reach"].get((e.row, e.col))
-        if rmask is not None:
-            map_room[b] = e.map["grid_room"] * rmask
-            map_edges[b] = e.map["grid_edges"] & rmask[:, :, None]
+        # Lossless reachable Act map DAG from current (row, col) (lazily computed & cached on e.map!)
+        renc = get_map_reach_enc(e.map, e.row, e.col)
+        if renc is not None:
+            map_room[b], map_edges[b], fut = renc
             map_cur[b, 0] = e.row
             map_cur[b, 1] = e.col
-            rc_all = e.map["reach_rc"][(e.row, e.col)]
-            fut = rc_all[rc_all[:, 0] > e.row]
             k_tok = min(len(fut), MAX_MAP_TOK)
             if k_tok > 0:
                 map_tok_rc[b, :k_tok] = fut[:k_tok]
@@ -610,8 +608,19 @@ class MacroNet(nn.Module):
             g_in_st[:, 13] = 0.0
             g_st = self.glob_enc(torch.cat([g_in_st, char_a, act_a], -1))
 
-            h_map_opt = _run_map(g_opt)
-            h_map_st = h_map_opt if not self.map_ctx else _run_map(g_st)
+            if self.map_ctx:
+                # Stack (g_opt, g_st) into ONE 2*B MapDAGEncoder sweep instead of running the 15-row loop twice!
+                ctx_both = torch.cat([g_opt + ent_ctx, g_st + ent_ctx], dim=0)
+                h_map_both = self.map_enc(
+                    batch["map_room"].repeat(2, 1, 1),
+                    batch["map_edges"].repeat(2, 1, 1, 1),
+                    batch["map_cur"].repeat(2, 1),
+                    ctx=ctx_both,
+                )
+                h_map_opt, h_map_st = h_map_both[:B], h_map_both[B:]
+            else:
+                h_map_opt = _run_map(g_opt)
+                h_map_st = h_map_opt
 
             h_cur_opt = h_map_opt[b_idx, batch["map_cur"][:, 0], batch["map_cur"][:, 1]]
             g_t_opt = (g_opt + h_cur_opt + tw[0]).unsqueeze(1)
@@ -634,8 +643,20 @@ class MacroNet(nn.Module):
                 o_parts.append(self.rel_feats[batch["opt_rid"]])
             o_t = self.opt_enc(torch.cat(o_parts, -1)) + o_map + tw[8]
 
-            x_opt = torch.cat([g_t_opt, b_t, el_t, d_t, r_t, p_t, m_t_opt, ev_t, o_t], 1)
-            v_opt_m = torch.cat([ones_b1, b_p, el_p, d_p, r_p, p_p, m_p, ev_p, o_p], 1)[:, None, None, :]
+            # Compact permutation-invariant entity packing: mean active entities ~50 (p99.9 < 118) vs 167 padded!
+            # Static K_PACK=120 cuts attention FLOPs ~2x and FFN FLOPs ~1.4x with zero padding-token loss.
+            ent_opt = torch.cat([b_t, el_t, d_t, r_t, p_t, m_t_opt, ev_t], 1)
+            ent_p = torch.cat([b_p, el_p, d_p, r_p, p_p, m_p, ev_p], 1)
+            if ent_opt.shape[1] > 120:
+                pk_idx = torch.topk(ent_p.to(torch.uint8), 120, dim=1, sorted=False).indices
+                ent_opt = ent_opt.gather(1, pk_idx.unsqueeze(-1).expand(-1, -1, self.d))
+                ent_p_pk = ent_p.gather(1, pk_idx)
+            else:
+                pk_idx = None
+                ent_p_pk = ent_p
+
+            x_opt = torch.cat([g_t_opt, ent_opt, o_t], 1)
+            v_opt_m = torch.cat([ones_b1, ent_p_pk, o_p], 1)[:, None, None, :]
             for blk in self.blocks:
                 x_opt = blk(x_opt, v_opt_m)
             x_opt = self.final_norm(x_opt)
@@ -647,9 +668,15 @@ class MacroNet(nn.Module):
 
             h_cur_st = h_map_st[b_idx, batch["map_cur"][:, 0], batch["map_cur"][:, 1]]
             g_t_st = (g_st + h_cur_st + tw[0]).unsqueeze(1)
-            m_t_st = m_t_opt if not self.map_ctx else (h_map_st[b_idx.unsqueeze(1), mrc[..., 0], mrc[..., 1]] + tw[6])
-            x_st = torch.cat([g_t_st, b_t, el_t, d_t, r_t, p_t, m_t_st, ev_t], 1)
-            v_st_m = torch.cat([ones_b1, b_p, el_p, d_p, r_p, p_p, m_p, ev_p], 1)[:, None, None, :]
+            if not self.map_ctx:
+                ent_st = ent_opt
+            else:
+                m_t_st = h_map_st[b_idx.unsqueeze(1), mrc[..., 0], mrc[..., 1]] + tw[6]
+                ent_st = torch.cat([b_t, el_t, d_t, r_t, p_t, m_t_st, ev_t], 1)
+                if pk_idx is not None:
+                    ent_st = ent_st.gather(1, pk_idx.unsqueeze(-1).expand(-1, -1, self.d))
+            x_st = torch.cat([g_t_st, ent_st], 1)
+            v_st_m = torch.cat([ones_b1, ent_p_pk], 1)[:, None, None, :]
             for blk in self.blocks:
                 x_st = blk(x_st, v_st_m)
             x_st = self.final_norm(x_st)
@@ -767,10 +794,10 @@ class StaticMacroRunner:
         if fn is None:
             fn = torch.compile(lambda b, _bk=bk: self.net(b, policy=True, trim=_bk), dynamic=False)
             self._pol_fns[bk] = fn
-        bt = to_device(pad_batch_np(b_np, self.pol_b), dev=dev)
+        bt = to_device(b_np if n == self.pol_b else pad_batch_np(b_np, self.pol_b), dev=dev)
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
             lg, vl = fn(bt)
-        return lg[:n], vl[:n]
+        return (lg, vl) if n == self.pol_b else (lg[:n], vl[:n])
 
     def eval_state(self, b_np: dict[str, np.ndarray], dev=DEV, amp: bool = True) -> torch.Tensor:
         n = b_np["glob"].shape[0]

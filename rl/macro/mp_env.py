@@ -135,8 +135,9 @@ def _worker_loop(conn, wid: int, offset_w: int, n_local: int, seed: int, charact
 
     def _encode_dec(need_phi: bool = False):
         dec_idx = [i for i in range(n_local) if env_t[i] < T and not pending_combat[i]]
+        n_comb = int(pending_combat.sum())
         if not dec_idx:
-            return dec_idx, None, None
+            return dec_idx, None, None, n_comb
         b_np = encode_run_batch([envs[i] for i in dec_idx])
         t_arr = env_t[dec_idx].copy()
         g_arr = np.asarray(dec_idx, np.int64) + offset_w
@@ -144,7 +145,7 @@ def _worker_loop(conn, wid: int, offset_w: int, n_local: int, seed: int, charact
         for k, v in b_np.items():
             shm_buf[k][t_arr, g_arr] = v
             shm_pol[k][g_arr] = v
-        return dec_idx, t_arr, _phi_meta_for(dec_idx, need_phi)
+        return dec_idx, t_arr, _phi_meta_for(dec_idx, need_phi), n_comb
 
     try:
         while True:
@@ -176,8 +177,8 @@ def _worker_loop(conn, wid: int, offset_w: int, n_local: int, seed: int, charact
                     else:
                         recs.append((ti, i, 0.0, 0.0, None, 0, ""))
                         env_t[i] = ti + 1
-                next_dec, next_t, next_phi = _encode_dec(need_phi)
-                conn.send((recs, next_dec, next_t, next_phi))
+                next_dec, next_t, next_phi, next_nc = _encode_dec(need_phi)
+                conn.send((recs, next_dec, next_t, next_phi, next_nc))
             elif op == "COMBAT_PREP":
                 _, need_shadow = cmd
                 c_idx = [i for i in range(n_local) if pending_combat[i]]
@@ -231,10 +232,10 @@ def _worker_loop(conn, wid: int, offset_w: int, n_local: int, seed: int, charact
                         pending_combat[i] = False
                         env_t[i] = ti + 1
                 if still_c:
-                    conn.send((recs, True, [], None, None))
+                    conn.send((recs, True, [], None, None, int(pending_combat.sum())))
                 else:
-                    next_dec, next_t, next_phi = _encode_dec(need_phi)
-                    conn.send((recs, False, next_dec, next_t, next_phi))
+                    next_dec, next_t, next_phi, next_nc = _encode_dec(need_phi)
+                    conn.send((recs, False, next_dec, next_t, next_phi, next_nc))
             elif op == "ENCODE_ALL":
                 need_phi = bool(cmd[1]) if len(cmd) > 1 else False
                 b_all = encode_run_batch(envs)
