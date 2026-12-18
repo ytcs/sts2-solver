@@ -26,6 +26,7 @@ from model import DEV, EntityTransformer, load  # noqa: E402
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--teacher", required=True)
+    ap.add_argument("--init", default=None, help="optional previous roll_net checkpoint for fast 1-2 epoch warm-start")
     ap.add_argument("--data", nargs="+", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--d", type=int, default=96)
@@ -47,10 +48,15 @@ def main():
     for p in teacher.parameters():
         p.requires_grad_(False)
     is_eg = bool(getattr(teacher, "entity_goals", False))
-    student = EntityTransformer(
-        d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
-        heads=False, obs=4, entity_goals=is_eg,
-    ).to(DEV)
+    if a.init:
+        student = load(a.init).to(DEV).train()
+        a.d, a.e, a.layers = student.d, student.e, student.layers
+        a.nhead, a.ffn_mult = student.nhead, student.ffn_mult
+    else:
+        student = EntityTransformer(
+            d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
+            heads=False, obs=4, entity_goals=is_eg,
+        ).to(DEV)
     n_p = sum(p.numel() for p in student.parameters())
     print(f"Distill roll_net: d={a.d} e={a.e} L={a.layers} eg={is_eg} ({n_p:,} params) from {a.teacher}", flush=True)
 

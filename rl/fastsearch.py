@@ -14,7 +14,7 @@ assert NC == heads.NC and sts2.names()["head_bin"] == heads.BIN, "rl/heads.py an
 WORTH_POT = sts2.names()["worth_pot"]
 WORTH_EXTRA = sts2.names().get("worth_extra", 0)
 WORTH_W = 1 + NC * (1 + WORTH_POT)
-BUCKETS = (256, 512, 1024, 2048)
+BUCKETS = (32, 64, 128, 256, 512, 1024, 2048)
 GRAPH_E = 8
 PILE_OFFS = tuple(SEC[n][0] for n in ("draw", "discard", "exhaust"))
 ENEMY_E4_OFF = SEC["enemies"][0] + 4 * C["ENEMY_F"]
@@ -545,12 +545,21 @@ class FastSearch:
         vg_flat = g_flat_t[G["val_scen_t"][:n_val].to(DEV, non_blocking=True).long()] if (n_val and g_flat_t is not None) else None
         if n_pol:
             res = torch.empty(n_pol, 2 * M + 1, device=DEV)
+            sel_off = 0
             for (fn, sel, _), r in zip(calls, rows):
                 gi = pg_flat if fn.g_dim > 0 else None
                 if sel.all():
                     res.copy_(fn(obs, mask, u=u, rows=r, g_in=gi))
                 else:
-                    idx = torch.from_numpy(np.flatnonzero(sel)).to(DEV, non_blocking=True)
+                    s_np = np.flatnonzero(sel)
+                    m_s = len(s_np)
+                    # Copy through pinned host buffer G["ix"] to avoid synchronous unpinned H2D stall every tick!
+                    if sel_off + m_s <= len(G["ix"]):
+                        G["ix"][sel_off:sel_off + m_s] = s_np
+                        idx = G["ix_t"][sel_off:sel_off + m_s].to(DEV, non_blocking=True)
+                        sel_off += m_s
+                    else:
+                        idx = torch.from_numpy(s_np).to(DEV, non_blocking=True)
                     res[idx] = fn(obs, mask, idx, u=u, rows=r, g_in=gi)
             G["pol_out_t"][:n_pol].copy_(res, non_blocking=True)
         if n_val:

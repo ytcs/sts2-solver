@@ -2358,15 +2358,15 @@ class PredictorBackend:
         self._enemy_max = C["OBS_MAX_ENEMIES"]
         self._pile_slices = [(SEC[nm][0], SEC[nm][0] + SEC[nm][1]) for nm in ("draw", "discard", "exhaust")]
         self._compile_eg = bool(compile_net and self.device.type == "cuda" and self.is_eg)
-        self._static_b = 512
-        self._eg_fns: dict[tuple[int, int], Any] = {}
+        self._static_buckets = (128, 256, 512)
+        self._eg_fns: dict[tuple[int, int, int], Any] = {}
         if self._compile_eg:
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
 
-    def _get_eg_fn(self, E: int, L: int):
+    def _get_eg_fn(self, B_st: int, E: int, L: int):
         import torch
-        fn = self._eg_fns.get((E, L))
+        fn = self._eg_fns.get((B_st, E, L))
         if fn is None:
             def _eg_call(ob, hp_k, gw, pk, rg, _E=E, _L=L):
                 return self.net.heads_out_goals(
@@ -2375,7 +2375,7 @@ class PredictorBackend:
                     E=_E, L=_L, has_dec=False,
                 )
             fn = torch.compile(_eg_call, dynamic=False)
-            self._eg_fns[(E, L)] = fn
+            self._eg_fns[(B_st, E, L)] = fn
         return fn
 
     def _bucket_shapes(self, obs_np: np.ndarray) -> tuple[int, int]:
@@ -2439,13 +2439,14 @@ class PredictorBackend:
 
         with torch.no_grad():
             use_amp = (self.device.type == "cuda")
-            step_b = self._static_b if self._compile_eg else self.batch
+            step_b = self._static_buckets[-1] if self._compile_eg else self.batch
             for b in range(0, M, step_b):
                 take = min(step_b, M - b)
                 obs_b = obs[b:b + take]
                 E_b, L_b = self._bucket_shapes(obs_b)
-                if self._compile_eg and take < step_b:
-                    pad = step_b - take
+                b_st = next((x for x in self._static_buckets if x >= take), step_b) if self._compile_eg else take
+                if self._compile_eg and take < b_st:
+                    pad = b_st - take
                     obs_in = np.concatenate([obs_b, np.repeat(obs_b[:1], pad, axis=0)], axis=0)
                 else:
                     obs_in = obs_b
@@ -2455,11 +2456,11 @@ class PredictorBackend:
                         gb = {}
                         for k, v in goals_tiled.items():
                             vb = v[b:b + take]
-                            if self._compile_eg and take < step_b:
-                                vb = np.concatenate([vb, np.repeat(vb[:1], step_b - take, axis=0)], axis=0)
+                            if self._compile_eg and take < b_st:
+                                vb = np.concatenate([vb, np.repeat(vb[:1], b_st - take, axis=0)], axis=0)
                             gb[k] = torch.from_numpy(vb).to(self.device, non_blocking=True)
                         if self._compile_eg:
-                            ol, rn, pkl, srl, _, _ = self._get_eg_fn(E_b, L_b)(ob, gb["hp_knots"], gb["global_w"], gb["pot_keep"], gb["relic_goals"])
+                            ol, rn, pkl, srl, _, _ = self._get_eg_fn(b_st, E_b, L_b)(ob, gb["hp_knots"], gb["global_w"], gb["pot_keep"], gb["relic_goals"])
                             ol, rn, pkl, srl = ol[:take], rn[:take], pkl[:take], srl[:take]
                         else:
                             ol, rn, pkl, srl, _, _ = self.net.heads_out_goals(ob, gb, E=E_b, L=L_b, has_dec=False)
@@ -2574,21 +2575,62 @@ class RealCombatBackend:
         self.recorded_scenarios: list[dict] = []
         self._fs_cache: dict[tuple, Any] = {}
 
-    def _get_fs(self, no_w: bool, M: int, K: int, cover: bool, exact_turn: bool, futures: int | None = None, conf_skip: float | None = None):
+    def _get_fs(self, no_w: bool, M: int, K: int, cover: bool, exact_turn: bool, futures: int | None = None, conf_skip: float | None = None, groups: int = 2):
         from fastsearch import FastSearch
         fut = self.futures if futures is None else int(futures)
         cs = self.conf_skip if conf_skip is None else float(conf_skip)
-        key = (no_w, M, K, cover, exact_turn, fut, round(cs, 4))
+        key = (no_w, M, K, cover, exact_turn, fut, round(cs, 4), int(groups))
         fs = self._fs_cache.get(key)
         if fs is None:
             fs = FastSearch(
                 self.net, roll_net=self.roll_net, M=M, K=K, cover=cover, exact_turn=exact_turn, futures=fut, hp_cap=True,
-                roots=256, groups=2, amp=(self.device.type == "cuda"), conf_skip=cs,
+                roots=256, groups=int(groups), amp=(self.device.type == "cuda"), conf_skip=cs,
                 pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
                 gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0),
             )
             self._fs_cache[key] = fs
         return fs
+
+    def _run_blind_subset(self, sub_envs, scens, sub_goals, idxs):
+        """Fast blind VecEnv rollout for trivial >=96% hallway fights (~0.01s/fight vs ~0.3s FastSearch)."""
+        import torch
+        m = len(idxs)
+        p_sc = [scens[i] for i in idxs]
+        vec = sts2.VecEnv(m, p_sc, seed=int(sub_envs[idxs[0]].pending_combat["seed"]), max_steps=300, round_robin=True, turn_cap=H.TURN_CAP)
+        obs, mask = vec.reset()
+        g_t = ({k: torch.from_numpy(v[idxs]).to(self.device) for k, v in sub_goals.items()} if (self.is_eg and sub_goals is not None) else None)
+        finished = np.zeros(m, bool)
+        res = np.zeros((m, 9), np.float32)
+        det = np.zeros((m, sts2.DETAILS_COLS), np.float32)
+        use_amp = (self.device.type == "cuda")
+        with torch.no_grad():
+            for _ in range(305):
+                if finished.all():
+                    break
+                acts = np.zeros(m, np.int32)
+                active = np.flatnonzero(~finished)
+                for b in range(0, len(active), self.batch):
+                    ix = active[b:b + self.batch]
+                    ot = torch.from_numpy(obs[ix]).to(self.device, non_blocking=True)
+                    mt = torch.from_numpy(mask[ix]).to(self.device, non_blocking=True)
+                    with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                        if self.is_eg and g_t is not None:
+                            gb = {k: v[ix] for k, v in g_t.items()}
+                            lg = self.net(ot, mt, value=False, goals=gb)[0]
+                        else:
+                            lg = self.net(ot, mt, value=False)[0]
+                    acts[ix] = lg.argmax(1).cpu().numpy().astype(np.int32)
+                obs, mask, _, done, info = vec.step(acts)
+                newly = (~finished) & (done > 0)
+                if newly.any():
+                    ei = vec.episode_info()
+                    d_all = vec.episode_details()
+                    for j in np.flatnonzero(newly):
+                        res[j, 1] = float(info["outcome"][j])
+                        res[j, 6] = float(ei["hp_end_abs"][j])
+                        det[j] = d_all[j]
+                        finished[j] = True
+        return res, det
 
     def resolve_batch(self, envs: list[MacroRunEnv], goals_list: dict[str, np.ndarray] | None = None, rng: np.random.Generator | None = None):
         import torch
@@ -2624,28 +2666,38 @@ class RealCombatBackend:
             if self.adaptive_search:
                 hall_idx = [i for i, e in enumerate(sub_envs)
                             if e.pending_combat["kind"] not in ("boss", "elite") and (e.hp / max(1.0, float(e.max_hp)) >= 0.60)]
-                hard_hall = set()
+                blind_set = set()
+                fast_set = set()
                 if hall_idx and self.pred_backend is not None:
                     h_sc = [scens[i] for i in hall_idx]
                     h_g = ({k: v[hall_idx] for k, v in sub_goals.items()} if sub_goals is not None else None)
                     P_h, _, _, _ = self.pred_backend.predict_raw(h_sc, sub_goals=h_g, fixed_seed=77, shuffles_override=1)
                     for pos_h, i in enumerate(hall_idx):
-                        if (1.0 - float(P_h[pos_h, 0])) < 0.95:
-                            hard_hall.add(i)
-                fast_set = set(hall_idx) - hard_hall
+                        pw_i = 1.0 - float(P_h[pos_h, 0])
+                        if pw_i >= 0.96 and (sub_envs[i].hp / max(1.0, float(sub_envs[i].max_hp)) >= 0.65):
+                            blind_set.add(i)
+                        elif pw_i >= 0.90:
+                            fast_set.add(i)
+                else:
+                    fast_set = set(hall_idx)
+                blind_i = [i for i in range(n) if i in blind_set]
                 fast_i = [i for i in range(n) if i in fast_set]
-                deep_i = [i for i in range(n) if i not in fast_set]
+                deep_i = [i for i in range(n) if i not in blind_set and i not in fast_set]
+                if blind_i:
+                    b_res, b_det = self._run_blind_subset(sub_envs, scens, sub_goals, blind_i)
+                    res[blind_i] = b_res
+                    det[blind_i] = b_det
                 parts = []
                 if fast_i:
-                    fast_k = min(self.K, 8)
-                    fast_fut = min(self.futures, 32) if self.futures else 0
-                    fast_cs = min(self.conf_skip, 0.95)
-                    parts.append((fast_i, self._get_fs(no_w, min(self.M, 3), fast_k, False, False, futures=fast_fut, conf_skip=fast_cs)))
+                    fast_k = min(self.K, 4)
+                    fast_fut = min(self.futures, 16) if self.futures else 0
+                    fast_cs = min(self.conf_skip, 0.90)
+                    parts.append((fast_i, self._get_fs(no_w, min(self.M, 3), fast_k, False, False, futures=fast_fut, conf_skip=fast_cs, groups=(1 if len(fast_i) < 64 else 2))))
                 if deep_i:
                     deep_cs = min(self.conf_skip, 0.98) if self.conf_skip < 1.0 else 1.0
-                    parts.append((deep_i, self._get_fs(no_w, self.M, self.deep_K, True, True, futures=self.futures, conf_skip=deep_cs)))
+                    parts.append((deep_i, self._get_fs(no_w, self.M, self.deep_K, True, True, futures=self.futures, conf_skip=deep_cs, groups=(1 if len(deep_i) < 64 else 2))))
             else:
-                parts = [(list(range(n)), self._get_fs(no_w, self.M, self.K, self.cover, self.exact_turn))]
+                parts = [(list(range(n)), self._get_fs(no_w, self.M, self.K, self.cover, self.exact_turn, groups=(1 if n < 64 else 2)))]
             for idxs, fs in parts:
                 p_sc = [scens[i] for i in idxs]
                 p_sd = seeds[idxs]

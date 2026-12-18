@@ -25,20 +25,25 @@ from rl.macro.sim import MAX_POTIONS, SETUP_RELICS  # noqa: E402
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--combat-ckpt", required=True)
+    ap.add_argument("--roll-ckpt", default=None, help="optional distilled lightweight rollout net")
     ap.add_argument("--scenarios", required=True)
     ap.add_argument("--K", type=int, default=32)
     ap.add_argument("--M", type=int, default=3)
     ap.add_argument("--futures", type=int, default=0, help="total futures cap per decision (e.g. 128 -> ~2.5x faster with cover)")
+    ap.add_argument("--roots", type=int, default=512)
+    ap.add_argument("--conf-skip", type=float, default=0.96, help="skip root search when top-1 policy prob >= conf_skip")
     ap.add_argument("--cover", action="store_true", default=True)
     ap.add_argument("--exact-turn", action="store_true", default=True)
     ap.add_argument("--seed", type=int, default=42000)
-    ap.add_argument("--batch", type=int, default=256)
+    ap.add_argument("--batch", type=int, default=0, help="scenarios per FastSearch run (0 = all in one wave for zero tail drain)")
     a = ap.parse_args()
 
     scens = json.load(open(a.scenarios))
     n = len(scens)
     net = load_combat(a.combat_ckpt).to(DEV).eval()
-    fs = FastSearch(net, M=a.M, K=a.K, cover=a.cover, exact_turn=a.exact_turn, futures=a.futures, amp=(DEV.type == "cuda"), groups=2)
+    rnet = load_combat(a.roll_ckpt).to(DEV).eval() if a.roll_ckpt else None
+    fs = FastSearch(net, roll_net=rnet, M=a.M, K=a.K, cover=a.cover, exact_turn=a.exact_turn, futures=a.futures,
+                    roots=a.roots, conf_skip=a.conf_skip, amp=(DEV.type == "cuda"), groups=2)
 
     oc_all = np.zeros(n, np.int8)
     hp_all = np.zeros(n, np.int32)
@@ -53,8 +58,9 @@ def main():
     relic_goals = np.zeros((n, n_sr, 2), np.float32)
 
     t0 = time.time()
-    for s0 in range(0, n, a.batch):
-        sub = scens[s0:s0 + a.batch]
+    step_b = n if a.batch <= 0 else a.batch
+    for s0 in range(0, n, step_b):
+        sub = scens[s0:s0 + step_b]
         m = len(sub)
         g_sub = dict(
             hp_knots=hp_knots[s0:s0 + m],

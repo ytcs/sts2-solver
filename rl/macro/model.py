@@ -851,6 +851,7 @@ class StaticMacroRunner:
         self.pol_b = pol_b
         self.state_b = state_b
         self._train_fns: dict[tuple[int, int, int], Any] = {}
+        self._train_pol_fns: dict[tuple[int, int, int], Any] = {}
         self._pol_fns: dict[tuple[int, int, int], Any] = {}
         self._state_fns: dict[tuple[int, int, int], Any] = {}
 
@@ -862,6 +863,16 @@ class StaticMacroRunner:
         if fn is None:
             fn = torch.compile(lambda b, _bk=bk: self.net(b, policy=True, both=True, trim=_bk), dynamic=False)
             self._train_fns[bk] = fn
+        return fn(bt)
+
+    def train_pol(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int]):
+        if not self.enabled or bt["glob"].shape[0] != self.train_b:
+            return self.net(bt, policy=True, both=False, trim=trim)
+        bk = snap_trim_bucket(trim)
+        fn = self._train_pol_fns.get(bk)
+        if fn is None:
+            fn = torch.compile(lambda b, _bk=bk: self.net(b, policy=True, both=False, trim=_bk), dynamic=False)
+            self._train_pol_fns[bk] = fn
         return fn(bt)
 
     def eval_policy(self, b_np: dict[str, np.ndarray], dev=DEV, amp: bool = True):

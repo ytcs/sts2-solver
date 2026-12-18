@@ -187,7 +187,7 @@ def train(a):
     net_params = list(net.parameters())
     ema_params = list(ema_net.parameters()) if ema_net is not None else []
     N, T = a.envs, a.horizon
-    auto_w = min(12, max(4, (os.cpu_count() or 8) // 2))
+    auto_w = min(16, max(4, (os.cpu_count() or 8) // 2))
     n_workers = a.workers if a.workers >= 0 else (auto_w if (a.backend == "predictor" and N >= 64) else 0)
     if a.backend != "predictor":
         n_workers = 0
@@ -294,6 +294,7 @@ def train(a):
 
         net.eval()
         recent_win = float(np.mean(ep_wins[-500:])) if ep_wins else 0.0
+        use_pbrs_now = use_pbrs and (recent_win < 0.40)
         prog_w = a.progress_coef * max(0.0, 1.0 - recent_win / max(a.progress_zero_win, 1e-6)) if a.progress_coef > 0 else 0.0
         s_net = run_ema if run_ema is not None else run_net
         use_sh_now = a.use_shadow and (upd > a.shadow_warmup) and (recent_win >= a.shadow_min_win)
@@ -305,7 +306,7 @@ def train(a):
             pbrs_scens: list[dict] = []
             cur_sig_id = np.full(N, -1, np.int32)
             prev_phi_val = deck_phi_cache.copy()
-            if use_pbrs:
+            if use_pbrs_now:
                 b_phi_id.fill(-1)
 
             def _record_recs(w_id: int, recs: list):
@@ -323,7 +324,7 @@ def train(a):
             # Kick off all groups concurrently on CPU
             g_inflight: list[tuple[str, list[int]] | None] = []
             for ws, _e0, _e1 in groups_spec:
-                mp_pool.begin_rollout_send(ws, T, need_phi=use_pbrs)
+                mp_pool.begin_rollout_send(ws, T, need_phi=use_pbrs_now)
                 g_inflight.append(("begin", ws))
 
             while any(st is not None for st in g_inflight):
@@ -412,7 +413,7 @@ def train(a):
                                 c_off += k_c
                             else:
                                 payloads.append((active_c, fur_done, None, None, None, None, None))
-                        mp_pool.combat_apply_send(ws, payloads, prog_w, _char_probs(), need_phi=use_pbrs)
+                        mp_pool.combat_apply_send(ws, payloads, prog_w, _char_probs(), need_phi=use_pbrs_now)
                         g_inflight[g_i] = ("combat_apply", ws)
                         continue
 
@@ -426,7 +427,7 @@ def train(a):
                         active_ws = [w for w in ws if w_state[w][0]]
                         t_arr = np.concatenate([w_state[w][1] for w in active_ws], axis=0)
                         idx_arr = np.concatenate([np.asarray(w_state[w][0], np.int64) + mp_pool.offsets[w] for w in active_ws], axis=0)
-                        if use_pbrs:
+                        if use_pbrs_now:
                             for w in active_ws:
                                 ch = w_state[w][2]
                                 if ch:
@@ -460,14 +461,14 @@ def train(a):
                             k_w = len(dec_lists[w])
                             acts_by_w[w] = act_np[pos:pos + k_w]
                             pos += k_w
-                        sent_ws = mp_pool.dec_step_send(ws, dec_lists, acts_by_w, prog_w, _char_probs(), need_phi=use_pbrs)
+                        sent_ws = mp_pool.dec_step_send(ws, dec_lists, acts_by_w, prog_w, _char_probs(), need_phi=use_pbrs_now)
                         g_inflight[g_i] = ("dec", sent_ws)
                     else:
                         mp_pool.combat_prep_send(ws, use_sh_now)
                         g_inflight[g_i] = ("combat_prep", ws)
 
             with torch.inference_mode():
-                if use_pbrs:
+                if use_pbrs_now:
                     last_np, last_phi_metas = mp_pool.encode_all(need_phi=True)
                     for w, ch in enumerate(last_phi_metas):
                         if ch:
@@ -577,7 +578,7 @@ def train(a):
         adv_pol = np.empty((T, N), np.float32)
         gae_t = np.zeros(N, np.float32)
         gae_p = np.zeros(N, np.float32)
-        pbrs_w = a.pbrs_coef * max(0.0, 1.0 - recent_win / 0.40) if use_pbrs else 0.0
+        pbrs_w = a.pbrs_coef * max(0.0, 1.0 - recent_win / 0.40) if use_pbrs_now else 0.0
         for t in range(T - 1, -1, -1):
             nonterm = 1.0 - b_done[t]
             next_v = last_val if t == T - 1 else b_val[t + 1]
@@ -642,8 +643,13 @@ def train(a):
                 ch_t = ep_ch[s0:s1]
                 adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
 
+                train_st_now = (not a.vl_st_ep0) or (_ep == 0)
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                    lg, vl, vl_state = run_net.train_both(bt, mb_trim)
+                    if train_st_now:
+                        lg, vl, vl_state = run_net.train_both(bt, mb_trim)
+                    else:
+                        lg, vl = run_net.train_pol(bt, mb_trim)
+                        vl_state = None
 
                 lp = F.log_softmax(lg.float(), dim=-1)
                 new_lp = lp.gather(1, at.unsqueeze(1)).squeeze(1)
@@ -655,8 +661,11 @@ def train(a):
 
                 # Unbiased BCE value loss on GAE returns (avoids right-censoring bias against long winning runs!)
                 vf_opt = F.binary_cross_entropy_with_logits(vl.float(), ret_t)
-                vf_st = F.binary_cross_entropy_with_logits(vl_state.float(), ret_t)
-                vf_loss = 0.5 * vf_opt + 0.5 * vf_st
+                if vl_state is not None:
+                    vf_st = F.binary_cross_entropy_with_logits(vl_state.float(), ret_t)
+                    vf_loss = 0.5 * vf_opt + 0.5 * vf_st
+                else:
+                    vf_loss = vf_opt
 
                 loss = pg_loss + a.vf_coef * vf_loss - ent_now * ent_loss
                 opt.zero_grad(set_to_none=True)
@@ -757,6 +766,7 @@ def main():
     ap.add_argument("--no-compile", action="store_true", help="disable static-bucket torch.compile on CUDA")
     ap.add_argument("--workers", type=int, default=-1, help="parallel CPU env/encoder workers (-1 = auto for predictor N>=64, 0 = single-process)")
     ap.add_argument("--groups", type=int, default=-1, help="async double-buffered rollout groups (-1 = auto 2 when workers>=2, 1 = synchronous)")
+    ap.add_argument("--vl-st-ep0", action=argparse.BooleanOptionalAction, default=True, help="compute auxiliary V_state pass on epoch 0 only (-33% train FLOPs)")
     ap.add_argument("--log-every", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--eval-runs", type=int, default=64)
