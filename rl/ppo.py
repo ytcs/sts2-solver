@@ -41,14 +41,21 @@ def _host_row_meta(obs_np):
     return e_r, l_r, dec_r
 
 
-def _host_shape_kwargs(obs_np, dev):
+def _bucket_el(E: int, L: int, bucket: bool) -> tuple[int, int]:
+    L = min(64, max(1, L))
+    if not bucket:
+        return E, L
+    return (8, 64) if (E > 4 or L > 32) else (4, 32)
+
+
+def _host_shape_kwargs(obs_np, dev, bucket: bool = False):
     """Compute E, dynamic pile L, and decision row indices on CPU to avoid GPU->CPU syncs."""
     occ = (obs_np[:, ENEMY_OFF:ENEMY_OFF + ENEMY_MAX * ENEMY_STRIDE:ENEMY_STRIDE] > 0.5).any(0)
     E = int(np.flatnonzero(occ)[-1]) + 1 if occ.any() else 1
     L = 1
     for po in PILE_OFFS:
         L = max(L, int((obs_np[:, po:po + 128:2] > 0).sum(1).max()))
-    L = min(64, max(1, L))
+    E, L = _bucket_el(E, L, bucket)
     rows_np = np.flatnonzero(obs_np[:, DEC_COL] > 0.5)
     if len(rows_np) == 0:
         return dict(E=E, L=L, has_dec=False)
@@ -253,6 +260,8 @@ def train(a):
     opt = torch.optim.AdamW(net_params, lr=a.lr, weight_decay=a.wd, eps=1e-5, fused=(DEV.type == "cuda"))
     amp = a.amp and DEV.type == "cuda"
     use_compile = a.compile and DEV.type == "cuda"
+    if use_compile:
+        torch._dynamo.config.recompile_limit = 32
     fwd_net = torch.compile(net, dynamic=True) if use_compile else net
 
     N, T = a.envs, a.horizon
@@ -417,7 +426,8 @@ def train(a):
                     b_price[t, s0:s1] = cur_price[s0:s1]
 
                 d_rows = np.flatnonzero(dec_r)
-                shp = dict(E=int(e_r.max()), L=min(64, max(1, int(l_r.max()))),
+                E_s, L_s = _bucket_el(int(e_r.max()), int(l_r.max()), use_compile)
+                shp = dict(E=E_s, L=L_s,
                            **(dict(has_dec=False) if len(d_rows) == 0 else dict(rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))))
                 with torch.no_grad():
                     g_obs_3d[t, s0:s1].copy_(torch.from_numpy(ob_g), non_blocking=True)
@@ -460,7 +470,7 @@ def train(a):
                 s0, s1 = g_i * ng, (g_i + 1) * ng
                 ob_g = obs_g[g_i]
                 ot = torch.from_numpy(ob_g).to(DEV, non_blocking=True)
-                shp = _host_shape_kwargs(ob_g, DEV)
+                shp = _host_shape_kwargs(ob_g, DEV, bucket=use_compile)
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
                     if is_eg:
                         gt = {k: torch.from_numpy(v[s0:s1]).to(DEV, non_blocking=True) for k, v in cur_goals.items()}
@@ -561,8 +571,7 @@ def train(a):
                 s1 = min(s0 + a.mb, B_tot)
                 ib = perm[s0:s1]
                 ibt = perm_t[s0:s1]
-                E_mb = int(e_row_max[ib].max())
-                L_mb = min(64, max(1, int(l_row_max[ib].max())))
+                E_mb, L_mb = _bucket_el(int(e_row_max[ib].max()), int(l_row_max[ib].max()), use_compile)
                 d_rows = np.flatnonzero(dec_row[ib])
                 shp = dict(E=E_mb, L=L_mb, has_dec=False) if len(d_rows) == 0 else dict(E=E_mb, L=L_mb, rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))
                 ot = g_obs[ibt]
