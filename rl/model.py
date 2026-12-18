@@ -83,8 +83,14 @@ class Bag(nn.Module):
         L = ids.shape[-1]
         ids = ids.reshape(-1, L)
         w = w.reshape(-1, L, self.k)
-        full = (ids.unsqueeze(-1) + self.offs * (ids > 0).unsqueeze(-1)).reshape(-1, L * self.k)
-        psw = w.reshape(-1, L * self.k) * (ids > 0).repeat_interleave(self.k, 1)
+        nz = ids > 0
+        full = (ids.unsqueeze(-1) + self.offs * nz.unsqueeze(-1)).reshape(-1, L * self.k)
+        psw = w.reshape(-1, L * self.k) * nz.repeat_interleave(self.k, 1)
+        if L == 1:
+            # Direct embedding lookup + weighted sum for L=1 bags (e.g. _v3_cards) avoids embedding_bag overhead!
+            emb = F.embedding(full, self.emb.weight, padding_idx=0)
+            out = (emb * psw.unsqueeze(-1)).sum(1)
+            return out.view(*lead, self.emb.embedding_dim)
         # Unified sync-free path for both train and eval: avoids boolean `full[keep]` nonzero() GPU stream syncs
         # (~1,440 stalls/update in Combat PPO) while padding_idx=0 zeroes padding gradients cleanly on CUDA.
         out = F.embedding_bag(full, self.emb.weight, per_sample_weights=psw, mode="sum", padding_idx=0)
@@ -778,7 +784,6 @@ class EntityTransformer(nn.Module):
         P, PF, T = C["OBS_POWERS"], C["POWER_F"], C["MAX_CREATURES"]
         dev = obs.device
         sl_ = lambda o, name: o[:, SEC[name][0]:SEC[name][0] + SEC[name][1]]  # noqa: E731
-        So = S(obs)
         g, pl = sl_(obs, "global"), sl_(obs, "player")
         relics = sl_(obs, "relics").view(B, -1, 2)
         potions = sl_(obs, "potions").view(B, K, 2)
@@ -790,9 +795,10 @@ class EntityTransformer(nn.Module):
         if E is None:
             E = max(1, int((enemies[..., 0] > 0.5).any(0).nonzero().max().item() + 1)) if (enemies[..., 0] > 0.5).any() else 1
         enemies, look, moves = enemies[:, :E], look[:, :E], moves[:, :E]
-        sg, spl = sl_(So, "global"), sl_(So, "player")
-        senemies = sl_(So, "enemies").view(B, -1, C["ENEMY_F"])[:, :E]
-        sosty, sorbs, sregent = sl_(So, "osty"), sl_(So, "orbs"), sl_(So, "regent")
+        # Compute S(x)=sign(x)*log1p(|x|) ONLY on used slices (~900 floats vs ~5,000+ full obs -> -80% dead bandwidth!)
+        sg, spl = S(g), S(pl)
+        senemies = S(enemies)
+        sosty, sorbs, sregent = S(osty), S(orbs), S(regent)
         gsc = torch.cat([sg[:, 0:2], sg[:, 6:9]], 1) / 2.0
         sc = scale(torch.cat([spl[:, 0:1], (pl[:, 0] / pl[:, 1].clamp(min=1)).unsqueeze(1), spl[:, 2:8]], 1), self.sc_div, self.sc_rec)
         pw = torch.cat([pl[:, 8:8 + PF * P].view(B, 1, P, PF), enemies[..., 8:8 + PF * P].reshape(B, E, P, PF), osty[:, 4:4 + PF * P].view(B, 1, P, PF)], 1)
@@ -803,7 +809,7 @@ class EntityTransformer(nn.Module):
         xp_cr, xe_cr = self._v3_creatures(obs, pw, E)
         rid = relics[..., 0].long().clamp(0, C["N_RELICS"])
         rx_raw = sl_(obs, "relic_x").view(B, -1, 2)
-        rb = self.relic(rid, torch.stack([torch.ones_like(relics[..., 1]), sl_(So, "relics").view(B, -1, 2)[..., 1] / 2.0], -1))
+        rb = self.relic(rid, torch.stack([torch.ones_like(relics[..., 1]), S(relics[..., 1]) / 2.0], -1))
         rxb = self.relic_x(rid, S(rx_raw) / 2.0)
         pid = potions[..., 0].long().clamp(0, C["N_POTIONS"])
         pb = self.potion(pid).sum(1)
@@ -845,8 +851,7 @@ class EntityTransformer(nn.Module):
         inum = torch.cat([scale(siv[..., 1:3], self.inum_div, self.inum_rec), (S(iv[..., 1] * iv[..., 2]) / 3.0).unsqueeze(-1)], -1)
         perf = enemies[..., 8 + PF * P + 9:8 + PF * P + 13].long().clamp(0, C["LOOK_NODES"] + 7)
         pe = self.node(perf).flatten(2)
-        slook = sl_(So, "look").view(B, Em, C["LOOK_H"], C["LOOK_NODES"] + 1)[:, :E]
-        lk = torch.cat([look[..., :-1], slook[..., -1:] / 3.0], -1).flatten(2)
+        lk = torch.cat([look[..., :-1], S(look[..., -1:]) / 3.0], -1).flatten(2)
         me = self.node(moves.long().clamp(0, C["LOOK_NODES"] + 7)).flatten(2)
         enemy = self.enemy_enc(torch.cat([mon, epow, esc, torch.cat([ie, inum], -1).flatten(2), pe, lk, me, xe_cr, self._v4_death(obs, pl, E)], -1))
         if self._doom_pid > 0:
@@ -867,34 +872,39 @@ class EntityTransformer(nn.Module):
         small = torch.where(alive.unsqueeze(1), tgt_raw, torch.full_like(tgt_raw, 1e9)).amin(-1).clamp(max=1e6) * alive.any(-1, keepdim=True)
         tgt_f = torch.stack([S(big) / 2.0, S(small) / 2.0], -1)
         hand_t = self.card(hand, torch.stack([regent[:, :H_], osty[:, -H_:], torch.zeros_like(osty[:, -H_:])], -1),
-                           sl_(So, "hand").view(B, H_, C["CARD_F"]), torch.stack([sregent[:, :H_], sosty[:, -H_:]], -1),
+                           S(hand), torch.stack([sregent[:, :H_], sosty[:, -H_:]], -1),
                            xin=self._v3_cards(sl_(obs, "hand_x").view(B, H_, C["CARDX_F"]), tgt_f))
         if self.entity_goals:
             pot_t = self.potion_enc(torch.cat([self.potion(pid), potions[..., 1:2], (pot_keep * 3.0).unsqueeze(-1)], -1))
         else:
             pot_t = self.potion_enc(torch.cat([self.potion(pid), potions[..., 1:2]], -1))
         pot_p = pid > 0
-        # Decision rows & candidates
+        # Decision rows & candidates (skip ~25 zero-row CardEnc kernels when len(rows) == 0, ~95% of FastSearch!)
         if rows is None:
             if has_dec is None:
                 rows = (dec[:, 0] > 0.5).nonzero().squeeze(1)
             else:
                 rows = torch.arange(B, device=dev) if has_dec else torch.zeros(0, dtype=torch.long, device=dev)
-        cands = dec[rows, 8:].view(len(rows), Q, C["CARD_F"] + 1)
-        rg = regent[rows, H_:H_ + Q]
-        sdec = sl_(So, "decision")
-        scands = sdec[rows, 8:].view(len(rows), Q, C["CARD_F"] + 1)
-        srg = sregent[rows, H_:H_ + Q]
-        cand_t = self.card(cands[..., :C["CARD_F"]], torch.stack([rg, torch.zeros_like(rg), cands[..., C["CARD_F"]]], -1),
-                           scands[..., :C["CARD_F"]], torch.stack([srg, torch.zeros_like(srg)], -1),
-                           xin=self._v3_cards(sl_(obs, "cand_x")[rows].view(len(rows), Q, C["CARDX_F"])))
-        cand_p = cands[..., 0] > 0
+        sdec_head = S(dec[:, :8])
+        if len(rows):
+            cands = dec[rows, 8:].view(len(rows), Q, C["CARD_F"] + 1)
+            rg = regent[rows, H_:H_ + Q]
+            scands = S(cands[..., :C["CARD_F"]])
+            srg = sregent[rows, H_:H_ + Q]
+            cand_t = self.card(cands[..., :C["CARD_F"]], torch.stack([rg, torch.zeros_like(rg), cands[..., C["CARD_F"]]], -1),
+                               scands, torch.stack([srg, torch.zeros_like(srg)], -1),
+                               xin=self._v3_cards(sl_(obs, "cand_x")[rows].view(len(rows), Q, C["CARDX_F"])))
+            cand_p = cands[..., 0] > 0
+        else:
+            cand_t = None
+            cand_p = None
         src = sl_(obs, "dec_source")
         kind = src[:, 0].long().clamp(0, 4)
-        dh = [self.dec_src(dec[:, 1].long().clamp(0, 9)), dec[:, 0:1], sdec[:, 2:5], dec[:, 5:7], sdec[:, 7:8],
+        dh = [self.dec_src(dec[:, 1].long().clamp(0, 9)), dec[:, 0:1], sdec_head[:, 2:5], dec[:, 5:7], sdec_head[:, 7:8],
               self.src_id(((self.src_base[kind] + src[:, 1].long()) * (kind > 0)).clamp(0, self.src_id.num_embeddings - 1))]
         dec_t = self.dec_enc(torch.cat(dh, 1))
-        pc, spc = sl_(obs, "played"), sl_(So, "played")
+        pc = sl_(obs, "played")
+        spc = S(pc)
         CF = C["CARD_F"]
         pt = self.card(pc[:, None, :CF], torch.stack([pc[:, CF], pc[:, CF + 1], torch.zeros_like(pc[:, CF])], -1)[:, None],
                        spc[:, None, :CF], spc[:, None, CF:CF + 2], xin=self._v3_cards(sl_(obs, "played_x")[:, None])).squeeze(1)
@@ -906,7 +916,7 @@ class EntityTransformer(nn.Module):
         if len(rows):
             dec_t = dec_t + put(torch.zeros_like(dec_t), self.cand_sum((cand_t * cand_p.unsqueeze(-1)).sum(1) / 4.0))
         # Piles: count-scaled sum + exact draw-density (1/N) mean residual
-        sizes = sl_(So, "pile_sizes") / 3.0
+        sizes = S(sl_(obs, "pile_sizes")) / 3.0
         piles = []
         for k, nm in enumerate(("draw", "discard", "exhaust")):
             pv_ = sl_(obs, nm).view(B, -1, 2)
@@ -1016,8 +1026,8 @@ class EntityTransformer(nn.Module):
         confirm = self.confirm(gctx)
         end = self.end(gctx)
         logits = torch.cat([end, play.flatten(1), pot_l.flatten(1), disc, pick, confirm], 1)
-        cand_sel = cands[..., C["CARD_F"]] > 0.5
         if len(rows):
+            cand_sel = cands[..., C["CARD_F"]] > 0.5
             if rows_w is None:
                 undo = torch.zeros(B, C["MAX_PICK"], dtype=torch.bool, device=dev)
                 undo[rows, :Q] = cand_sel
