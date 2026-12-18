@@ -644,7 +644,14 @@ def cmd_train(a):
             wt = w_g[ib]
             with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
                 lg, _ = net(batch)
-            ce = F.cross_entropy(lg.float(), y, label_smoothing=a.smooth, reduction="none")
+            lp = F.log_softmax(lg.float(), dim=-1)
+            nll = -lp.gather(1, y.unsqueeze(1)).squeeze(1)
+            if a.smooth > 0.0:
+                m_f = batch["opt_mask"].float()
+                uni = -(lp.clamp(min=-30.0) * m_f).sum(1) / m_f.sum(1).clamp(min=1.0)
+                ce = (1.0 - a.smooth) * nll + a.smooth * uni
+            else:
+                ce = nll
             loss = (ce * wt).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
