@@ -21,7 +21,7 @@ import numpy as np
 
 
 def _worker_loop(conn, wid: int, n_local: int, seed: int, character: str | None,
-                 progress_mode: str, is_eg: bool):
+                 progress_mode: str, is_eg: bool, single_boss: bool = False):
     root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
     if root not in sys.path:
         sys.path.insert(0, root)
@@ -60,7 +60,7 @@ def _worker_loop(conn, wid: int, n_local: int, seed: int, character: str | None,
             return prog_w * ps
         return r
 
-    envs = [MacroRunEnv(seed=_next_seed(), character=character) for _ in range(n_local)]
+    envs = [MacroRunEnv(seed=_next_seed(), character=character, single_boss=single_boss) for _ in range(n_local)]
     env_t = np.zeros(n_local, np.int32)
     pending_combat = np.zeros(n_local, np.bool_)
     T = 0
@@ -203,7 +203,7 @@ class ParallelMacroPool:
     """Manages `W` forked/spawned CPU worker processes for Macro PPO rollouts."""
 
     def __init__(self, n_envs: int, n_workers: int, seed: int, character: str | None,
-                 progress_mode: str, is_eg: bool):
+                 progress_mode: str, is_eg: bool, single_boss: bool = False):
         assert n_workers >= 1 and n_envs >= n_workers
         self.n_envs = n_envs
         self.n_workers = n_workers
@@ -218,7 +218,7 @@ class ParallelMacroPool:
             parent_c, child_c = ctx.Pipe()
             p = ctx.Process(
                 target=_worker_loop,
-                args=(child_c, w, self.counts[w], seed, character, progress_mode, is_eg),
+                args=(child_c, w, self.counts[w], seed, character, progress_mode, is_eg, bool(single_boss)),
                 daemon=True,
             )
             p.start()

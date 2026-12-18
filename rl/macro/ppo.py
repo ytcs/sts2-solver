@@ -38,11 +38,11 @@ def _stack_batches(batches: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray
 
 @torch.no_grad()
 def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 7777, character: str | None = None,
-                  use_shadow: bool = False, dev=DEV):
+                  use_shadow: bool = False, dev=DEV, single_boss: bool = False):
     """Run `n_runs` complete A10 runs greedily and report true win rate, act reached, and floors."""
     was_train = macro_net.training
     macro_net.eval()
-    vec = VecMacroEnv(n_runs, backend, seed=seed, character=character)
+    vec = VecMacroEnv(n_runs, backend, seed=seed, character=character, single_boss=single_boss)
     shadow_fn = (lambda c_envs: shadow_goals(macro_net, c_envs, dev=dev)) if use_shadow else None
     done_mask = np.zeros(n_runs, bool)
     wins, acts, floors, chars = [], [], [], []
@@ -197,10 +197,10 @@ def train(a):
         n_workers = 0
     elif a.pbrs_coef > 0.0 and n_workers == 0:
         n_workers = 1
-    mp_pool = ParallelMacroPool(N, n_workers, seed=a.seed, character=a.character, progress_mode=a.progress_mode, is_eg=backend.is_eg) if n_workers > 0 else None
-    vec = VecMacroEnv(N, backend, seed=a.seed, character=a.character) if mp_pool is None else None
+    mp_pool = ParallelMacroPool(N, n_workers, seed=a.seed, character=a.character, progress_mode=a.progress_mode, is_eg=backend.is_eg, single_boss=a.single_boss) if n_workers > 0 else None
+    vec = VecMacroEnv(N, backend, seed=a.seed, character=a.character, single_boss=a.single_boss) if mp_pool is None else None
     n_params = sum(p.numel() for p in net_params)
-    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params), dev={DEV}, amp={amp}, compile={run_net.enabled}, workers={n_workers}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}", flush=True)
+    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params), dev={DEV}, amp={amp}, compile={run_net.enabled}, workers={n_workers}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}, single_boss={a.single_boss}", flush=True)
 
     total_steps = 0
     ep_wins, ep_floors = [], []
@@ -626,7 +626,7 @@ def train(a):
 
         if a.eval_every > 0 and (upd % a.eval_every == 0 or upd == a.updates):
             ev_net = ema_net if ema_net is not None else net
-            ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV)
+            ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss)
             bc = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
             print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
                   f"a2={ev['a2_clear']:.2f} a3b1={ev['a3b1_clear']:.2f} deck={ev['deck']:.1f}(b{ev['basics']:.1f}/u{ev['upgs']:.1f}) "
@@ -680,7 +680,8 @@ def main():
     ap.add_argument("--progress-coef", type=float, default=0.40, help="cold-start floor/act progress weight (anneals to 0 as win_rate rises)")
     ap.add_argument("--progress-mode", choices=["linear", "convex"], default="convex", help="convex rewards Act 2/3 Boss kills heavily instead of cowardly Act 1/2 floor-farming")
     ap.add_argument("--progress-zero-win", type=float, default=0.25, help="win rate at which progress_coef reaches 0.0 (pure P(win) thereafter)")
-    ap.add_argument("--pbrs-coef", type=float, default=0.0, help="zero-bias Ng et al. (1999) PBRS weight on deterministic Act 2/3 Boss deck potential Phi(s)")
+    ap.add_argument("--pbrs-coef", type=float, default=0.0, help="annealed permanent deck-power shaping weight (zero HP/gold bias, zero death penalty)")
+    ap.add_argument("--single-boss", action="store_true", help="Option B curriculum bridge: win on Act 3 Boss #1 before flipping to full A10 double-boss")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--no-compile", action="store_true", help="disable static-bucket torch.compile on CUDA")
     ap.add_argument("--workers", type=int, default=-1, help="parallel CPU env/encoder workers (-1 = auto 4 for predictor N>=64, 0 = single-process)")

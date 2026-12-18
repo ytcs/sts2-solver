@@ -67,7 +67,7 @@ PERIODS = np.array([p for _, p in SETUP_RELICS], np.int32)
 DEF_TGT = np.where(PERIODS > 1, PERIODS - 1, 0).astype(np.float32)
 
 
-def make_scenario(e: MacroRunEnv, enc: str, hp: int | None = None) -> dict:
+def make_scenario(e: MacroRunEnv, enc: str, hp: int | None = None, act: int | None = None, total_floor: int | None = None) -> dict:
     rels = []
     for r in e.relics:
         if r == "WUPPY" and e.wuppy_max_hp > 0:
@@ -77,13 +77,15 @@ def make_scenario(e: MacroRunEnv, enc: str, hp: int | None = None) -> dict:
             rels.append({"id": r, "props": {pname: bool(e.relic_props[r]) if is_b else int(e.relic_props[r])}})
         else:
             rels.append(r)
+    act_v = int(e.act if act is None else act)
+    fl_v = int(e.floor if total_floor is None else total_floor)
     return {
         "name": "la", "ascension": 10, "encounter": enc, "character": e.character,
         "hp": max(1, int(e.hp if hp is None else hp)), "max_hp": int(e.max_hp),
         "max_energy": int(e.max_energy), "base_orb_slots": int(e.base_orb_slots),
         "max_potion_slots": int(e.max_potion_slots), "gold": int(e.gold),
-        "seed": "la-0", "total_floor": int(e.floor), "act": int(e.act),
-        "deck": [c.to_scenario() for c in e.deck[:80]],
+        "seed": "la-0", "total_floor": fl_v, "act": act_v,
+        "deck": [c.to_scenario() for c in e.deck[:56]],
         "relics": rels[:40],
         "potions": [{"id": p, "slot": i} for i, p in enumerate(e.potions)],
     }
@@ -124,32 +126,21 @@ def room_goals(c_envs: list[MacroRunEnv]) -> dict[str, np.ndarray]:
 
 
 class LookaheadMacro:
-    """Zero-leak batched multi-encounter combat-value lookahead macro policy."""
+    """Zero-leak batched multi-encounter combat-value lookahead macro policy (Option A warm-start)."""
 
-    def __init__(self, combat_net, dev=DEV, shuffles: int = 8, batch: int = 512):
+    def __init__(self, combat_net, dev=DEV, shuffles: int = 1, batch: int = 1024):
         self.cnet = combat_net.to(dev).eval()
         self.dev = dev
         self.shuffles = shuffles
         self.batch = batch
+        self.pred = PredictorBackend(self.cnet, device=dev, shuffles=shuffles, batch=batch, compile_net=False)
 
     @torch.no_grad()
     def eval_scenarios(self, scens: list[dict], shuffles: int | None = None) -> tuple[np.ndarray, np.ndarray]:
         sh = self.shuffles if shuffles is None else shuffles
-        starts = sts2.FightStarts(scens)
-        obs_np = np.concatenate([starts.observe(101 + s * 997)[0].copy() for s in range(sh)], axis=0)
-        probs_list = []
-        use_amp = (self.dev.type == "cuda")
-        for b in range(0, len(obs_np), self.batch):
-            ob = torch.from_numpy(obs_np[b:b + self.batch]).to(self.dev, non_blocking=True)
-            with torch.autocast(self.dev.type, dtype=torch.bfloat16, enabled=use_amp):
-                ol = self.cnet.heads_out(ob, E=8, L=64, has_dec=False)
-                if isinstance(ol, tuple):
-                    ol = ol[0]
-            probs_list.append(torch.softmax(ol.float(), dim=1).cpu().numpy())
-        probs = np.concatenate(probs_list, axis=0)
-        n = len(scens)
-        p_win = (1.0 - probs[:, 0]).reshape(sh, n).mean(axis=0)
-        e_hp = (probs * CENTERS[None, :]).sum(axis=1).reshape(sh, n).mean(axis=0)
+        P, _, _, _ = self.pred.predict_raw(scens, sub_goals=None, fixed_seed=101, shuffles_override=sh)
+        p_win = 1.0 - P[:, 0]
+        e_hp = (P * CENTERS[None, :]).sum(axis=1)
         return p_win, e_hp
 
     def score_states(self, envs: list[MacroRunEnv]) -> np.ndarray:
@@ -166,12 +157,14 @@ class LookaheadMacro:
             hall = ACT_HALLWAYS[e.act_name][0]
             # Strict zero-leak: never peek unseen Act 3 Boss #2 while boss_phase == 0
             next_b = NEXT_ACT_BOSS[e.act_name]
+            next_act = min(2, e.act + 1)
+            next_fl = 33 if next_act == 1 else 50
             hp_ref = max(1, int(round(0.85 * e.max_hp)))
             # 4 fixed-HP permanent deck-power probes (independent of temporary HP!)
             scens.append(make_scenario(e, boss, hp=hp_ref))
             scens.append(make_scenario(e, elite, hp=hp_ref))
             scens.append(make_scenario(e, hall, hp=hp_ref))
-            scens.append(make_scenario(e, next_b, hp=hp_ref))
+            scens.append(make_scenario(e, next_b, hp=hp_ref, act=next_act, total_floor=next_fl))
             # 1 immediate survival probe at actual current HP
             floors_to_boss = max(1, e.map["rows"] - 1 - e.row)
             imm_enc = boss if floors_to_boss <= 3 else elite
@@ -350,7 +343,10 @@ def main():
     ap.add_argument("--backend", choices=["real", "predictor"], default="real")
     ap.add_argument("--runs-per-char", type=int, default=10)
     ap.add_argument("--seed", type=int, default=60000)
-    ap.add_argument("--shuffles", type=int, default=8)
+    ap.add_argument("--shuffles", type=int, default=1)
+    ap.add_argument("--single-boss", action="store_true", help="win on Act 3 Boss #1")
+    ap.add_argument("--min-floor", type=int, default=0, help="only save BC trajectories reaching at least this floor (or winning)")
+    ap.add_argument("--wins-only", action="store_true", help="only save BC trajectories from winning runs")
     ap.add_argument("--use-search", action="store_true")
     ap.add_argument("--M", type=int, default=3)
     ap.add_argument("--K", type=int, default=8)
@@ -375,10 +371,11 @@ def main():
         )
 
     rng = np.random.default_rng(a.seed)
-    envs = [MacroRunEnv(seed=a.seed + ci * 10000 + ri, character=ch) for ci, ch in enumerate(CHARACTERS) for ri in range(a.runs_per_char)]
+    envs = [MacroRunEnv(seed=a.seed + ci * 10000 + ri, character=ch, single_boss=a.single_boss) for ci, ch in enumerate(CHARACTERS) for ri in range(a.runs_per_char)]
     n = len(envs)
     done = np.zeros(n, bool)
     deaths = Counter()
+    heals = smiths = shop_rems = card_takes = card_skips = 0
     bc_obs_list: list[dict[str, np.ndarray]] = []
     bc_act_list: list[np.ndarray] = []
     bc_env_idx: list[np.ndarray] = []
@@ -406,7 +403,22 @@ def main():
                 # Safety fuse against any multi-step screen ping-pong
                 if _inner >= 20 and envs[i].options and envs[i].options[0].kind == "SKIP":
                     act_i = 0
-                envs[i].step(act_i)
+                e_i = envs[i]
+                if 0 <= act_i < len(e_i.options):
+                    ok = e_i.options[act_i].kind
+                    if e_i.screen == "REST":
+                        if ok == "HEAL":
+                            heals += 1
+                        elif ok == "UPGRADE":
+                            smiths += 1
+                    elif e_i.screen == "SHOP" and ok == "REMOVE":
+                        shop_rems += 1
+                    elif e_i.screen == "CARD_REWARD":
+                        if ok == "CARD":
+                            card_takes += 1
+                        elif ok == "SKIP":
+                            card_skips += 1
+                e_i.step(act_i)
                 if envs[i].done:
                     done[i] = True
                     if not envs[i].won:
@@ -429,8 +441,11 @@ def main():
 
     dt = time.time() - t0
     tot_w = sum(int(e.won) for e in envs)
-    print(f"=== LOOKAHEAD MACRO ({a.backend}, search={a.use_search}, n={n}, {dt:.1f}s) ===", flush=True)
-    print(f"  OVERALL WIN: {tot_w}/{n} ({100*tot_w/n:.2f}%) | mean_floor={np.mean([e.floor for e in envs]):.1f} | mean_act={np.mean([e.act+int(e.won) for e in envs]):.2f}", flush=True)
+    a2_c = np.mean([1.0 if (e.won or e.act >= 2) else 0.0 for e in envs])
+    a3b1_c = np.mean([1.0 if (e.won or (e.act >= 2 and e.boss_phase >= 1)) else 0.0 for e in envs])
+    b_mean = np.mean([sum(1 for c in e.deck if c.cid.startswith(("STRIKE_", "DEFEND_"))) for e in envs])
+    print(f"=== LOOKAHEAD MACRO ({a.backend}, search={a.use_search}, single_boss={a.single_boss}, n={n}, {dt:.1f}s) ===", flush=True)
+    print(f"  OVERALL WIN: {tot_w}/{n} ({100*tot_w/n:.2f}%) | a2={a2_c:.2f} a3b1={a3b1_c:.2f} | floor={np.mean([e.floor for e in envs]):.1f} | act={np.mean([e.act+int(e.won) for e in envs]):.2f} | deck={np.mean([len(e.deck) for e in envs]):.1f}(b{b_mean:.1f}) h/s={heals}/{smiths} rem={shop_rems} sk={card_skips}/{card_takes+card_skips}", flush=True)
     for ch in CHARACTERS:
         es = [e for e in envs if e.character == ch]
         w = sum(int(e.won) for e in es)
@@ -470,6 +485,11 @@ def main():
         out_npz["won"] = run_won[env_i]
         out_npz["floor"] = run_fl[env_i]
         out_npz["act_end"] = run_act[env_i]
+        if a.wins_only or a.min_floor > 0:
+            keep = (out_npz["won"] > 0.5) if a.wins_only else ((out_npz["won"] > 0.5) | (out_npz["floor"] >= a.min_floor))
+            if keep.any():
+                out_npz = {k: v[keep] for k, v in out_npz.items()}
+            print(f"  Filtered BC decisions: {int(keep.sum()):,}/{len(keep):,} (wins_only={a.wins_only}, min_floor={a.min_floor})", flush=True)
         np.savez_compressed(a.collect_bc, **out_npz)
         print(f"  Saved {len(out_npz['action']):,} BC decisions -> {a.collect_bc}", flush=True)
 

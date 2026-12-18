@@ -435,9 +435,10 @@ class RelicGrabBag:
 class MacroRunEnv:
     """Single full-run A10 macro environment (Act 0 -> Act 1 -> Act 2 double boss)."""
 
-    def __init__(self, seed: int = 0, character: str | None = None):
+    def __init__(self, seed: int = 0, character: str | None = None, single_boss: bool = False):
         self.rng = random.Random(seed)
         self.fixed_char = character
+        self.single_boss = bool(single_boss)
         self.reset(seed)
 
     def reset(self, seed: int | None = None, character: str | None = None):
@@ -1982,6 +1983,11 @@ class MacroRunEnv:
 
         # ---- Encounter Rewards (exact A10 rules!) ----
         if kind == "boss":
+            if self.act == 2 and (self.boss_phase == 1 or self.single_boss):
+                self.done = True
+                self.won = True
+                self.stage = "done"
+                return
             if self.act == 2 and self.boss_phase == 0:
                 # A10 Double Boss: Boss #1 pays FULL boss rewards (75g + potion roll + 3-Rare card reward) before Boss #2!
                 self._gain_gold(75)
@@ -1991,11 +1997,6 @@ class MacroRunEnv:
                 self.post_combat_queue.append(("CARD_REWARD", "boss"))
                 self.boss_phase = 1
                 self._drain_queue_or_map()
-                return
-            if self.act == 2 and self.boss_phase == 1:
-                self.done = True
-                self.won = True
-                self.stage = "done"
                 return
             # Act 0 or Act 1 Boss cleared!
             self._gain_gold(75)
@@ -2688,13 +2689,14 @@ class RealCombatBackend:
 class VecMacroEnv:
     """Vectorized manager for N parallel MacroRunEnvs with batched combat resolution & auto-reset."""
 
-    def __init__(self, n_envs: int, backend, seed: int = 0, character: str | None = None):
+    def __init__(self, n_envs: int, backend, seed: int = 0, character: str | None = None, single_boss: bool = False):
         self.n = n_envs
         self.backend = backend
         self.rng = np.random.default_rng(seed)
         self.character = character
+        self.single_boss = bool(single_boss)
         self.ep_ctr = 0
-        self.envs = [MacroRunEnv(seed=self._next_seed(), character=character) for _ in range(n_envs)]
+        self.envs = [MacroRunEnv(seed=self._next_seed(), character=character, single_boss=self.single_boss) for _ in range(n_envs)]
         self._resolve_combats()
 
     def _next_seed(self) -> int:
