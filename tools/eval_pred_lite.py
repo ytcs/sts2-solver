@@ -140,13 +140,13 @@ def _causal_xray(be: PredLiteBackend, ref_scens: list[dict]):
 
     _add("+2 Common Attacks", _add_cards({
         "IRONCLAD": ["ANGER", "POMMEL_STRIKE"], "SILENT": ["DAGGER_THROW", "SLICE"],
-        "DEFECT": ["BALL_LIGHTNING", "BEAM_CELL"], "REGENT": ["SLASH", "SUN_STRIKE"],
-        "NECROBINDER": ["BONE_SHARD", "SOUL_STRIKE"], "FOOL": ["STRIKE_FOOL", "STRIKE_FOOL"],
+        "DEFECT": ["BALL_LIGHTNING", "BEAM_CELL"], "REGENT": ["FALLING_STAR", "SOLAR_STRIKE"],
+        "NECROBINDER": ["BODYGUARD", "UNLEASH"], "FOOL": ["STRIKE_FOOL", "STRIKE_FOOL"],
     }))
     _add("+2 Scaling Powers", _add_cards({
         "IRONCLAD": ["INFLAME", "FEEL_NO_PAIN"], "SILENT": ["FOOTWORK", "WELL_LAID_PLANS"],
-        "DEFECT": ["DEFRAGMENT", "LOOP"], "REGENT": ["ROYAL_DECREE", "CROWN_OF_STARS"],
-        "NECROBINDER": ["DEMESNE", "SOUL_STORM"], "FOOL": ["INFLAME", "FOOTWORK"],
+        "DEFECT": ["DEFRAGMENT", "LOOP"], "REGENT": ["INFLAME", "FOOTWORK"],
+        "NECROBINDER": ["INFLAME", "FOOTWORK"], "FOOL": ["INFLAME", "FOOTWORK"],
     }))
     _add("+2 Relics", lambda b: dict(b, relics=list(b.get("relics", [])) + ["VAJRA", "ODDLY_SMOOTH_STONE"]))
     _add("+1 Str Potion", lambda b: dict(b, potions=(list(b.get("potions", [])) + ["STRENGTH_POTION"])[:4]))
