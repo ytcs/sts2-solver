@@ -60,7 +60,7 @@ def _deck_stats(scens: list[dict]) -> dict[str, float]:
                 nu += 1
             if cid.startswith(("STRIKE_", "DEFEND_")):
                 nb += 1
-            ct = CARD_META.get(cid, {}).get("type", "")
+            ct = str(CARD_META.get(cid, {}).get("type", "")).upper()
             if ct == "ATTACK":
                 na += 1
             elif ct == "SKILL":
