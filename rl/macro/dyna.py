@@ -132,15 +132,17 @@ def eval_all_chars(macro_net, combat_net, runs_per_char: int = 20, seed: int = 5
                    use_shadow: bool = True, use_search: bool = False, M: int = 3, K: int = 8,
                    cover: bool = False, exact_turn: bool = False, record: bool = False,
                    macro_lookahead: float = 0.0, adaptive_search: bool = False, deep_K: int = 32, futures: int = 0,
-                   roll_net=None, conf_skip: float = 1.0, pred_net=None, record_exit: bool = False, sh: bool = False):
+                   roll_net=None, conf_skip: float = 1.0, pred_net=None, record_exit: bool = False, sh: bool = False,
+                   character: str | None = None):
     backend = RealCombatBackend(
         combat_net, device=DEV, use_search=use_search, M=M, K=K, cover=cover, exact_turn=exact_turn,
         record=record, adaptive_search=adaptive_search, deep_K=deep_K, futures=futures,
         roll_net=roll_net, conf_skip=conf_skip, pred_net=pred_net, record_exit=record_exit, sh=sh,
     )
     rng = np.random.default_rng(seed)
+    chars_eval = [character] if character else list(CHARACTERS)
     envs: list[MacroRunEnv] = []
-    for ci, ch in enumerate(CHARACTERS):
+    for ci, ch in enumerate(chars_eval):
         for ri in range(runs_per_char):
             envs.append(MacroRunEnv(seed=seed + ci * 10000 + ri, character=ch))
     n = len(envs)
@@ -188,7 +190,7 @@ def eval_all_chars(macro_net, combat_net, runs_per_char: int = 20, seed: int = 5
 
     dt = time.time() - t0
     by_char = {}
-    for ch in CHARACTERS:
+    for ch in chars_eval:
         ce = [e for e in envs if e.character == ch]
         w = float(np.mean([1.0 if e.won else 0.0 for e in ce]))
         act = float(np.mean([e.act for e in ce]))
@@ -208,6 +210,7 @@ def main():
     ap.add_argument("--macro-ckpt", required=True)
     ap.add_argument("--combat-ckpt", required=True)
     ap.add_argument("--runs-per-char", type=int, default=20)
+    ap.add_argument("--character", default=None, help="optional single character filter (e.g. DEFECT)")
     ap.add_argument("--seed", type=int, default=50000)
     ap.add_argument("--use-shadow", action="store_true")
     ap.add_argument("--use-search", action="store_true")
@@ -237,6 +240,7 @@ def main():
         cover=a.cover, exact_turn=a.exact_turn, record=bool(a.save_combats),
         macro_lookahead=a.macro_lookahead, adaptive_search=a.adaptive_search, deep_K=a.deep_K, futures=a.futures,
         roll_net=rnet, conf_skip=a.conf_skip, pred_net=pnet, record_exit=bool(a.save_exit), sh=a.sh,
+        character=a.character,
     )
     print(f"=== REAL A10 FULL-RUN BENCHMARK (n={res['n']} = {a.runs_per_char}/char, {res['dt']:.1f}s, "
           f"shadow={a.use_shadow}, search={a.use_search}) ===", flush=True)
