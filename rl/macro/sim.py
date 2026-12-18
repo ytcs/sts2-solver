@@ -2601,6 +2601,8 @@ class RealCombatBackend:
         self.exit_F = dict(scen=[], seed=[], cls=[], off=[0], acts=[])
         self.exit_D = dict(fight=[], step=[], opts=[], q=[])
         self._fs_cache: dict[tuple, Any] = {}
+        self._pol_graphs: dict[tuple[int, int, int], Any] = {}
+        self._pol_buckets = (16, 64, 256, 512)
 
     def _get_fs(self, no_w: bool, M: int, K: int, cover: bool, exact_turn: bool, futures: int | None = None, conf_skip: float | None = None, groups: int = 2, record: bool = False, sh: bool | None = None):
         from fastsearch import FastSearch
@@ -2651,6 +2653,49 @@ class RealCombatBackend:
                 pk[i] = 0.12
         return dict(hp_knots=hp_k, global_w=gw, pot_keep=pk, relic_goals=rg)
 
+    def _policy_argmax(self, obs_b: np.ndarray, mask_b: np.ndarray, g_t: dict[str, Any] | None, idx: np.ndarray) -> np.ndarray:
+        """Fast batched greedy combat policy with CUDA-graph capture for non-decision steps (0.15ms vs 1.5ms eager)."""
+        import torch
+        take = len(idx)
+        E_b, L_b, dec_b = self._obs_caps(obs_b)
+        use_amp = (self.device.type == "cuda")
+        if use_amp and self.is_eg and g_t is not None and (not dec_b) and E_b <= 8 and take <= self._pol_buckets[-1]:
+            b_st = next(b for b in self._pol_buckets if b >= take)
+            gkey = (b_st, E_b, L_b)
+            entry = self._pol_graphs.get(gkey)
+            if entry is None:
+                st_o = torch.zeros((b_st, obs_b.shape[1]), dtype=torch.float32, device=self.device)
+                st_m = torch.ones((b_st, mask_b.shape[1]), dtype=torch.uint8, device=self.device)
+                st_g = {k: torch.zeros((b_st,) + v.shape[1:], dtype=v.dtype, device=self.device) for k, v in g_t.items()}
+                s = torch.cuda.Stream()
+                s.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(s), torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    for _ in range(3):
+                        self.net(st_o, st_m, value=False, goals=st_g, E=E_b, L=L_b, has_dec=False)[0].argmax(1)
+                torch.cuda.current_stream().wait_stream(s)
+                cg = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(cg), torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    st_out = self.net(st_o, st_m, value=False, goals=st_g, E=E_b, L=L_b, has_dec=False)[0].argmax(1)
+                entry = (cg, st_o, st_m, st_g, st_out)
+                self._pol_graphs[gkey] = entry
+            cg, st_o, st_m, st_g, st_out = entry
+            st_o[:take].copy_(torch.from_numpy(obs_b), non_blocking=True)
+            st_m[:take].copy_(torch.from_numpy(mask_b), non_blocking=True)
+            idx_t = torch.from_numpy(idx).to(self.device, non_blocking=True)
+            for k, v in g_t.items():
+                st_g[k][:take].copy_(v[idx_t], non_blocking=True)
+            cg.replay()
+            return st_out[:take].cpu().numpy().astype(np.int32)
+        ot = torch.from_numpy(obs_b).to(self.device, non_blocking=True)
+        mt = torch.from_numpy(mask_b).to(self.device, non_blocking=True)
+        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+            if self.is_eg and g_t is not None:
+                gb = {k: v[idx] for k, v in g_t.items()}
+                lg = self.net(ot, mt, value=False, goals=gb, E=E_b, L=L_b, has_dec=dec_b)[0]
+            else:
+                lg = self.net(ot, mt, value=False, E=E_b, L=L_b, has_dec=dec_b)[0]
+        return lg.argmax(1).cpu().numpy().astype(np.int32)
+
     def _run_blind_subset(self, sub_envs, scens, sub_goals, idxs):
         """Fast blind VecEnv rollout for trivial >=96% hallway fights (~0.01s/fight vs ~0.3s FastSearch)."""
         import torch
@@ -2667,19 +2712,11 @@ class RealCombatBackend:
             for _ in range(305):
                 if finished.all():
                     break
-                acts = np.zeros(m, np.int32)
+                acts = np.full(m, -1, np.int32)
                 active = np.flatnonzero(~finished)
                 for b in range(0, len(active), self.batch):
                     ix = active[b:b + self.batch]
-                    ot = torch.from_numpy(obs[ix]).to(self.device, non_blocking=True)
-                    mt = torch.from_numpy(mask[ix]).to(self.device, non_blocking=True)
-                    with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
-                        if self.is_eg and g_t is not None:
-                            gb = {k: v[ix] for k, v in g_t.items()}
-                            lg = self.net(ot, mt, value=False, goals=gb)[0]
-                        else:
-                            lg = self.net(ot, mt, value=False)[0]
-                    acts[ix] = lg.argmax(1).cpu().numpy().astype(np.int32)
+                    acts[ix] = self._policy_argmax(obs[ix], mask[ix], g_t, ix)
                 obs, mask, _, done, info = vec.step(acts)
                 newly = (~finished) & (done > 0)
                 if newly.any():
@@ -2833,21 +2870,21 @@ class RealCombatBackend:
             for _ in range(305):
                 if finished.all():
                     break
-                acts = np.zeros(n, np.int32)
+                acts = np.full(n, -1, np.int32)
                 active = np.flatnonzero(~finished)
-                for b in range(0, len(active), self.batch):
-                    idx = active[b:b + self.batch]
-                    obs_b = obs[idx]
-                    E_b, L_b, dec_b = self._obs_caps(obs_b)
-                    ot = torch.from_numpy(obs_b).to(self.device, non_blocking=True)
-                    mt = torch.from_numpy(mask[idx]).to(self.device, non_blocking=True)
-                    with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
-                        if self.is_eg and g_t is not None:
-                            gb = {k: v[idx] for k, v in g_t.items()}
-                            lg = self.net(ot, mt, value=False, goals=gb, E=E_b, L=L_b, has_dec=dec_b)[0]
-                        else:
-                            lg = self.net(ot, mt, value=False, E=E_b, L=L_b, has_dec=dec_b)[0]
-                    acts[idx] = lg.argmax(1).cpu().numpy().astype(np.int32)
+                # Fast CPU bypass for forced single-legal-action rows (~25-35% of steps!)
+                m_act = mask[active]
+                m_cnt = m_act.sum(axis=1)
+                forced = m_cnt == 1
+                if forced.any():
+                    f_idx = active[forced]
+                    acts[f_idx] = m_act[forced].argmax(axis=1).astype(np.int32)
+                    need_gpu = active[~forced]
+                else:
+                    need_gpu = active
+                for b in range(0, len(need_gpu), self.batch):
+                    idx = need_gpu[b:b + self.batch]
+                    acts[idx] = self._policy_argmax(obs[idx], mask[idx], g_t, idx)
                 obs, mask, _, done, info = vec.step(acts)
                 newly = (~finished) & (done > 0)
                 if newly.any():

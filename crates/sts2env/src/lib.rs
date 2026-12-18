@@ -412,6 +412,9 @@ fn step_one(
     *done = 0;
     *outcome = OUTCOME_ONGOING;
     *illegal = 0;
+    if a < 0 {
+        return;
+    }
     let ok = match Action::from_index(a as usize) {
         Some(act) => slot.cx.step(act),
         None => false,
