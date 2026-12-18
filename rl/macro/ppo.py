@@ -390,6 +390,8 @@ def train(a):
             if a.progress_mode == "convex":
                 pf = min(1.0, max(0.0, e.floor / 50.0))
                 ps = 0.08 * (pf ** 3) + (0.22 if e.act >= 2 else 0.0) + (0.70 if (e.act >= 2 and e.boss_phase >= 1) else 0.0)
+            elif a.progress_mode == "boss_only":
+                ps = (0.12 if e.act >= 2 else 0.0) + (0.88 if (e.act >= 2 and e.boss_phase >= 1) else 0.0)
             else:
                 ps = min(1.0, (e.floor / 52.0 + 0.15 * e.act) / 1.30)
             return prog_w * ps
@@ -959,7 +961,7 @@ def main():
     ap.add_argument("--shadow-warmup", type=int, default=0, help="updates to warm up V_macro before activating shadow_goals")
     ap.add_argument("--shadow-min-win", type=float, default=0.20, help="skip expensive shadow_goals during Macro PPO rollout until recent_win reaches this threshold")
     ap.add_argument("--progress-coef", type=float, default=0.40, help="cold-start floor/act progress weight (anneals to 0 as win_rate rises)")
-    ap.add_argument("--progress-mode", choices=["linear", "convex"], default="convex", help="convex rewards Act 2/3 Boss kills heavily instead of cowardly Act 1/2 floor-farming")
+    ap.add_argument("--progress-mode", choices=["linear", "convex", "boss_only"], default="convex", help="convex rewards Act 2/3 Boss kills; boss_only gives zero reward below Act 2")
     ap.add_argument("--progress-zero-win", type=float, default=0.25, help="win rate at which progress_coef reaches 0.0 (pure P(win) thereafter)")
     ap.add_argument("--pbrs-coef", type=float, default=0.0, help="annealed permanent deck-power shaping weight (zero HP/gold bias, zero death penalty)")
     ap.add_argument("--pbrs-probes", type=int, choices=[1, 2, 3, 4], default=2, help="number of boss probes per unique deck mutation (2 = Act1+Act2, 3 = +TEST_SUBJECT, 4 = +Act0)")
