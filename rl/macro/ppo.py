@@ -652,6 +652,9 @@ def train(a):
         else:
             env_t = np.zeros(N, np.int32)
             pending_combat = np.zeros(N, np.bool_)
+            REAL_PROBES = ((2, 42, "AEONGLASS_BOSS"), (2, 42, "QUEEN_BOSS"), (1, 33, "KNOWLEDGE_DEMON_BOSS"))
+            dead_probes: list[tuple[int, int, dict, int, int]] = []
+            probe_ctr = upd * 10000
             while True:
                 dec_idx = [i for i in range(N) if env_t[i] < T and not pending_combat[i]]
                 if dec_idx:
@@ -677,7 +680,13 @@ def train(a):
                         ti = int(env_t[i])
                         e.step(int(act_np[pos]))
                         if e.done:
-                            b_rew[ti, i] = _shape_done(e, prog_w)
+                            if (not e.won) and a.real_boss_probe and prog_w > 0.0 and hasattr(backend, "eval_boss_probe"):
+                                act_p, fl_p, enc_p = REAL_PROBES[probe_ctr % len(REAL_PROBES)]
+                                dead_probes.append((ti, i, e.make_probe_scenario(enc_p, act=act_p, floor=fl_p, hp_frac=0.85, seed_tag=probe_ctr), e.act, e.boss_phase))
+                                probe_ctr += 1
+                                b_rew[ti, i] = 0.0
+                            else:
+                                b_rew[ti, i] = _shape_done(e, prog_w)
                             b_done[ti, i] = 1.0
                             w = 1.0 if e.won else 0.0
                             ep_wins.append(w)
@@ -710,7 +719,13 @@ def train(a):
                         else:
                             ti = int(env_t[i])
                             if e.done:
-                                b_rew[ti, i] = _shape_done(e, prog_w)
+                                if (not e.won) and a.real_boss_probe and prog_w > 0.0 and hasattr(backend, "eval_boss_probe"):
+                                    act_p, fl_p, enc_p = REAL_PROBES[probe_ctr % len(REAL_PROBES)]
+                                    dead_probes.append((ti, i, e.make_probe_scenario(enc_p, act=act_p, floor=fl_p, hp_frac=0.85, seed_tag=probe_ctr), e.act, e.boss_phase))
+                                    probe_ctr += 1
+                                    b_rew[ti, i] = 0.0
+                                else:
+                                    b_rew[ti, i] = _shape_done(e, prog_w)
                                 b_done[ti, i] = 1.0
                                 w = 1.0 if e.won else 0.0
                                 ep_wins.append(w)
@@ -724,6 +739,14 @@ def train(a):
                             pending_combat[i] = False
                             env_t[i] = ti + 1
                     active_c = next_c
+
+            if dead_probes:
+                t_pr0 = time.time()
+                p_scores = backend.eval_boss_probe([x[2] for x in dead_probes], seed=a.seed + upd * 997)
+                for (ti, i, _sc, act_k, bp_k), sc_v in zip(dead_probes, p_scores):
+                    boss_b = 1.0 if (act_k >= 2 and bp_k >= 1) else (0.35 if act_k >= 2 else 0.0)
+                    b_rew[ti, i] = prog_w * (0.65 * float(sc_v) + 0.35 * boss_b)
+                t_pbrs = time.time() - t_pr0
 
             with torch.no_grad():
                 last_np = encode_run_batch(vec.envs)
@@ -966,6 +989,7 @@ def main():
     ap.add_argument("--pbrs-coef", type=float, default=0.0, help="annealed permanent deck-power shaping weight (zero HP/gold bias, zero death penalty)")
     ap.add_argument("--pbrs-probes", type=int, choices=[1, 2, 3, 4], default=2, help="number of boss probes per unique deck mutation (2 = Act1+Act2, 3 = +TEST_SUBJECT, 4 = +Act0)")
     ap.add_argument("--single-boss", action="store_true", help="Option B curriculum bridge: win on Act 3 Boss #1 before flipping to full A10 double-boss")
+    ap.add_argument("--real-boss-probe", action="store_true", help="for --backend real: evaluate every dead run's final deck in a real sts2sim Act 1/2 Boss fight for dense, un-Goodhartable terminal credit")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--no-compile", action="store_true", help="disable static-bucket torch.compile on CUDA")
     ap.add_argument("--workers", type=int, default=-1, help="parallel CPU env/encoder workers (-1 = auto for predictor N>=64, 0 = single-process)")

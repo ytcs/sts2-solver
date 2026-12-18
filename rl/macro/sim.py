@@ -1782,6 +1782,37 @@ class MacroRunEnv:
             self._last_elite = enc
         return enc
 
+    def make_probe_scenario(self, encounter: str, act: int = 2, floor: int = 42, hp_frac: float = 0.85, seed_tag: int = 0) -> dict:
+        """Build a real sts2sim Boss-probe scenario from this run's exact deck, relics, potions, energy, and orbs."""
+        rels = []
+        for r in self.relics:
+            if r == "WUPPY" and self.wuppy_max_hp > 0:
+                rels.append({"id": "WUPPY", "props": {"CurrentHp": max(0, int(self.wuppy_hp)), "MaxHp": int(self.wuppy_max_hp)}})
+            elif r in COMBAT_RELIC_PROPS and r in self.relic_props:
+                pname, is_b = COMBAT_RELIC_PROPS[r]
+                val = bool(self.relic_props[r]) if is_b else int(self.relic_props[r])
+                rels.append({"id": r, "props": {pname: val}})
+            else:
+                rels.append(r)
+        return {
+            "name": f"probe_a{act}_f{floor}_{seed_tag}",
+            "ascension": 10,
+            "encounter": encounter,
+            "character": self.character,
+            "hp": max(1, int(round(hp_frac * self.max_hp))),
+            "max_hp": int(self.max_hp),
+            "max_energy": int(self.max_energy),
+            "base_orb_slots": int(self.base_orb_slots),
+            "max_potion_slots": int(self.max_potion_slots),
+            "gold": int(self.gold),
+            "seed": f"prb-{act}-{seed_tag}",
+            "total_floor": int(floor),
+            "act": int(act),
+            "deck": [c.to_scenario() for c in self.deck[:80]],
+            "relics": rels[:40],
+            "potions": [{"id": p, "slot": i} for i, p in enumerate(self.potions)],
+        }
+
     def _enter_combat(self, kind: str, encounter: str, event_rewards: str = "hallway", event_extra: list[dict] | None = None):
         self.combat_seed_ctr += 1
         # Boss pre-combat healing (Pantograph + Bath Robes; Pantograph fires on BOTH Act 3 bosses!)
@@ -2913,6 +2944,71 @@ class RealCombatBackend:
         for i, env in enumerate(sub_envs):
             row = out_rows[i] or dict(won=False, hp_end=0, pots_kept_mask=0)
             env.apply_combat_result(**row)
+
+    def eval_boss_probe(self, scens: list[dict], seed: int = 101) -> np.ndarray:
+        """Run 1 batched real sts2sim Boss combat per scenario (all-out goals) and return continuous [0, 1] strength scores.
+        Win -> 0.65 + 0.35 * (hp_end / max_hp); Loss -> 0.60 * (1 - min_enemy_hp / initial_enemy_hp)."""
+        import torch
+        n = len(scens)
+        if n == 0:
+            return np.zeros(0, np.float32)
+        vec = sts2.VecEnv(n, scens, seed=int(seed), max_steps=300, round_robin=True, turn_cap=H.TURN_CAP)
+        obs, mask = vec.reset()
+        if self.is_eg:
+            g_t = {
+                "hp_knots": torch.from_numpy(np.broadcast_to((0.01 * H.HP_KNOT_X).astype(np.float32), (n, H.HP_KNOTS)).copy()).to(self.device),
+                "global_w": torch.zeros((n, H.N_GLOBAL_W), dtype=torch.float32, device=self.device),
+                "pot_keep": torch.zeros((n, MAX_POTIONS), dtype=torch.float32, device=self.device),
+                "relic_goals": torch.zeros((n, len(SETUP_RELICS), 2), dtype=torch.float32, device=self.device),
+            }
+        else:
+            g_t = None
+
+        e_off, e_str, e_max = self._enemy_off, self._enemy_stride, self._enemy_max
+
+        def _sum_ehp(ob: np.ndarray) -> np.ndarray:
+            ev = ob[:, e_off:e_off + e_max * e_str].reshape(len(ob), e_max, e_str)
+            alive = (ev[:, :, 0] > 0.5) & (ev[:, :, 6] > 0.5)
+            hp_v = np.where(alive, np.clip(ev[:, :, 3], 0.0, 20000.0), 0.0)
+            return hp_v.sum(axis=1)
+
+        ehp0 = np.maximum(1.0, _sum_ehp(obs))
+        min_ehp = ehp0.copy()
+        finished = np.zeros(n, bool)
+        scores = np.zeros(n, np.float32)
+        max_hps = np.array([max(1.0, float(s.get("max_hp", 80))) for s in scens], np.float32)
+        with torch.no_grad():
+            for _ in range(305):
+                if finished.all():
+                    break
+                active = np.flatnonzero(~finished)
+                cur_ehp = _sum_ehp(obs[active])
+                min_ehp[active] = np.minimum(min_ehp[active], cur_ehp)
+                acts = np.full(n, -1, np.int32)
+                m_act = mask[active]
+                m_cnt = m_act.sum(axis=1)
+                forced = m_cnt == 1
+                if forced.any():
+                    acts[active[forced]] = m_act[forced].argmax(axis=1).astype(np.int32)
+                    need_gpu = active[~forced]
+                else:
+                    need_gpu = active
+                for b in range(0, len(need_gpu), self.batch):
+                    idx = need_gpu[b:b + self.batch]
+                    acts[idx] = self._policy_argmax(obs[idx], mask[idx], g_t, idx)
+                obs, mask, _, done, info = vec.step(acts)
+                newly = (~finished) & (done > 0)
+                if newly.any():
+                    ei = vec.episode_info()
+                    for i in np.flatnonzero(newly):
+                        oc = int(info["outcome"][i])
+                        if oc in (1, 5):
+                            scores[i] = 0.65 + 0.35 * min(1.0, float(ei["hp_end_abs"][i]) / float(max_hps[i]))
+                        else:
+                            dmg_frac = float(np.clip(1.0 - min_ehp[i] / ehp0[i], 0.0, 1.0))
+                            scores[i] = 0.60 * dmg_frac
+                        finished[i] = True
+        return scores
 
 
 class VecMacroEnv:
