@@ -35,8 +35,16 @@ import subprocess
 
 
 def _get_bytes(url: str, timeout: float = 25.0) -> bytes:
+    for attempt in range(4):
+        res = subprocess.run(
+            ["curl", "-sSfL", "--compressed", "--max-time", str(int(timeout)), url],
+            capture_output=True,
+        )
+        if res.returncode == 0 and res.stdout:
+            return res.stdout
+        time.sleep(1.5 * (attempt + 1))
     res = subprocess.run(
-        ["curl", "-sSfL", "--compressed", "--max-time", str(int(timeout)), "--retry", "2", url],
+        ["curl", "-sSfL", "--compressed", "--max-time", str(int(timeout)), url],
         capture_output=True,
         check=True,
     )
@@ -67,7 +75,7 @@ def fetch_run_list(ch: str, build_id: str, ascension: int, want: int) -> list[di
         if len(runs) < 30:
             break
         page += 1
-        time.sleep(0.15)
+        time.sleep(0.5)
     return out
 
 
@@ -298,7 +306,7 @@ def main():
                 try:
                     raw = _get_bytes(f"{API_BASE}/runs/{rh}/replay", timeout=25.0)
                     open(cache, "wb").write(raw)
-                    time.sleep(0.12)
+                    time.sleep(0.35)
                 except Exception as e:
                     print(f"  WARN fetch {rh}: {e}", flush=True)
                     continue

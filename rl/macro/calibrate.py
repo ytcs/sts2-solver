@@ -183,6 +183,7 @@ def main():
     ap.add_argument("--mb", type=int, default=512)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--heads-only", action="store_true", help="freeze transformer backbone and tune only prediction heads")
+    ap.add_argument("--body-lr-mult", type=float, default=0.15, help="backbone LR multiplier relative to --lr")
     ap.add_argument("--boss-weight", type=float, default=2.5, help="loss weight multiplier for Boss fights")
     ap.add_argument("--elite-weight", type=float, default=1.5, help="loss weight multiplier for Elite fights")
     ap.add_argument("--file-weights", type=float, nargs="+", default=None, help="optional recency/source weight per --combats file")
@@ -231,7 +232,7 @@ def main():
         head_p, body_p = [], []
         for name, p in net.named_parameters():
             (head_p if any(name.startswith(h + ".") for h in head_names) else body_p).append(p)
-        param_groups = [{"params": head_p, "lr": a.lr}, {"params": body_p, "lr": a.lr * 0.15}]
+        param_groups = [{"params": head_p, "lr": a.lr}, {"params": body_p, "lr": a.lr * a.body_lr_mult}]
     params = [p for p in net.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(param_groups, weight_decay=1e-4, fused=(DEV.type == "cuda"))
     sc_t = torch.tensor(H.GLOBAL_SCALE.tolist(), device=DEV, dtype=torch.float32)
