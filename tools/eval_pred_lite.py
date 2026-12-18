@@ -163,7 +163,7 @@ def main():
     a = ap.parse_args()
 
     net = load_pred_lite(a.pred, dev=DEV)
-    be = PredLiteBackend(net, device=DEV)
+    be = PredLiteBackend(net, device=DEV, compile_net=False)
     print(f"Loaded {a.pred} (PredLiteNet v{net.version}, dropout={getattr(net, 'dropout', 0.0)})")
 
     first_scens = None

@@ -110,14 +110,16 @@ def main():
     ap.add_argument("--cf-aug", type=int, default=400, help="counterfactual Boss deck-perturbation count (-2b, dup_all, +6 junk) distilled from teacher")
     ap.add_argument("--holdout", type=float, default=0.15)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--teacher-cache", default="/tmp/pred_teacher_cache", help="directory to cache per-file teacher soft targets (empty string disables)")
     a = ap.parse_args()
 
     t0 = time.time()
     torch.manual_seed(a.seed)
     rng = np.random.default_rng(a.seed)
 
-    # Load all scenarios + realized outcomes
+    # Load all scenarios + realized outcomes (track per-file slices for teacher soft-target caching)
     scens, ocs, hps, kinds, fws = [], [], [], [], []
+    file_spans: list[tuple[str, int, int]] = []
     goals_parts = {k: [] for k in ("hp_knots", "global_w", "pot_keep", "relic_goals")}
     has_goals = True
     fw_list = a.file_weights if (a.file_weights and len(a.file_weights) == len(a.combats)) else [1.0] * len(a.combats)
@@ -130,6 +132,7 @@ def main():
         z = np.load(mp)
         idx, oc, hp = z["idx"], z["oc"], z["hp_end"]
         keep = np.isin(oc, (1, -1, 5))
+        s_start = len(scens)
         for j in np.flatnonzero(keep):
             s = sc[int(idx[j])]
             scens.append(s)
@@ -138,6 +141,7 @@ def main():
             enc = s.get("encounter", "")
             kinds.append(2 if "BOSS" in enc else (1 if "ELITE" in enc else 0))
             fws.append(float(fw_v))
+        file_spans.append((p, s_start, len(scens)))
         if all(k in z.files for k in goals_parts):
             for k in goals_parts:
                 goals_parts[k].append(z[k][keep].astype(np.float32))
@@ -156,12 +160,35 @@ def main():
     cls_np = H.end_class((oc_np == 1) | (oc_np == 5), hp_np).astype(np.int64)
     goals_np = ({k: np.concatenate(v, axis=0) for k, v in goals_parts.items()} if has_goals else None)
 
-    # Compute 4-shuffle soft expectations from calibrated pred_fs teacher
+    # Compute soft expectations from calibrated pred_fs teacher (with per-file disk cache -> 10x faster Dyna rounds!)
     teacher = load_combat(a.teacher).to(DEV).eval()
-    tb = PredictorBackend(teacher, device=DEV, shuffles=a.shuffles, compile_net=(DEV.type == "cuda"))
-    P_t, PK_t, SR_t, R_t = tb.predict_raw(scens, sub_goals=goals_np, fixed_seed=a.seed, shuffles_override=a.shuffles)
+    tb = None
+    t_tag = os.path.splitext(os.path.basename(a.teacher))[0]
+    if a.teacher_cache:
+        os.makedirs(a.teacher_cache, exist_ok=True)
+    P_parts, PK_parts, SR_parts, R_parts = [], [], [], []
+    n_cached = 0
+    for p, s0, s1 in file_spans:
+        m = s1 - s0
+        cpath = os.path.join(a.teacher_cache, f"{t_tag}_sh{a.shuffles}_{os.path.basename(p)}_{m}.npz") if a.teacher_cache else ""
+        if cpath and os.path.exists(cpath):
+            cz = np.load(cpath)
+            P_parts.append(cz["P"]); PK_parts.append(cz["PK"]); SR_parts.append(cz["SR"]); R_parts.append(cz["R"])
+            n_cached += m
+        else:
+            if tb is None:
+                tb = PredictorBackend(teacher, device=DEV, shuffles=a.shuffles, compile_net=(DEV.type == "cuda"))
+            sub_g = ({k: v[s0:s1] for k, v in goals_np.items()} if goals_np is not None else None)
+            P_i, PK_i, SR_i, R_i = tb.predict_raw(scens[s0:s1], sub_goals=sub_g, fixed_seed=a.seed + s0, shuffles_override=a.shuffles)
+            P_parts.append(P_i); PK_parts.append(PK_i); SR_parts.append(SR_i); R_parts.append(R_i)
+            if cpath:
+                np.savez(cpath, P=P_i, PK=PK_i, SR=SR_i, R=R_i)
+    P_t = np.concatenate(P_parts, axis=0)
+    PK_t = np.concatenate(PK_parts, axis=0)
+    SR_t = np.concatenate(SR_parts, axis=0)
+    R_t = np.concatenate(R_parts, axis=0)
     R_t_norm = (R_t / H.GLOBAL_SCALE[None, :]).astype(np.float32)
-    print(f"Teacher ({a.shuffles}-shuf) scored {N:,} fights in {time.time() - t0:.1f}s", flush=True)
+    print(f"Teacher ({a.shuffles}-shuf) ready for {N:,} fights ({n_cached:,} cached) in {time.time() - t0:.1f}s", flush=True)
 
     # Counterfactual Boss deck-perturbation distillation (-2b, dup_all, +6 junk) so PredLite inherits exact bloat/removal slope!
     boss_idx = [i for i in range(N) if kind_np[i] == 2 and int(scens[i].get("act", 0)) >= 1]
@@ -185,6 +212,8 @@ def main():
             aug_src.append(int(bi))
     n_aug = len(aug_scens)
     if n_aug > 0:
+        if tb is None:
+            tb = PredictorBackend(teacher, device=DEV, shuffles=a.shuffles, compile_net=(DEV.type == "cuda"))
         aug_goals = ({k: v[aug_src] for k, v in goals_np.items()} if goals_np is not None else None)
         P_a, PK_a, SR_a, R_a = tb.predict_raw(aug_scens, sub_goals=aug_goals, fixed_seed=a.seed + 77, shuffles_override=min(2, a.shuffles))
         R_a_norm = (R_a / H.GLOBAL_SCALE[None, :]).astype(np.float32)
