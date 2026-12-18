@@ -2585,12 +2585,12 @@ class RealCombatBackend:
         fut = self.futures if futures is None else int(futures)
         cs = self.conf_skip if conf_skip is None else float(conf_skip)
         use_sh = self.sh if sh is None else bool(sh)
-        key = (no_w, M, K, cover, exact_turn, fut, round(cs, 4), int(groups), bool(record), use_sh)
+        key = (no_w, M, K, cover, exact_turn, fut, round(cs, 4), bool(record), use_sh)
         fs = self._fs_cache.get(key)
         if fs is None:
             fs = FastSearch(
                 self.net, roll_net=self.roll_net, M=M, K=K, cover=cover, exact_turn=exact_turn, futures=fut, hp_cap=True,
-                roots=256, groups=int(groups), amp=(self.device.type == "cuda"), conf_skip=cs, record=bool(record), sh=use_sh,
+                roots=256, groups=2, amp=(self.device.type == "cuda"), conf_skip=cs, record=bool(record), sh=use_sh,
                 pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
                 gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0),
             )

@@ -256,7 +256,7 @@ class HostBuffers:
     def ensure(self, rows, pol_w, val_w):
         want = {"obs": (rows, OBS), "pol_mask": (rows, ACT), "pol_kind": (rows,), "pol_u": (rows,), "val_kind": (rows,),
                 "pol_scen": (rows,), "val_scen": (rows,),
-                "pol_out": (rows, pol_w), "val_out": (rows, val_w), "ix": (rows + 1024,)}
+                "pol_out": (rows, pol_w), "val_out": (rows, val_w), "ix": (2 * rows + 2048,)}
         dts = {"pol_mask": np.uint8, "pol_kind": np.uint8, "val_kind": np.uint8, "pol_scen": np.uint32, "val_scen": np.uint32, "ix": np.int64}
         for name, shape in want.items():
             cur = self.a.get(name)
@@ -516,7 +516,7 @@ class FastSearch:
                 else:
                     rows[-1].append(up[4][k:k + len(r)])
                     k += len(r)
-        return up[:4], rows
+        return up[:4], rows, k
 
     @torch.no_grad()
     def _evaluate_graphs(self, G, n_pol, n_val, g_flat_t=None, leaf_extra=False):
@@ -527,8 +527,9 @@ class FastSearch:
         if n_pol:
             pol_obs_np = G["obs"][:n_pol]
             Ep, Lp = compact_caps(pol_obs_np)
-            sim = (G["pol_kind"][:n_pol] & 1) != 0
-            dec = pol_obs_np[:, DEC] > 0.5
+            pk_arr = G["pol_kind"][:n_pol]
+            sim = (pk_arr & 1) != 0
+            dec = (pk_arr & 2) != 0
             split = self.roll_net is not self.net
             for use_main in ((False, True) if split else (None,)):
                 sel = np.ones(n_pol, bool) if use_main is None else (sim != use_main)
@@ -540,13 +541,15 @@ class FastSearch:
             val_obs_np = G["obs"][s - n_val:s]
             Ev, Lv = compact_caps(val_obs_np)
             vfn = self._val_graph(g_dim=g_dim, leaf_extra=leaf_extra, E_cap=Ev, L_cap=Lv)
-            vplan = vfn.rows_plan(val_obs_np[:, DEC][::-1] > 0.5)
-        (obs, mask, u, vrows), rows = self._upload(G, n_pol, n_val, [c[2] for c in calls] + ([vplan] if n_val else []))
+            # Evaluate vrows directly (no 14MB GPU .flip(0) copy on obs!); flip the tiny (n_val, vw) output at the end!
+            v_dec = (G["val_kind"][:n_val][::-1] & 2) != 0
+            vplan = vfn.rows_plan(v_dec)
+        (obs, mask, u, vrows), rows, ix_used = self._upload(G, n_pol, n_val, [c[2] for c in calls] + ([vplan] if n_val else []))
         pg_flat = g_flat_t[G["pol_scen_t"][:n_pol].to(DEV, non_blocking=True).long()] if (n_pol and g_flat_t is not None) else None
-        vg_flat = g_flat_t[G["val_scen_t"][:n_val].to(DEV, non_blocking=True).long()] if (n_val and g_flat_t is not None) else None
+        vg_flat = g_flat_t[G["val_scen_t"][:n_val].to(DEV, non_blocking=True).long().flip(0)] if (n_val and g_flat_t is not None) else None
         if n_pol:
             res = torch.empty(n_pol, 2 * M + 1, device=DEV)
-            sel_off = 0
+            sel_off = ix_used
             for (fn, sel, _), r in zip(calls, rows):
                 gi = pg_flat if fn.g_dim > 0 else None
                 if sel.all():
@@ -554,7 +557,7 @@ class FastSearch:
                 else:
                     s_np = np.flatnonzero(sel)
                     m_s = len(s_np)
-                    # Copy through pinned host buffer G["ix"] to avoid synchronous unpinned H2D stall every tick!
+                    # Start after `ix_used` so we NEVER overwrite G["ix"][0:ix_used] while _copy DMA is in flight!
                     if sel_off + m_s <= len(G["ix"]):
                         G["ix"][sel_off:sel_off + m_s] = s_np
                         idx = G["ix_t"][sel_off:sel_off + m_s].to(DEV, non_blocking=True)
@@ -565,7 +568,7 @@ class FastSearch:
             G["pol_out_t"][:n_pol].copy_(res, non_blocking=True)
         if n_val:
             gi_v = vg_flat if vfn.g_dim > 0 else None
-            G["val_out_t"][:n_val].copy_(vfn(vrows.flip(0), None, rows=rows[-1], g_in=gi_v).view(n_val, vw), non_blocking=True)
+            G["val_out_t"][:n_val].copy_(vfn(vrows, None, rows=rows[-1], g_in=gi_v).view(n_val, vw).flip(0), non_blocking=True)
         G["event"].record()
 
     @torch.no_grad()

@@ -133,7 +133,11 @@ def main():
             for k in goals_parts:
                 goals_parts[k].append(z[k][keep].astype(np.float32))
         else:
-            has_goals = False
+            m_k = int(keep.sum())
+            goals_parts["hp_knots"].append(np.broadcast_to(H.DEFAULT_HP_KNOTS, (m_k, H.HP_KNOTS)).copy())
+            goals_parts["global_w"].append(np.broadcast_to(H.DEFAULT_MACRO_GLOBAL_W, (m_k, H.N_GLOBAL_W)).copy())
+            goals_parts["pot_keep"].append(np.full((m_k, 9), 0.04, np.float32))
+            goals_parts["relic_goals"].append(np.zeros((m_k, len(SETUP_RELICS), 2), np.float32))
 
     N = len(scens)
     oc_np = np.array(ocs, np.int8)

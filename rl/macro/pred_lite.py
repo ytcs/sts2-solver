@@ -76,7 +76,8 @@ def encode_scenarios_lite(scens: list[dict]) -> dict[str, np.ndarray]:
             if isinstance(c, dict):
                 cid_s = c["id"]
                 up = min(3, max(0, int(c.get("upgrade", 0))))
-                en_s = c.get("enchant")
+                en_raw = c.get("enchantment") or c.get("enchant")
+                en_s = en_raw.get("id") if isinstance(en_raw, dict) else en_raw
                 en = (ENCH_ID.get(en_s, 0) + 1) if en_s else 0
             else:
                 cid_s = str(c)

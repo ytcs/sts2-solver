@@ -107,7 +107,13 @@ def load_dataset(combat_paths: list[str], shuffles: int = 2, seed: int = 42, fil
                 for k in all_goals:
                     all_goals[k].append(z[k][keep].astype(np.float32))
             else:
-                has_goals = False
+                # Fill default linear/macro goals for exit_*_cal_meta files so mixing them never disables heads_out_goals!
+                m_k = len(sub_scens)
+                n_pot = sts2.layout()["consts"]["MAX_POTIONS"]
+                all_goals["hp_knots"].append(np.broadcast_to(H.DEFAULT_HP_KNOTS, (m_k, H.HP_KNOTS)).copy())
+                all_goals["global_w"].append(np.broadcast_to(H.DEFAULT_MACRO_GLOBAL_W, (m_k, H.N_GLOBAL_W)).copy())
+                all_goals["pot_keep"].append(np.full((m_k, n_pot), 0.04, np.float32))
+                all_goals["relic_goals"].append(np.zeros((m_k, n_sr, 2), np.float32))
 
     obs = np.concatenate(all_obs, axis=0)
     cls = np.concatenate(all_cls, axis=0)

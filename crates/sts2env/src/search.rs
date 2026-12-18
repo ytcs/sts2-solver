@@ -1144,18 +1144,25 @@ impl Block {
             }
             scored.as_mut_slice().sort_by(|a, b| b.1.total_cmp(&a.1));
             let best1 = scored[0].0;
-            // Conservative paired-world early stop: if top-1 prior dominates every alternative uniformly on all k1 worlds
+            // Conservative paired-world early stop scaled to worth range
+            let w_cur = &sh.worth[self.scen as usize];
+            let margin = if w_cur.table {
+                let mx = w_cur.u.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                0.45 * ((mx - w_cur.u[0]) / (cfg.win + cfg.hp_bonus - cfg.loss)).max(0.05)
+            } else {
+                0.45
+            };
             let mut early_done = best1 == 0 && self.probs[0] >= 0.65 && !self.known[best1];
             if early_done {
                 for &(j, _) in scored.iter().skip(1) {
                     if self.known[j] {
-                        if self.qs[best1] - self.qs[j] <= 0.45 {
+                        if self.qs[best1] - self.qs[j] <= margin {
                             early_done = false;
                             break;
                         }
                     } else {
                         for f in 0..k {
-                            if self.sims[best1 * k + f].est - self.sims[j * k + f].est <= 0.45 {
+                            if self.sims[best1 * k + f].est - self.sims[j * k + f].est <= margin {
                                 early_done = false;
                                 break;
                             }
@@ -1185,6 +1192,12 @@ impl Block {
             }
             if self.ok[0] {
                 self.sh_active[0] = true; // always protect top-1 policy prior into Stage 2
+            }
+            // Clear stale Stage-1 qs on pruned options so ExIt d_q and blind() never compare Stage-1 vs Stage-2 values!
+            for j in 0..m {
+                if self.ok[j] && !self.sh_active[j] {
+                    self.qs[j] = f32::NAN;
+                }
             }
             let n_surv = (0..m).filter(|&j| self.sh_active[j] && !self.known[j]).count().max(1);
             let k2 = self.sh_k2.min(slots(cfg) / n_surv).max(2);
@@ -2081,7 +2094,7 @@ impl Exact {
 impl Block {
     fn blind(&self, best: usize, cfg: &SearchCfg, w: &Worth) -> bool {
         let (b, mut second, mut n) = (self.qs[best], f32::NEG_INFINITY, 0);
-        for j in (0..cfg.m).filter(|&j| self.ok[j]) {
+        for j in (0..cfg.m).filter(|&j| self.ok[j] && self.qs[j].is_finite()) {
             n += 1;
             if j != best {
                 second = second.max(self.qs[j]);
