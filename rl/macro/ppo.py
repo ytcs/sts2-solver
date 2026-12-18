@@ -182,7 +182,7 @@ def train(a):
         if a.res_ckpt:
             from rl.macro.pred_lite import load_pred_lite
             rnet_pred = load_pred_lite(a.res_ckpt, dev=DEV)
-        backend = PredictorBackend(cnet, device=DEV, shuffles=a.shuffles, compile_net=use_compile, res_net=rnet_pred) if a.backend == "predictor" else RealCombatBackend(cnet, device=DEV)
+        backend = PredictorBackend(cnet, device=DEV, shuffles=a.shuffles, compile_net=use_compile, res_net=rnet_pred) if a.backend == "predictor" else RealCombatBackend(cnet, device=DEV, batch=1024)
 
     def _refresh_pred_lite(scens_new: list[dict], seed_tag: int):
         """Online trust-region distillation: keep PredLite locked onto calibrated pred_fs on-policy fights (~2-3s)."""
@@ -986,7 +986,7 @@ def main():
     if a.eval_real:
         mnet = load_macro(a.macro_ckpt, dev=DEV)
         cnet = load_combat(a.combat_ckpt)
-        ev = evaluate_runs(mnet, RealCombatBackend(cnet, device=DEV), n_runs=a.eval_runs, seed=a.seed, character=a.character, use_shadow=a.use_shadow, dev=DEV)
+        ev = evaluate_runs(mnet, RealCombatBackend(cnet, device=DEV, batch=1024), n_runs=a.eval_runs, seed=a.seed, character=a.character, use_shadow=a.use_shadow, dev=DEV)
         bc = " ".join(f"{k[:3]}={v:.2f}" for k, v in ev["by_char"].items())
         print(f"REAL A10 EVAL (n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} | {bc}", flush=True)
         return

@@ -2589,6 +2589,13 @@ class RealCombatBackend:
         self.record = record
         self.record_exit = bool(record_exit)
         self.is_eg = isinstance(net, EntityTransformer) and net.entity_goals
+        C = self.net.C
+        SEC = self.net.SEC
+        self._enemy_off = SEC["enemies"][0]
+        self._enemy_stride = C["ENEMY_F"]
+        self._enemy_max = C["OBS_MAX_ENEMIES"]
+        self._pile_slices = [(SEC[nm][0], SEC[nm][0] + SEC[nm][1]) for nm in ("draw", "discard", "exhaust")]
+        self._dec_col = SEC["decision"][0]
         self.recorded_scenarios: list[dict] = []
         self.exit_scen: list[dict] = []
         self.exit_F = dict(scen=[], seed=[], cls=[], off=[0], acts=[])
@@ -2611,6 +2618,38 @@ class RealCombatBackend:
             )
             self._fs_cache[key] = fs
         return fs
+
+    def _obs_caps(self, obs_np: np.ndarray) -> tuple[int, int, bool]:
+        occ = (obs_np[:, self._enemy_off:self._enemy_off + self._enemy_max * self._enemy_stride:self._enemy_stride] > 0.5).any(0)
+        raw_E = int(np.flatnonzero(occ)[-1]) + 1 if occ.any() else 1
+        E = 4 if raw_E <= 4 else (8 if raw_E <= 8 else self._enemy_max)
+        raw_L = 1
+        for a, b in self._pile_slices:
+            nz = (obs_np[:, a:b:2] > 0.5).any(0)
+            if nz.any():
+                raw_L = max(raw_L, int(np.flatnonzero(nz)[-1]) + 1)
+        L = 32 if raw_L <= 32 else 64
+        has_dec = bool((obs_np[:, self._dec_col] > 0.5).any())
+        return E, L, has_dec
+
+    @staticmethod
+    def _default_room_goals(sub_envs: list[MacroRunEnv]) -> dict[str, np.ndarray]:
+        n = len(sub_envs)
+        hp_k = np.broadcast_to(H.DEFAULT_HP_KNOTS, (n, H.HP_KNOTS)).copy()
+        gw = np.broadcast_to(H.DEFAULT_MACRO_GLOBAL_W, (n, H.N_GLOBAL_W)).copy()
+        pk = np.full((n, MAX_POTIONS), 0.25, np.float32)
+        rg = np.zeros((n, len(SETUP_RELICS), 2), np.float32)
+        for i, e in enumerate(sub_envs):
+            kind = e.pending_combat["kind"]
+            if kind == "boss" and e.act == 2 and e.boss_phase >= 1:
+                hp_k[i] = (0.01 * H.HP_KNOT_X).astype(np.float32)
+                gw[i] = 0.0
+                pk[i] = 0.0
+            elif kind == "boss":
+                pk[i] = 0.06
+            elif kind == "elite":
+                pk[i] = 0.12
+        return dict(hp_knots=hp_k, global_w=gw, pot_keep=pk, relic_goals=rg)
 
     def _run_blind_subset(self, sub_envs, scens, sub_goals, idxs):
         """Fast blind VecEnv rollout for trivial >=96% hallway fights (~0.01s/fight vs ~0.3s FastSearch)."""
@@ -2779,12 +2818,17 @@ class RealCombatBackend:
 
         vec = sts2.VecEnv(n, scens, seed=int(sub_envs[0].pending_combat["seed"]), max_steps=300, round_robin=True, turn_cap=H.TURN_CAP)
         obs, mask = vec.reset()
-        g_t = {k: torch.from_numpy(v).to(self.device) for k, v in sub_goals.items()} if (self.is_eg and sub_goals is not None) else None
+        if self.is_eg:
+            g_np = sub_goals if sub_goals is not None else self._default_room_goals(sub_envs)
+            g_t = {k: torch.from_numpy(v).to(self.device) for k, v in g_np.items()}
+        else:
+            g_t = None
         finished = np.zeros(n, bool)
         out_rows = [None] * n
         n_sr = len(SETUP_RELICS)
         off_pot = 16 + n_sr
         off_lost = off_pot + MAX_POTIONS
+        use_amp = (self.device.type == "cuda")
         with torch.no_grad():
             for _ in range(305):
                 if finished.all():
@@ -2793,13 +2837,16 @@ class RealCombatBackend:
                 active = np.flatnonzero(~finished)
                 for b in range(0, len(active), self.batch):
                     idx = active[b:b + self.batch]
-                    ot = torch.from_numpy(obs[idx]).to(self.device)
-                    mt = torch.from_numpy(mask[idx]).to(self.device)
-                    if self.is_eg and g_t is not None:
-                        gb = {k: v[idx] for k, v in g_t.items()}
-                        lg = self.net(ot, mt, value=False, goals=gb)[0]
-                    else:
-                        lg = self.net(ot, mt, value=False)[0]
+                    obs_b = obs[idx]
+                    E_b, L_b, dec_b = self._obs_caps(obs_b)
+                    ot = torch.from_numpy(obs_b).to(self.device, non_blocking=True)
+                    mt = torch.from_numpy(mask[idx]).to(self.device, non_blocking=True)
+                    with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                        if self.is_eg and g_t is not None:
+                            gb = {k: v[idx] for k, v in g_t.items()}
+                            lg = self.net(ot, mt, value=False, goals=gb, E=E_b, L=L_b, has_dec=dec_b)[0]
+                        else:
+                            lg = self.net(ot, mt, value=False, E=E_b, L=L_b, has_dec=dec_b)[0]
                     acts[idx] = lg.argmax(1).cpu().numpy().astype(np.int32)
                 obs, mask, _, done, info = vec.step(acts)
                 newly = (~finished) & (done > 0)
