@@ -81,6 +81,8 @@ def parse_replay(raw_text: str, run_hash: str, known_cards: set[str], known_reli
         return []
     if hdr.get("game_mode") != "standard" or hdr.get("modifiers"):
         return []
+    if int(hdr.get("player_count", 1) or 1) != 1:
+        return []
     if any(m.get("affects_gameplay") for m in hdr.get("mods") or []):
         return []
     ch = hdr.get("character", "")
@@ -146,7 +148,8 @@ def parse_replay(raw_text: str, run_hash: str, known_cards: set[str], known_reli
                     pass
         elif t == "potion_got":
             pid = ev.get("id")
-            if pid and pid in known_potions:
+            p_cap = 2 + (2 if "POTION_BELT" in relics else 0)
+            if pid and pid in known_potions and len(potions) < p_cap:
                 potions.append(pid)
         elif t in ("potion_dropped", "potion_used"):
             pid = ev.get("id")
@@ -191,11 +194,9 @@ def parse_replay(raw_text: str, run_hash: str, known_cards: set[str], known_reli
             if bad_card or not sim_deck:
                 continue
 
-            # Relics & potions
+            # Relics & potions (strict solo slot cap: A4 TightBelt=2, +2 with Potion Belt)
             sim_relics = list(relics)
             p_slots = 2 + (2 if "POTION_BELT" in sim_relics else 0)
-            p_slots = max(p_slots, len(potions))
-            p_slots = min(p_slots, 8)
             sim_pots = [{"id": pid, "slot": idx} for idx, pid in enumerate(potions[:p_slots])]
 
             act0 = max(0, min(2, int(ev.get("act", 1)) - 1))
