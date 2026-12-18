@@ -900,7 +900,7 @@ def train(a):
                 save_macro(f"{stem}_ema{ext}", ema_net, net_args, total_steps)
             if pl_net is not None and teacher_be is not None:
                 stem, ext = os.path.splitext(a.out)
-                torch.save({"net": {k: v.detach().cpu() for k, v in pl_net.state_dict().items()}, "args": dict(d=pl_net.d, e=pl_net.e, n_blocks=pl_net.n_blocks)}, f"{stem}_pred_lite{ext}")
+                torch.save({"net": {k: v.detach().cpu() for k, v in pl_net.state_dict().items()}, "args": dict(d=pl_net.d, e=pl_net.e, n_blocks=pl_net.n_blocks, version=getattr(pl_net, "version", 1), dropout=getattr(pl_net, "dropout", 0.0))}, f"{stem}_pred_lite{ext}")
 
     if mp_pool is not None:
         mp_pool.close()
