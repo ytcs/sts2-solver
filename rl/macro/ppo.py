@@ -1091,7 +1091,16 @@ def train(a):
 
                 loss = pg_loss + a.vf_coef * vf_loss - ent_now * ent_loss
                 if ep_ref_lp is not None and ref_kl_now > 0.0:
-                    kl_ref = (lp.exp() * (lp - ep_ref_lp[s0:s1].float()).clamp(-20.0, 20.0)).sum(1)
+                    om_f = bt["opt_mask"].float()
+                    ref_lp = ep_ref_lp[s0:s1].float()
+                    if a.ref_kl_mode == "forward":
+                        kl_ref = ((ref_lp.exp() * om_f) * (ref_lp - lp).clamp(-20.0, 20.0)).sum(1)
+                    elif a.ref_kl_mode == "sym":
+                        kl_rev = ((lp.exp() * om_f) * (lp - ref_lp).clamp(-20.0, 20.0)).sum(1)
+                        kl_fwd = ((ref_lp.exp() * om_f) * (ref_lp - lp).clamp(-20.0, 20.0)).sum(1)
+                        kl_ref = 0.5 * (kl_rev + kl_fwd)
+                    else:
+                        kl_ref = ((lp.exp() * om_f) * (lp - ref_lp).clamp(-20.0, 20.0)).sum(1)
                     loss = loss + ref_kl_now * ((kl_ref * ch_t).sum() / ch_sum)
                 if a.z_loss > 0.0:
                     om_f = bt["opt_mask"].float()
@@ -1227,8 +1236,9 @@ def main():
     ap.add_argument("--ent-coef", type=float, default=0.015)
     ap.add_argument("--ent-end", type=float, default=0.002)
     ap.add_argument("--z-loss", type=float, default=0.0, help="logit L2 z-loss on legal options to prevent logit blowup / softmax death (e.g. 2e-4)")
-    ap.add_argument("--ref-ckpt", default=None, help="frozen reference checkpoint (e.g. human BC) for annealed KL anchor KL(pi || pi_ref)")
-    ap.add_argument("--ref-kl-coef", type=float, default=0.0, help="weight on KL(pi || pi_ref) anchor (anneals linearly to 0 at --ref-kl-zero-win)")
+    ap.add_argument("--ref-ckpt", default=None, help="frozen reference checkpoint (e.g. human BC) for annealed KL anchor")
+    ap.add_argument("--ref-kl-coef", type=float, default=0.0, help="weight on KL anchor (anneals linearly to 0 at --ref-kl-zero-win)")
+    ap.add_argument("--ref-kl-mode", choices=["reverse", "forward", "sym"], default="reverse", help="reverse=KL(pi||ref), forward=KL(ref||pi) mass-covering anti-mode-collapse, sym=0.5*(rev+fwd)")
     ap.add_argument("--ref-kl-zero-win", type=float, default=0.60, help="recent_win rate at which ref_kl_coef reaches 0.0")
     ap.add_argument("--ema", type=float, default=0.995)
     ap.add_argument("--shuffles", type=int, default=2)
