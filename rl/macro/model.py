@@ -934,15 +934,8 @@ class StaticMacroRunner:
         self._gpool = torch.cuda.graph_pool_handle() if self.enabled else None
 
     def train_both(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119, max_opt: int = MAX_OPTIONS):
-        if not self.enabled or bt["glob"].shape[0] != self.train_b:
-            return self.net(bt, policy=True, both=True, trim=trim, k_pack=snap_k_pack(max_ent), max_opt=snap_max_opt(max_opt))
-        # Single static bucket for auxiliary V_state pass (only 4 mbs/upd -> avoids extra Inductor compiles!)
-        key = (119, MAX_OPTIONS)
-        fn = self._train_fns.get(key)
-        if fn is None:
-            fn = torch.compile(lambda b: self.net(b, policy=True, both=True, trim=None, k_pack=119, max_opt=MAX_OPTIONS), dynamic=False)
-            self._train_fns[key] = fn
-        return fn(bt)
+        # Runs only 4 mbs/upd (8% of minibatches); keeping it eager saves ~65s Inductor compile & ~4 GB VRAM!
+        return self.net(bt, policy=True, both=True, trim=trim, k_pack=snap_k_pack(max_ent), max_opt=snap_max_opt(max_opt))
 
     def train_pol(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119, max_opt: int = MAX_OPTIONS):
         kp = snap_k_pack(max_ent)

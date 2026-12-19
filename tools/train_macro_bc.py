@@ -586,8 +586,17 @@ def cmd_train(a):
         ck = torch.load(a.init, map_location="cpu", weights_only=False)
         net_args = ck.get("args", dict(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead))
     else:
-        net = MacroNet(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead).to(DEV).train()
-        net_args = dict(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead)
+        net = MacroNet(
+            d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
+            static_feats=a.static_feats, map_ctx=a.map_ctx,
+        ).to(DEV).train()
+        net_args = dict(
+            d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
+            static_feats=a.static_feats, map_ctx=a.map_ctx,
+        )
+        if a.init_emb_from_combat:
+            net.init_from_combat(a.init_emb_from_combat)
+            print(f"Initialized clean MacroNet embeddings from combat checkpoint: {a.init_emb_from_combat}", flush=True)
 
     ema_net = copy.deepcopy(net).eval()
     for p in ema_net.parameters():
@@ -702,7 +711,11 @@ def main():
     tr.add_argument("--d", type=int, default=192)
     tr.add_argument("--e", type=int, default=48)
     tr.add_argument("--layers", type=int, default=4)
-    tr.add_argument("--nhead", type=int, default=4)
+    tr.add_argument("--nhead", type=int, default=6)
+    tr.add_argument("--ffn-mult", type=int, default=2)
+    tr.add_argument("--static-feats", action="store_true")
+    tr.add_argument("--map-ctx", action="store_true")
+    tr.add_argument("--init-emb-from-combat", default=None)
     tr.add_argument("--epochs", type=int, default=16)
     tr.add_argument("--mb", type=int, default=256)
     tr.add_argument("--lr", type=float, default=5e-4)
