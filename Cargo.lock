@@ -330,21 +330,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "sts2diff"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "sts2sim",
-]
-
-[[package]]
-name = "sts2env"
+name = "sts2"
 version = "0.1.0"
 dependencies = [
  "rayon",
  "serde_json",
- "sts2diff",
- "sts2sim",
 ]
 
 [[package]]
@@ -355,16 +345,7 @@ dependencies = [
  "pyo3",
  "rayon",
  "serde_json",
- "sts2diff",
- "sts2env",
- "sts2sim",
-]
-
-[[package]]
-name = "sts2sim"
-version = "0.1.0"
-dependencies = [
- "serde_json",
+ "sts2",
 ]
 
 [[package]]

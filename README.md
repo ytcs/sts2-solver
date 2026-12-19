@@ -1,35 +1,38 @@
 # STS2 A10 Full-Run Solver
-Slay the Spire 2 (v0.115.0, Ascension 10 double Act 3 Boss, all 6 characters): a Rust combat simulator checked against the game's own code (`sts2sim`), batched GPU search (`FastSearch` + `StreamingCombatQueue`), a blind entity-transformer combat solver (`EntityTransformer`), and a full-run macro RL + human BC stack (`MacroNet` + `MapDAGEncoder`) targeting >90% / >99% / >99.9% A10 win rate. Plan, live metrics, and roadmap: `docs/plan.md`.
+
+Slay the Spire 2 (v0.115.0, Ascension 10 double Act 3 Boss, all 6 characters): a 2-crate Rust combat + macro simulator checked against the game's own code (`crates/sts2` + `crates/sts2py`), GPU-batched combat search (`FastSearch` + `StreamingCombatQueue`), an entity-transformer combat solver (`EntityTransformer` over `obs_v4`), and a macro RL/ExIt stack (`MacroNet` + `MapDAGEncoder` + `CombatOracle` + `AfterstateScorer`) targeting >90% / >99% / >99.9% A10 win rate.
 
 ## Setup
 ```bash
 cargo test --workspace --profile fast
-uv venv .venv && uv pip install maturin numpy --python .venv/Scripts/python.exe
-uv pip install torch --index-url https://download.pytorch.org/whl/cu130 --python .venv/Scripts/python.exe
-uv pip install triton-windows --python .venv/Scripts/python.exe   # torch.compile on Windows
-VIRTUAL_ENV=$PWD/.venv .venv/Scripts/maturin develop --release -m crates/sts2py/Cargo.toml --features obs_v4
+uv venv .venv && uv pip install maturin numpy torch
+VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop --release -m crates/sts2py/Cargo.toml
 export STS2_DEVICE=cuda
 ```
-Oracle (the real game's code headless; .NET 9, Steam app 2868840 installed): `dotnet build -c Release oracle/combat` (`oracle/combat/README.md`). No valid network until the v0.115 retrain (`docs/plan.md`).
+Oracle (headless game code; .NET 9, Steam app 2868840): `dotnet build -c Release oracle/combat` (`oracle/combat/README.md`).
 
-## Accuracy
-- Gate: `bash tools/gate.sh` passes for any simulator/search/env change (search + env checksums, oracle regression traces, RNG goldens, information contract, sync, look-ahead cache exactness). A deliberate behaviour change updates its checksum in the same commit.
-- Fuzz: `python tools/fuzz_gen_mix.py --n 1500 --seed r3 --out target/fz/r3 --jobs 6` (`docs/simulator.md`). Per-entity sweep: `tools/card_sweep.py`.
+## Verification
+- Gate (~10s): `bash tools/gate.sh` (search + env bit-identity checksums, oracle regression traces, RNG goldens, information contract, sync, look-ahead cache exactness, and Rust `macro_run` fidelity tests).
 
-## Training and evaluation
-- Combat Expert Iteration & PPO: `rl/exit.py collect|train`, `rl/ppo.py` (with static-bucket `torch.compile`, `HL_GAUSS_LUT`, `--patience` early stopping).
-- Human Macro BC & Real-Combat Macro PPO: `tools/train_macro_bc.py extract|train` (2-step `REST -> SMITH -> DECK_PICK("upgrade")` UI), `rl/macro/ppo.py --backend real --progress-mode convex` (`StreamingCombatQueue`, `~10 min/round` on RTX PRO 4500 Blackwell).
-- Full-Run A10 Evaluation & ExIt Harvesting: `rl/macro/dyna.py --use-shadow --use-search --cover --exact-turn --adaptive-search --deep-K 32 --futures 128 --conf-skip 0.96 --sh --save-exit ...`.
-- Promotion gates: held-out `human_a10_bench.json` A/B, `tools/death_gate.py`, `tools/power_coverage.py gate`, `tools/bench.py score|play`.
-- Pods: `scripts/pod_job.sh`, `pod_setup.sh`, `pod_guard.sh`.
+## Training & Evaluation
+- **Combat Eval**: `python -m rl.combat.eval --ckpt models/exit_v14.pt --fights target/codex/human_a10_bench.json --mode greedy|search`
+- **Combat ExIt**: `python -m rl.combat.train_exit collect|train ...` (`--cover --exact-turn --force-potions`)
+- **Combat PPO / Distill**: `python -m rl.combat.train_ppo ...`, `python -m rl.combat.distill ...`
+- **Macro Oracle**: `python -m rl.macro.oracle --cal-json ... --cal-meta ... --out models/pred_lite.pt`
+- **Macro BC**: `python -m rl.macro.train_bc --data target/codex/human_macro_bc_v7.npz --out models/macro_bc.pt`
+- **Macro Reverse-Act ExIt / PPO**: `python -m rl.macro.train_exit ...`, `python -m rl.macro.train_ppo ...`
+- **Full-Run A10 Eval**: `python -m rl.macro.eval --macro models/macro_v7_bc_clean.pt --combat models/exit_v14.pt --mode afterstate --combat-mode adaptive --use-shadow`
 
 ## Layout
 | path | what |
 |---|---|
-| `crates/` | `sts2sim` simulator, `sts2env` batch env + search, `sts2py` bindings, `sts2diff` differential tester |
-| `oracle/` | the game's code headless (`combat/`: traces, run replay, server), regression traces, RNG goldens |
-| `rl/` | network, outcome head, search driver, `Engine`, training, predictor |
-| `tools/` | gate, fuzz, generators, benches, promotion gates |
-| `scripts/` | pod scripts; `porting/` (rerun after a game update: `gen_defs.py`, `gen_ids.py`, `gen_relics.py`, `flag_multiplayer_cards.py`) |
-| `docs/` | `plan.md`, `simulator.md`, `solver.md`, `game-bugs.md`, `research/` (`evidence.md`, `game_code.md`) |
-| `data/`, `models/` | catalog, pools, bench / train sets; network pointers |
+| `crates/sts2` | Rust combat simulator, `obs_v4` encoder, `BatchEnv`/`StreamingCombatQueue`, `SearchEngine`, differential replayer (`sts2diff` bin), and full A10 `macro_run` engine |
+| `crates/sts2py` | PyO3 bindings (`import sts2`: `Sim`, `VecEnv`, `StreamingCombatQueue`, `BatchMacroEnv`, `_SearchEngine`) |
+| `rl/common` | Shared CUDA device/AMP, `BucketedGraphRunner`, `EMA`, `ckpt`, branchless PPO/KL/HL-Gauss losses |
+| `rl/combat` | `EntityTransformer`, `FastRollNet`, `heads` (`goals_to_worth`), `FastSearch` (zero-JSON `run_from_macro`), `eval`, `train_exit`, `train_ppo`, `distill` |
+| `rl/macro` | `MacroNet`, `MapDAGEncoder`, `PredLiteNet`, `CombatOracle`, `shadow`, `backends` (zero-JSON `RealCombatBackend`), `AfterstateScorer` & `CRNSearch`, `eval`, `train_bc`, `train_exit`, `train_ppo` |
+| `oracle/` | Headless game code (`combat/`), regression traces, RNG goldens |
+| `tools/` | `gate.sh`, `fetch_codex_replays.py` |
+| `scripts/` | Pod helpers & `porting/` generators (`gen_defs.py`, `gen_ids.py`, `gen_relics.py`, `gen_relic_mask.py`, `gen_card_powers.py`, `flag_multiplayer_cards.py`) |
+| `docs/` | `simulator.md`, `solver.md`, `game-bugs.md`, `guides/` |
+| `data/` | Game catalog, pools, ancients, events, relics |
