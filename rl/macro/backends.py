@@ -218,24 +218,36 @@ class OracleCombatBackend:
     def resolve(self, menv: sts2.BatchMacroEnv, combat_idxs: list[int], goals: dict[str, np.ndarray] | None = None) -> None:
         if not combat_idxs:
             return
-        # Use first oracle probe per env (actual pending encounter approximated by oracle hallway/boss/elite)
         pl_dict, _ = menv.encode_oracle_probes(combat_idxs)
+        obs = menv.encode_indices(combat_idxs)
         n = len(combat_idxs)
-        # First probe of each env is at uniform stride if we just build 1-per-env from pending meta;
-        # `encode_oracle_probes` returns ~6-8 probes/env; use hallway/elite/boss matching pending kind
-        P_all, PK_all, SR_all, R_all = self.oracle.predict_batch(pl_dict)
+        P_all, PK_all, _, _ = self.oracle.predict_batch(pl_dict)
         meta = {ei: (k, act, bp) for ei, k, act, bp in menv.pending_combat_meta(combat_idxs)}
         summ = menv.summary()
-        # Sample outcomes cleanly from matching probe rows (stride ~= len(P_all) // n)
-        stride = max(1, len(P_all) // max(1, n))
         ocs = np.empty(n, np.int8)
         hps = np.empty(n, np.int32)
         det = np.zeros((n, sts2.DETAILS_COLS), np.float32)
         n_sr = len(sts2.SETUP_RELICS)
         off_pot = 16 + n_sr
+        # Sentinel -1 preserves setup-relic counters & marks empty potion slots
+        det[:, 16:off_pot] = -1.0
+        det[:, off_pot:off_pot + MAX_POTIONS] = -1.0
+        pot_ids = pl_dict["pot_id"]
+        cursor = 0
         for i, ei in enumerate(combat_idxs):
             k, _, _ = meta.get(ei, (0, 0, 0))
-            base_row = min(len(P_all) - 1, i * stride + (0 if k == 0 else (1 if k == 1 else min(stride - 1, 2))))
+            el_len = max(1, int((obs["rem_elite_id"][i] > 0).sum()))
+            hp_cur = int(summ["hp"][ei])
+            mhp_cur = max(1, int(summ["max_hp"][ei]))
+            has_heal = int(hp_cur < mhp_cur)
+            if k == 0:
+                base_row = cursor
+            elif k == 1:
+                base_row = cursor + 1 + int(self.rng.integers(0, el_len))
+            else:
+                base_row = cursor + 1 + el_len
+            cursor += 3 + el_len + 2 * has_heal
+            base_row = min(len(P_all) - 1, base_row)
             p = P_all[base_row]
             p = p / max(float(p.sum()), 1e-8)
             cls = int(self.rng.choice(len(p), p=p))
@@ -244,7 +256,12 @@ class OracleCombatBackend:
                 hps[i] = 0
             else:
                 ocs[i] = 1
-                hps[i] = int(min(int(summ["max_hp"][ei]), max(1, round(float(H.CENTERS0[cls])))))
-            # Preserve potions unless low-prob win; write sentinel -1 for empty slots
-            det[i, off_pot:off_pot + MAX_POTIONS] = -1.0
+                hps[i] = int(min(mhp_cur, max(1, round(float(H.CENTERS0[cls])))))
+            # Sample per-slot potion survival from calibrated PredLiteNet PK head
+            out_slot = 0
+            for j in range(MAX_POTIONS):
+                pid = int(pot_ids[base_row, j]) - 1
+                if pid >= 0 and float(self.rng.random()) < float(PK_all[base_row, j]):
+                    det[i, off_pot + out_slot] = float(pid)
+                    out_slot += 1
         menv.apply_combat_rows(combat_idxs, ocs, hps, det)
