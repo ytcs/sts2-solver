@@ -2,7 +2,7 @@ use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray1, PyReadwriteAr
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 mod sim;
-use sts2env::{BatchEnv, CombatQueue, PoolScenario, RewardConfig, RoundRobinScenario, StepOut};
+use sts2env::{BatchEnv, CombatQueue, PoolScenario, RewardConfig, RoundRobinScenario, StepOut, StreamingCombatQueue};
 
 fn parse_scenarios(py: Python<'_>, scenarios_json: &[String], validate: bool) -> PyResult<Vec<(sts2sim::Scenario, sts2sim::ScenarioExtras)>> {
     use rayon::prelude::*;
@@ -612,15 +612,137 @@ impl CombatQueuePy {
     }
 }
 
+#[pyclass]
+struct StreamingCombatQueuePy {
+    q: StreamingCombatQueue,
+}
+
+#[pymethods]
+impl StreamingCombatQueuePy {
+    #[new]
+    #[pyo3(signature = (n_slots=256, max_steps=300, turn_cap=0))]
+    fn new(n_slots: usize, max_steps: u32, turn_cap: u32) -> PyResult<Self> {
+        let q = StreamingCombatQueue::try_new(n_slots, max_steps, turn_cap)
+            .map_err(|e| PyValueError::new_err(format!("cannot create streaming combat queue: {e:?}")))?;
+        Ok(StreamingCombatQueuePy { q })
+    }
+
+    fn n_slots(&self) -> usize {
+        self.q.n_slots()
+    }
+
+    fn active_count(&self) -> usize {
+        self.q.active_count()
+    }
+
+    fn completed_count(&self) -> usize {
+        self.q.completed_count()
+    }
+
+    fn clear(&mut self) {
+        self.q.clear();
+    }
+
+    fn enqueue(
+        &mut self,
+        py: Python<'_>,
+        scenarios_json: Vec<String>,
+        job_ids: PyReadonlyArray1<i32>,
+        seeds: PyReadonlyArray1<u64>,
+        mut obs: PyReadwriteArray2<f32>,
+        mut mask: PyReadwriteArray2<u8>,
+        mut slot_job: PyReadwriteArray1<i32>,
+        mut dec_rows: PyReadwriteArray1<i32>,
+    ) -> PyResult<(i32, i32, i32, i32, i32)> {
+        let jids = job_ids.as_slice().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let sds = seeds.as_slice().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        if scenarios_json.len() != jids.len() || scenarios_json.len() != sds.len() {
+            return Err(PyValueError::new_err("scenarios_json, job_ids, seeds length mismatch"));
+        }
+        let scs = parse_scenarios(py, &scenarios_json, true)?;
+        let items: Vec<_> = scs.into_iter().zip(jids.iter().copied()).zip(sds.iter().copied())
+            .map(|(((sc, ex), jid), sd)| (jid, sd, sc, ex))
+            .collect();
+        let o = obs.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let m = mask.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let sj = slot_job.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let dr = dec_rows.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let q = &mut self.q;
+        let meta = py.detach(|| q.enqueue(items, o, m, sj, dr)).map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
+        Ok((meta[0], meta[1], meta[2], meta[3], meta[4]))
+    }
+
+    fn step(
+        &mut self,
+        py: Python<'_>,
+        actions: PyReadonlyArray1<i32>,
+        mut obs: PyReadwriteArray2<f32>,
+        mut mask: PyReadwriteArray2<u8>,
+        mut slot_job: PyReadwriteArray1<i32>,
+        mut dec_rows: PyReadwriteArray1<i32>,
+    ) -> PyResult<(i32, i32, i32, i32, i32)> {
+        let a = actions.as_slice().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let o = obs.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let m = mask.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let sj = slot_job.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let dr = dec_rows.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let q = &mut self.q;
+        let meta = py.detach(|| q.step(a, o, m, sj, dr)).map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
+        Ok((meta[0], meta[1], meta[2], meta[3], meta[4]))
+    }
+
+    fn drain_done<'py>(
+        &mut self,
+        py: Python<'py>,
+    ) -> PyResult<(
+        Bound<'py, numpy::PyArray1<i32>>,
+        Bound<'py, numpy::PyArray1<i8>>,
+        Bound<'py, numpy::PyArray1<i32>>,
+        Bound<'py, numpy::PyArray2<f32>>,
+        Bound<'py, numpy::PyArray1<f32>>,
+        Bound<'py, numpy::PyArray1<f32>>,
+    )> {
+        use numpy::PyArrayMethods;
+        let done = self.q.drain_done();
+        let n = done.len();
+        let w = sts2env::DETAILS_COLS;
+        let mut jids = vec![0i32; n];
+        let mut ocs = vec![0i8; n];
+        let mut hps = vec![0i32; n];
+        let mut det = vec![0f32; n * w];
+        let mut e0 = vec![1f32; n];
+        let mut em = vec![1f32; n];
+        for (k, (jid, oc, hp, d, a0, am)) in done.into_iter().enumerate() {
+            jids[k] = jid;
+            ocs[k] = oc;
+            hps[k] = hp;
+            d.write_row(&mut det[k * w..(k + 1) * w]);
+            e0[k] = a0;
+            em[k] = am;
+        }
+        let det_arr = numpy::PyArray1::from_vec(py, det).reshape([n, w])?;
+        Ok((
+            numpy::PyArray1::from_vec(py, jids),
+            numpy::PyArray1::from_vec(py, ocs),
+            numpy::PyArray1::from_vec(py, hps),
+            det_arr,
+            numpy::PyArray1::from_vec(py, e0),
+            numpy::PyArray1::from_vec(py, em),
+        ))
+    }
+}
+
 #[pymodule]
 fn _sts2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BatchEnvPy>()?;
     m.add_class::<CombatQueuePy>()?;
+    m.add_class::<StreamingCombatQueuePy>()?;
     m.add_class::<SearchEnginePy>()?;
     m.add_class::<FightStartsPy>()?;
     m.add_class::<sim::Sim>()?;
     m.add("BatchEnv", m.getattr("BatchEnvPy")?)?;
     m.add("CombatQueue", m.getattr("CombatQueuePy")?)?;
+    m.add("StreamingCombatQueue", m.getattr("StreamingCombatQueuePy")?)?;
     m.add_function(wrap_pyfunction!(obs_size, m)?)?;
     m.add_function(wrap_pyfunction!(replay, m)?)?;
     m.add_function(wrap_pyfunction!(replay_rows, m)?)?;

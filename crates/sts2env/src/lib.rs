@@ -985,3 +985,330 @@ impl CombatQueue {
         Ok(())
     }
 }
+
+/// Persistent streaming queue-draining combat runner with Rust active-slot compaction and in-Rust `(E, L, dec_rows)`.
+/// Keeps `0..active` contiguous and pinned across waves so `enqueue()` / `step()` / `drain_done()` have
+/// zero wave-barrier tail-drains, zero per-wave reallocations, and zero Python `np.take` / `_obs_caps`.
+pub struct StreamingCombatQueue {
+    n_slots: usize,
+    max_steps: u32,
+    turn_cap: u32,
+    pool: &'static rayon::ThreadPool,
+    slots: Vec<QueueSlot>,
+    active: usize,
+    pending: std::sync::Mutex<std::collections::VecDeque<(i32, u64, Scenario, ScenarioExtras)>>,
+    completed: Vec<(i32, i8, i32, EpisodeDetails, f32, f32)>,
+}
+
+impl StreamingCombatQueue {
+    pub fn try_new(n_slots: usize, max_steps: u32, turn_cap: u32) -> Result<StreamingCombatQueue, EnvError> {
+        let pool = ENV_POOL
+            .get_or_init(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .stack_size(WORKER_STACK)
+                    .thread_name(|i| format!("sts2-env-{i}"))
+                    .build()
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| EnvError::Pool(e.clone()))?;
+        Ok(StreamingCombatQueue {
+            n_slots: n_slots.max(1),
+            max_steps,
+            turn_cap,
+            pool,
+            slots: Vec::with_capacity(n_slots.max(1)),
+            active: 0,
+            pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            completed: Vec::new(),
+        })
+    }
+
+    pub fn n_slots(&self) -> usize {
+        self.n_slots
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active
+    }
+
+    pub fn completed_count(&self) -> usize {
+        self.completed.len()
+    }
+
+    #[inline(never)]
+    fn advance_stream(
+        slot: &mut QueueSlot,
+        pending: &std::sync::Mutex<std::collections::VecDeque<(i32, u64, Scenario, ScenarioExtras)>>,
+        max_steps: u32,
+        turn_cap: u32,
+        obs: &mut [f32],
+        mask: &mut [u8],
+    ) {
+        let mut buf = sts2sim::engine::ActionBuf::new();
+        loop {
+            if slot.job < 0 {
+                return;
+            }
+            if let Some(oc) = check_end(&slot.cx, slot.steps, max_steps, turn_cap) {
+                let alive = oc == OUTCOME_WIN || oc == OUTCOME_TIMEOUT;
+                let hp_end = if alive { slot.cx.cr(0).hp } else { 0 };
+                let (det, _, _) = EpisodeDetails::of(&slot.cx, &slot.root, oc);
+                slot.done_buf.push((slot.job as usize, oc, hp_end, det, slot.ehp0, slot.min_ehp));
+                let next_item = {
+                    let mut q = pending.lock().unwrap();
+                    q.pop_front()
+                };
+                let Some((jid, seed, sc, ex)) = next_item else {
+                    slot.job = -1;
+                    return;
+                };
+                let ep = BatchEnv::episode_seed(seed, jid as usize, 0);
+                if slot.cx.reset_validated(&sc, &ex, ep, RngSet::from_run_seed_fast(ep)).is_err() {
+                    slot.cx.overflow |= sts2sim::state::ov::SCENARIO;
+                }
+                slot.root = exact::Root::of(&slot.cx);
+                slot.job = jid;
+                slot.steps = 0;
+                slot.ehp0 = sum_enemy_hp(&slot.cx).max(1.0);
+                slot.min_ehp = slot.ehp0;
+                continue;
+            }
+            let cur_ehp = sum_enemy_hp(&slot.cx);
+            if cur_ehp < slot.min_ehp {
+                slot.min_ehp = cur_ehp;
+            }
+            buf.clear();
+            let mut playable = 0u16;
+            slot.cx.legal_actions_ex(&mut buf, &mut playable);
+            if buf.len() == 1 && slot.steps < max_steps {
+                let only_a = buf.as_slice()[0];
+                if slot.cx.step(only_a) {
+                    slot.steps += 1;
+                    continue;
+                }
+            }
+            slot.cx.observe_ex(obs, Some(playable));
+            mask[..ACTION_SPACE].fill(0);
+            for a in buf.iter() {
+                mask[a.index()] = 1;
+            }
+            slot.cx.sync_overflow();
+            return;
+        }
+    }
+
+    fn flush_compact_meta(
+        &mut self,
+        end_idx: usize,
+        obs: &mut [f32],
+        mask: &mut [u8],
+        slot_job: &mut [i32],
+        dec_rows: &mut [i32],
+    ) -> [i32; 5] {
+        let osz = OBS;
+        for s in self.slots[..end_idx].iter_mut() {
+            for (ji, oc, hp, det, ehp0, min_ehp) in s.done_buf.drain(..) {
+                self.completed.push((ji as i32, oc, hp, det, ehp0, min_ehp));
+            }
+        }
+        // Swap-compact dead slots (job < 0) to back so [0..active] is always 100% contiguous
+        let mut ac = end_idx;
+        let mut i = 0;
+        while i < ac {
+            if self.slots[i].job < 0 {
+                ac -= 1;
+                if i < ac {
+                    self.slots.swap(i, ac);
+                    let src_o = ac * osz;
+                    let dst_o = i * osz;
+                    obs.copy_within(src_o..src_o + osz, dst_o);
+                    let src_m = ac * ACTION_SPACE;
+                    let dst_m = i * ACTION_SPACE;
+                    mask.copy_within(src_m..src_m + ACTION_SPACE, dst_m);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        self.active = ac;
+        let mut max_e: usize = 1;
+        let mut max_l: usize = 1;
+        let mut n_dec: usize = 0;
+        let dcap = dec_rows.len();
+        for (k, s) in self.slots[..ac].iter().enumerate() {
+            slot_job[k] = s.job;
+            let ne = s.cx.enemies.len();
+            if ne > max_e {
+                max_e = ne;
+            }
+            let nl = s.cx.player.draw.len().max(s.cx.player.discard.len()).max(s.cx.player.exhaust.len());
+            if nl > max_l {
+                max_l = nl;
+            }
+            if s.cx.decision.is_some() {
+                if n_dec < dcap {
+                    dec_rows[n_dec] = k as i32;
+                }
+                n_dec += 1;
+            }
+        }
+        [ac as i32, self.completed.len() as i32, max_e as i32, max_l as i32, n_dec as i32]
+    }
+
+    pub fn enqueue(
+        &mut self,
+        items: Vec<(i32, u64, Scenario, ScenarioExtras)>,
+        obs: &mut [f32],
+        mask: &mut [u8],
+        slot_job: &mut [i32],
+        dec_rows: &mut [i32],
+    ) -> Result<[i32; 5], EnvError> {
+        let osz = OBS;
+        if obs.len() < self.n_slots * osz || mask.len() < self.n_slots * ACTION_SPACE || slot_job.len() < self.n_slots {
+            return Err(EnvError::Buffer("StreamingCombatQueue buffer too small"));
+        }
+        {
+            let mut q = self.pending.lock().unwrap();
+            for it in items {
+                q.push_back(it);
+            }
+        }
+        let free = self.n_slots.saturating_sub(self.active);
+        let mut to_load = Vec::with_capacity(free);
+        if free > 0 {
+            let mut q = self.pending.lock().unwrap();
+            while to_load.len() < free {
+                if let Some(it) = q.pop_front() {
+                    to_load.push(it);
+                } else {
+                    break;
+                }
+            }
+        }
+        let n_load = to_load.len();
+        if n_load > 0 {
+            let start = self.active;
+            let end = start + n_load;
+            // Grow slots vector up to `end` if needed
+            let existing = self.slots.len();
+            let reuse_end = end.min(existing);
+            let n_reuse = reuse_end.saturating_sub(start);
+            let mut load_iter = to_load.into_iter();
+            let reuse_items: Vec<_> = load_iter.by_ref().take(n_reuse).collect();
+            let new_items: Vec<_> = load_iter.collect();
+
+            let pending = &self.pending;
+            let max_steps = self.max_steps;
+            let turn_cap = self.turn_cap;
+
+            if n_reuse > 0 {
+                let slots_slice = &mut self.slots[start..reuse_end];
+                let obs_slice = &mut obs[start * osz..reuse_end * osz];
+                let mask_slice = &mut mask[start * ACTION_SPACE..reuse_end * ACTION_SPACE];
+                self.pool.install(|| {
+                    slots_slice
+                        .par_iter_mut()
+                        .zip(reuse_items.into_par_iter())
+                        .zip(obs_slice.par_chunks_mut(osz))
+                        .zip(mask_slice.par_chunks_mut(ACTION_SPACE))
+                        .for_each(|(((slot, (jid, seed, sc, ex)), o), mk)| {
+                            let ep = BatchEnv::episode_seed(seed, jid as usize, 0);
+                            if slot.cx.reset_validated(&sc, &ex, ep, RngSet::from_run_seed_fast(ep)).is_err() {
+                                slot.cx.overflow |= sts2sim::state::ov::SCENARIO;
+                            }
+                            slot.root = exact::Root::of(&slot.cx);
+                            slot.job = jid;
+                            slot.steps = 0;
+                            slot.ehp0 = sum_enemy_hp(&slot.cx).max(1.0);
+                            slot.min_ehp = slot.ehp0;
+                            Self::advance_stream(slot, pending, max_steps, turn_cap, o, mk);
+                        });
+                });
+            }
+            if !new_items.is_empty() {
+                let new_start = reuse_end;
+                let obs_slice = &mut obs[new_start * osz..end * osz];
+                let mask_slice = &mut mask[new_start * ACTION_SPACE..end * ACTION_SPACE];
+                let created: Result<Vec<QueueSlot>, ScenarioError> = self.pool.install(|| {
+                    new_items
+                        .into_par_iter()
+                        .zip(obs_slice.par_chunks_mut(osz))
+                        .zip(mask_slice.par_chunks_mut(ACTION_SPACE))
+                        .map(|(((jid, seed, mut sc, ex), o), mk)| {
+                            let ep = BatchEnv::episode_seed(seed, jid as usize, 0);
+                            sc.run_seed = ep;
+                            sc.rng = RngSet::from_run_seed_fast(ep);
+                            let cx = Combat::try_new_with(&sc, &ex)?;
+                            let root = exact::Root::of(&cx);
+                            let ehp0 = sum_enemy_hp(&cx).max(1.0);
+                            let mut slot = QueueSlot { cx, root, job: jid, steps: 0, ehp0, min_ehp: ehp0, done_buf: Vec::new() };
+                            Self::advance_stream(&mut slot, pending, max_steps, turn_cap, o, mk);
+                            Ok(slot)
+                        })
+                        .collect()
+                });
+                self.slots.extend(created?);
+            }
+            return Ok(self.flush_compact_meta(end, obs, mask, slot_job, dec_rows));
+        }
+        Ok(self.flush_compact_meta(self.active, obs, mask, slot_job, dec_rows))
+    }
+
+    pub fn step(
+        &mut self,
+        actions: &[i32],
+        obs: &mut [f32],
+        mask: &mut [u8],
+        slot_job: &mut [i32],
+        dec_rows: &mut [i32],
+    ) -> Result<[i32; 5], EnvError> {
+        let ac = self.active;
+        if ac == 0 {
+            return Ok([0, self.completed.len() as i32, 1, 1, 0]);
+        }
+        let osz = OBS;
+        if actions.len() < ac || obs.len() < self.n_slots * osz || mask.len() < self.n_slots * ACTION_SPACE || slot_job.len() < self.n_slots {
+            return Err(EnvError::Buffer("StreamingCombatQueue buffer too small"));
+        }
+        let pending = &self.pending;
+        let max_steps = self.max_steps;
+        let turn_cap = self.turn_cap;
+        let slots_slice = &mut self.slots[..ac];
+        let obs_slice = &mut obs[..ac * osz];
+        let mask_slice = &mut mask[..ac * ACTION_SPACE];
+        self.pool.install(|| {
+            slots_slice
+                .par_iter_mut()
+                .zip(actions[..ac].par_iter())
+                .zip(obs_slice.par_chunks_mut(osz))
+                .zip(mask_slice.par_chunks_mut(ACTION_SPACE))
+                .for_each(|(((slot, &a), o), mk)| {
+                    if slot.job < 0 || a < 0 {
+                        return;
+                    }
+                    if let Some(act) = Action::from_index(a as usize) {
+                        if slot.cx.step(act) {
+                            slot.steps += 1;
+                        }
+                    }
+                    Self::advance_stream(slot, pending, max_steps, turn_cap, o, mk);
+                });
+        });
+        Ok(self.flush_compact_meta(ac, obs, mask, slot_job, dec_rows))
+    }
+
+    pub fn drain_done(&mut self) -> Vec<(i32, i8, i32, EpisodeDetails, f32, f32)> {
+        std::mem::take(&mut self.completed)
+    }
+
+    pub fn clear(&mut self) {
+        self.active = 0;
+        self.pending.lock().unwrap().clear();
+        self.completed.clear();
+        for s in &mut self.slots {
+            s.job = -1;
+            s.done_buf.clear();
+        }
+    }
+}

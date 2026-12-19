@@ -129,6 +129,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
     envs = [MacroRunEnv(seed=_next_seed(), character=character, single_boss=single_boss) for _ in range(n_local)]
     env_t = np.zeros(n_local, np.int32)
     pending_combat = np.zeros(n_local, np.bool_)
+    in_flight_combat = np.zeros(n_local, np.bool_)
     T = 0
     last_phi_sig: list[Any] = [None] * n_local
     REAL_PROBES = ((2, 42, "AEONGLASS_BOSS"), (2, 42, "QUEEN_BOSS"), (2, 42, "TEST_SUBJECT_BOSS"))
@@ -197,7 +198,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
         return changed
 
     def _encode_dec(need_phi: bool = False):
-        dec_idx = [i for i in range(n_local) if env_t[i] < T and not pending_combat[i]]
+        dec_idx = [i for i in range(n_local) if env_t[i] < T and not pending_combat[i] and not in_flight_combat[i]]
         n_comb = int(pending_combat.sum())
         if not dec_idx:
             return dec_idx, None, None, n_comb, (1, 1, 1)
@@ -224,6 +225,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                 need_phi = bool(cmd[2]) if len(cmd) > 2 else False
                 env_t.fill(0)
                 pending_combat.fill(False)
+                in_flight_combat.fill(False)
                 pbrs_cur = 0
                 dead_probes = []
                 if pred_lite and shm_cur_phi is not None:
@@ -239,6 +241,9 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                     ti = int(env_t[i])
                     gi = offset_w + i
                     e.step(int(acts_np[pos]))
+                    if real_combat:
+                        while e.stage == "combat" and not e.done and e.pending_combat and e.pending_combat.get("fur_coat"):
+                            e.apply_combat_result(won=True, hp_end=e.hp, pots_kept_mask=(1 << len(e.potions)) - 1)
                     if e.done:
                         _finish_done(e, ti, gi, prog_w, char_probs, ep_stats)
                         env_t[i] = ti + 1
@@ -251,7 +256,8 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                 next_dec, next_t, next_phi, next_nc, next_trim = _encode_dec(need_phi)
                 conn.send((ep_stats, next_dec, next_t, next_phi, next_nc, next_trim))
             elif op == "COMBAT_PREP":
-                _, need_shadow = cmd
+                need_shadow = bool(cmd[1])
+                stream_mode = bool(cmd[2]) if len(cmd) > 2 else False
                 c_idx = [i for i in range(n_local) if pending_combat[i]]
                 active_c = []
                 fur_done = []
@@ -265,6 +271,10 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                             active_c.append(i)
                     else:
                         active_c.append(i)
+                if stream_mode:
+                    for i in active_c:
+                        pending_combat[i] = False
+                        in_flight_combat[i] = True
                 c_envs = [envs[i] for i in active_c]
                 if pred_lite and pl_comb is not None:
                     for i, e in zip(active_c, c_envs):
@@ -278,7 +288,8 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                 sh_pack = build_shadow_queries(c_envs, fast=True) if (need_shadow and c_envs) else None
                 conn.send((active_c, fur_done, scens, sh_pack, room_meta))
             elif op == "COMBAT_APPLY_REAL":
-                _, active_c, fur_done, res_pack, prog_w, char_probs, need_phi = cmd
+                active_c, fur_done, res_pack, prog_w, char_probs, need_phi = cmd[1:7]
+                stream_mode = bool(cmd[7]) if len(cmd) > 7 else False
                 ep_stats = []
                 still_c = False
                 for i in fur_done:
@@ -291,6 +302,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                         shm_rew[ti, gi] = 0.0
                         shm_done[ti, gi] = 0.0
                     pending_combat[i] = False
+                    in_flight_combat[i] = False
                     env_t[i] = ti + 1
                 if active_c:
                     ocs_w, hps_w, det_w = res_pack
@@ -298,6 +310,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                     has_lost = det_w.shape[1] >= _off_lost + 4
                 for j, i in enumerate(active_c):
                     e = envs[i]
+                    in_flight_combat[i] = False
                     oc = int(ocs_w[j])
                     d = det_w[j]
                     e.apply_combat_result(
@@ -311,7 +324,9 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                         lost_chunks=d[_off_lost:_off_lost + 4].copy() if has_lost else None,
                     )
                     if e.stage == "combat" and not e.done:
-                        still_c = True
+                        pending_combat[i] = True
+                        if not stream_mode:
+                            still_c = True
                     else:
                         ti = int(env_t[i])
                         gi = offset_w + i
@@ -573,17 +588,17 @@ class ParallelMacroPool:
                 active.append(w)
         return active
 
-    def combat_prep_send(self, ws: list[int], need_shadow: bool):
+    def combat_prep_send(self, ws: list[int], need_shadow: bool, stream: bool = False):
         for w in ws:
-            self.conns[w].send(("COMBAT_PREP", need_shadow))
+            self.conns[w].send(("COMBAT_PREP", need_shadow, stream))
 
     def combat_apply_send(self, ws: list[int], payloads: list[tuple], prog_w: float, char_probs, need_phi: bool = False):
         for w, (active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w) in zip(ws, payloads):
             self.conns[w].send(("COMBAT_APPLY", active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w, prog_w, char_probs, need_phi))
 
-    def combat_apply_real_send(self, ws: list[int], payloads: list[tuple], prog_w: float, char_probs, need_phi: bool = False):
+    def combat_apply_real_send(self, ws: list[int], payloads: list[tuple], prog_w: float, char_probs, need_phi: bool = False, stream: bool = False):
         for w, (active_c, fur_done, rows_w) in zip(ws, payloads):
-            self.conns[w].send(("COMBAT_APPLY_REAL", active_c, fur_done, rows_w, prog_w, char_probs, need_phi))
+            self.conns[w].send(("COMBAT_APPLY_REAL", active_c, fur_done, rows_w, prog_w, char_probs, need_phi, stream))
 
     def recv_ws(self, ws: list[int]) -> dict[int, Any]:
         return {w: self.conns[w].recv() for w in ws}

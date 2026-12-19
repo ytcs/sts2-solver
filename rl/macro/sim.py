@@ -960,13 +960,18 @@ class MacroRunEnv:
                 self._refresh_shop_options()
             elif return_screen == "rest":
                 self._finish_rest_option("COOK")
+            elif return_screen == "rest_smith":
+                self._finish_rest_option("SMITH")
             else:
                 self._drain_queue_or_map()
             return
         self.screen = "DECK_PICK"
         self.stage = "decision"
-        # Prioritize removable curses first, then non-basic or basic cleanly so all fit in MAX_OPTIONS=32
-        cands.sort(key=lambda ic: (0 if ic[1].cid in REMOVABLE_CURSES else (1 if ic[1].cid.startswith(("STRIKE_", "DEFEND_")) else 2)))
+        # Prioritize non-basic cards for upgrade, and removable curses/basics for remove/transform
+        if mode == "upgrade":
+            cands.sort(key=lambda ic: (1 if ic[1].cid.startswith(("STRIKE_", "DEFEND_")) else 0))
+        else:
+            cands.sort(key=lambda ic: (0 if ic[1].cid in REMOVABLE_CURSES else (1 if ic[1].cid.startswith(("STRIKE_", "DEFEND_")) else 2)))
         opt_kind = "REMOVE" if mode == "remove" else ("UPGRADE" if mode == "upgrade" else "CARD")
         opts = []
         mode_nums = (
@@ -1020,19 +1025,11 @@ class MacroRunEnv:
         if "WUPPY" in self.relics and self.wuppy_hp < self.wuppy_max_hp and "RESTORE" not in self._rest_taken:
             opts.append(RunOption("REST_SPECIAL", payload="RESTORE", relic_id=RELIC_ID["WUPPY"] + 1, nums=(0, 1, 1, 0, 0, 0)))
 
-        # SMITH (all unique upgradable cards, prioritizing non-basic cards so Act 2/3 additions are never truncated!)
+        # SMITH: single option beside HEAL (matches live STS2 UI -> opens DECK_PICK("upgrade") sub-screen; avoids SMITH probability mass dilution!)
         if "SMITH" not in self._rest_taken:
-            seen_u = set()
-            up_cands = []
-            for idx, c in enumerate(self.deck):
-                if self._is_upgradable(c) and (c.cid, c.upgrade) not in seen_u:
-                    seen_u.add((c.cid, c.upgrade))
-                    up_cands.append((idx, c))
-            up_cands.sort(key=lambda ic: (1 if ic[1].cid.startswith(("STRIKE_", "DEFEND_")) else 0))
-            for idx, c in up_cands:
-                if len(opts) >= MAX_OPTIONS:
-                    break
-                opts.append(RunOption("UPGRADE", payload=idx, card_id=CARD_ID[c.cid] + 1, upgrade=c.upgrade))
+            n_upg = sum(1 for c in self.deck if self._is_upgradable(c))
+            if n_upg > 0:
+                opts.append(RunOption("UPGRADE", payload="SMITH", nums=(min(n_upg, 20) / 20.0, self.hp / max(1, self.max_hp), 0, 0, 0, 0)))
         if not opts:
             self._drain_queue_or_map()
             return
@@ -2230,8 +2227,11 @@ class MacroRunEnv:
                         self._add_potion_or_queue(self._draw_potion())
                 self._finish_rest_option("HEAL")
             elif opt.kind == "UPGRADE":
-                self.deck[int(opt.payload)].upgrade += 1
-                self._finish_rest_option("SMITH")
+                if opt.payload == "SMITH":
+                    self._open_deck_pick("upgrade", cost=0, return_screen="rest_smith")
+                else:
+                    self.deck[int(opt.payload)].upgrade += 1
+                    self._finish_rest_option("SMITH")
             elif opt.kind == "REST_SPECIAL":
                 tag = opt.payload
                 if tag == "DIG":
@@ -2333,6 +2333,8 @@ class MacroRunEnv:
                 self._refresh_shop_options()
             elif ret == "rest":
                 self._finish_rest_option("COOK")
+            elif ret == "rest_smith":
+                self._finish_rest_option("SMITH")
             else:
                 self._drain_queue_or_map()
         elif scr == "EVENT":
@@ -2641,6 +2643,11 @@ class RealCombatBackend:
         self._pin_rows = None
         self._pin_rw = None
         self._step_pool = None
+        self._sq = None
+        self._sq_metas = None
+        self._stream_g = None
+        self._stream_n = 0
+        self._stream_rr = 0
 
     def _get_fs(self, no_w: bool, M: int, K: int, cover: bool, exact_turn: bool, futures: int | None = None, conf_skip: float | None = None, groups: int = 2, record: bool = False, sh: bool | None = None):
         from fastsearch import FastSearch
@@ -2811,74 +2818,288 @@ class RealCombatBackend:
             acts[ix] = self._policy_argmax(obs, mask, g_t, ix, goal_idx=jx)
         return acts
 
+    def _ensure_sq(self):
+        if self._sq is None:
+            pin = (self.device.type == "cuda")
+            self._sq = [
+                sts2.StreamingCombatQueue(n_slots=256, max_steps=300, turn_cap=H.TURN_CAP, pin_cuda=pin),
+                sts2.StreamingCombatQueue(n_slots=256, max_steps=300, turn_cap=H.TURN_CAP, pin_cuda=pin),
+            ]
+            self._sq_metas = [(0, 0, 1, 1, 0), (0, 0, 1, 1, 0)]
+        return self._sq
+
+    def _policy_argmax_sq(self, q, g_t: dict[str, Any] | None, meta: tuple[int, int, int, int, int]) -> np.ndarray:
+        """Zero-copy pinned GPU policy argmax directly from Rust-compacted StreamingCombatQueue buffers."""
+        import torch
+        ac, _nd, raw_e, raw_l, n_dec = meta
+        if ac <= 0:
+            return np.zeros(0, np.int32)
+        E_b = 4 if raw_e <= 4 else (8 if raw_e <= 8 else self._enemy_max)
+        L_b = 32 if raw_l <= 32 else 64
+        use_amp = (self.device.type == "cuda")
+        cap = self._pol_buckets[-1]
+        if use_amp and q._pinned and ac <= cap and self.is_eg and g_t is not None:
+            self._ensure_pinned(q.obs.shape[1], q.mask.shape[1])
+            dec_mode = 0 if n_dec == 0 else (16 if n_dec <= 16 else -1)
+            b_st = next(b for b in self._pol_buckets if b >= ac)
+            gkey = (b_st, E_b, L_b, dec_mode)
+            entry = self._pol_graphs.get(gkey)
+            if entry is None:
+                st_o = torch.zeros((b_st, q.obs.shape[1]), dtype=torch.float32, device=self.device)
+                st_m = torch.ones((b_st, q.mask.shape[1]), dtype=torch.uint8, device=self.device)
+                st_g = {k: torch.zeros((b_st,) + v.shape[1:], dtype=v.dtype, device=self.device) for k, v in g_t.items()}
+                st_rows = torch.zeros((16,), dtype=torch.int64, device=self.device) if dec_mode == 16 else None
+                st_rw = torch.zeros((16,), dtype=torch.float32, device=self.device) if dec_mode == 16 else None
+                kw = dict(value=False, goals=st_g, E=E_b, L=L_b)
+                if dec_mode == 16:
+                    kw["rows"] = st_rows
+                    kw["rows_w"] = st_rw
+                else:
+                    kw["has_dec"] = (dec_mode < 0)
+                s = torch.cuda.Stream()
+                s.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(s), torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    for _ in range(3):
+                        self.net(st_o, st_m, **kw)[0].argmax(1).to(torch.int32)
+                torch.cuda.current_stream().wait_stream(s)
+                cg = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(cg, pool=self._gpool), torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    st_out = self.net(st_o, st_m, **kw)[0].argmax(1).to(torch.int32)
+                entry = (cg, st_o, st_m, st_g, st_rows, st_rw, st_out)
+                self._pol_graphs[gkey] = entry
+            cg, st_o, st_m, st_g, st_rows, st_rw, st_out = entry
+            st_o[:ac].copy_(q.obs_t[:ac], non_blocking=True)
+            st_m[:ac].copy_(q.mask_t[:ac], non_blocking=True)
+            idx_t = q.slot_job_t[:ac].to(self.device, non_blocking=True).long()
+            for k, v in g_t.items():
+                st_g[k][:ac].copy_(v[idx_t], non_blocking=True)
+            if dec_mode == 16:
+                rn = self._pin_rows.numpy()
+                rwn = self._pin_rw.numpy()
+                rn.fill(0)
+                rwn.fill(0.0)
+                rn[:n_dec] = q.dec_rows[:n_dec]
+                rwn[:n_dec] = 1.0
+                st_rows.copy_(self._pin_rows, non_blocking=True)
+                st_rw.copy_(self._pin_rw, non_blocking=True)
+            cg.replay()
+            return st_out[:ac].cpu().numpy()
+        obs_b = q.obs[:ac]
+        mask_b = q.mask[:ac]
+        ot = (q.obs_t[:ac].to(self.device, non_blocking=True) if q._pinned else torch.from_numpy(obs_b).to(self.device, non_blocking=True))
+        mt = (q.mask_t[:ac].to(self.device, non_blocking=True) if q._pinned else torch.from_numpy(mask_b).to(self.device, non_blocking=True))
+        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+            if self.is_eg and g_t is not None:
+                j_t = (q.slot_job_t[:ac].to(self.device, non_blocking=True).long() if q._pinned else torch.from_numpy(q.slot_job[:ac].astype(np.int64)).to(self.device, non_blocking=True))
+                gb = {k: v[j_t] for k, v in g_t.items()}
+                lg = self.net(ot, mt, value=False, goals=gb, E=E_b, L=L_b, has_dec=(n_dec > 0))[0]
+            else:
+                lg = self.net(ot, mt, value=False, E=E_b, L=L_b, has_dec=(n_dec > 0))[0]
+        return lg.argmax(1).cpu().numpy().astype(np.int32)
+
+    def stream_reset(self, n_envs: int):
+        """Reset persistent 2-half streaming queues & fixed `(n_envs, ...)` GPU goals buffer for a rollout."""
+        import torch
+        qs = self._ensure_sq()
+        for q in qs:
+            q.clear()
+        self._sq_metas = [(0, 0, 1, 1, 0), (0, 0, 1, 1, 0)]
+        self._stream_rr = 0
+        if self.is_eg and (self._stream_g is None or self._stream_n != n_envs):
+            self._stream_n = int(n_envs)
+            self._stream_g = {
+                "hp_knots": torch.zeros((n_envs, H.HP_KNOTS), dtype=torch.float32, device=self.device),
+                "global_w": torch.zeros((n_envs, H.N_GLOBAL_W), dtype=torch.float32, device=self.device),
+                "pot_keep": torch.zeros((n_envs, MAX_POTIONS), dtype=torch.float32, device=self.device),
+                "relic_goals": torch.zeros((n_envs, len(SETUP_RELICS), 2), dtype=torch.float32, device=self.device),
+            }
+
+    def stream_active(self) -> int:
+        if self._sq_metas is None:
+            return 0
+        return int(self._sq_metas[0][0] + self._sq_metas[1][0])
+
+    def stream_enqueue(self, job_ids: np.ndarray, scens: list, room_meta: list[tuple[str, int, int]],
+                       sub_goals: dict[str, np.ndarray] | None, seeds: np.ndarray):
+        """Enqueue newly entered real combats into the lighter of the two 256-slot persistent queues."""
+        import torch
+        n = len(scens)
+        if n == 0:
+            return
+        qs = self._ensure_sq()
+        if self.is_eg and self._stream_g is not None:
+            g_np = sub_goals if sub_goals is not None else self._default_room_goals_meta(room_meta)
+            j_t = torch.from_numpy(np.asarray(job_ids, np.int64)).to(self.device, non_blocking=True)
+            for k, v in g_np.items():
+                self._stream_g[k][j_t] = torch.from_numpy(v).to(self.device, non_blocking=True)
+        # Split across the two 256-slot halves to keep both halves balanced for 2-half Rust/GPU overlap
+        ac0, ac1 = self._sq_metas[0][0], self._sq_metas[1][0]
+        if n >= 2 and self.device.type == "cuda":
+            # Target equalized loads across the two halves
+            diff = ac1 - ac0
+            n0 = max(0, min(n, (n + diff) // 2))
+            if n0 == 0 and ac0 <= ac1:
+                n0 = n // 2
+            elif n0 == n and ac1 < ac0:
+                n0 = n // 2
+            if n0 > 0:
+                self._sq_metas[0] = qs[0].enqueue(scens[:n0], job_ids[:n0], seeds[:n0])
+            if n0 < n:
+                self._sq_metas[1] = qs[1].enqueue(scens[n0:], job_ids[n0:], seeds[n0:])
+        else:
+            h = 0 if ac0 <= ac1 else 1
+            self._sq_metas[h] = qs[h].enqueue(scens, job_ids, seeds)
+
+    def stream_step_until(self, min_done: int = 48, max_iters: int = 16):
+        """Step persistent 2-half streaming queues with Rust/GPU overlap until >= `min_done` fights complete."""
+        import torch
+        from concurrent.futures import ThreadPoolExecutor
+        qs = self._ensure_sq()
+        metas = self._sq_metas
+        g_t = self._stream_g if self.is_eg else None
+        tot_ac = metas[0][0] + metas[1][0]
+        tot_done = metas[0][1] + metas[1][1]
+        if tot_ac > 0 and tot_done < min_done:
+            with torch.no_grad():
+                if metas[0][0] > 0 and metas[1][0] > 0 and self.device.type == "cuda":
+                    if self._step_pool is None:
+                        self._step_pool = ThreadPoolExecutor(max_workers=1)
+                    cur, nxt = 0, 1
+                    acts = [None, None]
+                    acts[cur] = self._policy_argmax_sq(qs[cur], g_t, metas[cur])
+                    fut = self._step_pool.submit(qs[cur].step, acts[cur])
+                    iters = 0
+                    while True:
+                        has_nxt = metas[nxt][0] > 0
+                        if has_nxt:
+                            acts[nxt] = self._policy_argmax_sq(qs[nxt], g_t, metas[nxt])
+                        metas[cur] = fut.result()
+                        iters += 1
+                        tot_ac = metas[0][0] + metas[1][0]
+                        tot_done = metas[0][1] + metas[1][1]
+                        if tot_ac == 0 or tot_done >= min_done or (iters >= max_iters and tot_done > 0):
+                            if has_nxt and metas[nxt][0] > 0:
+                                metas[nxt] = qs[nxt].step(acts[nxt])
+                            break
+                        if has_nxt and metas[nxt][0] > 0:
+                            cur, nxt = nxt, cur
+                            fut = self._step_pool.submit(qs[cur].step, acts[cur])
+                        else:
+                            while metas[cur][0] > 0:
+                                acts[cur] = self._policy_argmax_sq(qs[cur], g_t, metas[cur])
+                                metas[cur] = qs[cur].step(acts[cur])
+                                iters += 1
+                                tot_done = metas[0][1] + metas[1][1]
+                                if tot_done >= min_done or (iters >= max_iters and tot_done > 0):
+                                    break
+                            break
+                else:
+                    h = 0 if metas[0][0] > 0 else 1
+                    iters = 0
+                    while metas[h][0] > 0:
+                        a_h = self._policy_argmax_sq(qs[h], g_t, metas[h])
+                        metas[h] = qs[h].step(a_h)
+                        iters += 1
+                        tot_done = metas[0][1] + metas[1][1]
+                        if tot_done >= min_done or (iters >= max_iters and tot_done > 0):
+                            break
+        # Drain all completed fights from both halves
+        d_parts = []
+        for h in (0, 1):
+            if metas[h][1] > 0:
+                d_parts.append(qs[h].drain_done())
+                m = metas[h]
+                metas[h] = (m[0], 0, m[2], m[3], m[4])
+        if not d_parts:
+            return (np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros((0, sts2.DETAILS_COLS), np.float32))
+        if len(d_parts) == 1:
+            j, oc, hp, det, _, _ = d_parts[0]
+            return j, oc, hp, det
+        return (
+            np.concatenate([p[0] for p in d_parts], axis=0),
+            np.concatenate([p[1] for p in d_parts], axis=0),
+            np.concatenate([p[2] for p in d_parts], axis=0),
+            np.concatenate([p[3] for p in d_parts], axis=0),
+        )
+
     def _run_vec_policy(self, scens: list[dict], seed: int, g_np: dict[str, np.ndarray] | None, track_ehp: bool = False):
-        """Queue-draining greedy combat rollout with in-Rust forced-action auto-skip and 2-half Rust/GPU overlap."""
+        """Zero-copy persistent pinned StreamingCombatQueue rollout with in-Rust auto-skip and 2-half Rust/GPU overlap."""
         import torch
         from concurrent.futures import ThreadPoolExecutor
         n = len(scens)
         if n == 0:
             return (np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros((0, sts2.DETAILS_COLS), np.float32), None, None)
 
+        qs = self._ensure_sq()
+        qs[0].clear()
+        qs[1].clear()
+        self._sq_metas = [(0, 0, 1, 1, 0), (0, 0, 1, 1, 0)]
+        g_t = ({k: torch.from_numpy(v).to(self.device) for k, v in g_np.items()} if (self.is_eg and g_np is not None) else None)
+
         if n >= 128 and self.device.type == "cuda":
             if self._step_pool is None:
                 self._step_pool = ThreadPoolExecutor(max_workers=1)
             mid = n // 2
-            slices = ((0, mid), (mid, n))
-            qs = [
-                sts2.CombatQueue(scens[s0:s1], n_slots=min(s1 - s0, 256), seed=int(seed) + h * 1000003, max_steps=300, turn_cap=H.TURN_CAP)
-                for h, (s0, s1) in enumerate(slices)
-            ]
-            obss, masks, sjs, act_cnts = [], [], [], []
-            for q in qs:
-                o, m, sj, ac = q.reset()
-                obss.append(o)
-                masks.append(m)
-                sjs.append(sj)
-                act_cnts.append(ac)
-            g_ts = [
-                ({k: torch.from_numpy(val[s0:s1]).to(self.device) for k, val in g_np.items()} if (self.is_eg and g_np is not None) else None)
-                for s0, s1 in slices
+            j0 = np.arange(0, mid, dtype=np.int32)
+            j1 = np.arange(mid, n, dtype=np.int32)
+            sd0 = np.full(mid, int(seed), dtype=np.uint64)
+            sd1 = np.full(n - mid, int(seed) + 1000003, dtype=np.uint64)
+            metas = [
+                qs[0].enqueue(scens[:mid], j0, sd0),
+                qs[1].enqueue(scens[mid:], j1, sd1),
             ]
             acts = [None, None]
             with torch.no_grad():
-                if act_cnts[0] > 0 or act_cnts[1] > 0:
-                    cur = 0 if act_cnts[0] > 0 else 1
+                if metas[0][0] > 0 or metas[1][0] > 0:
+                    cur = 0 if metas[0][0] > 0 else 1
                     nxt = 1 - cur
-                    acts[cur] = self._compute_acts_q(obss[cur], masks[cur], sjs[cur], g_ts[cur])
+                    acts[cur] = self._policy_argmax_sq(qs[cur], g_t, metas[cur])
                     fut = self._step_pool.submit(qs[cur].step, acts[cur])
                     while True:
-                        if act_cnts[nxt] > 0:
-                            acts[nxt] = self._compute_acts_q(obss[nxt], masks[nxt], sjs[nxt], g_ts[nxt])
-                        obss[cur], masks[cur], sjs[cur], act_cnts[cur] = fut.result()
-                        if act_cnts[0] == 0 and act_cnts[1] == 0:
+                        if metas[nxt][0] > 0:
+                            acts[nxt] = self._policy_argmax_sq(qs[nxt], g_t, metas[nxt])
+                        metas[cur] = fut.result()
+                        if metas[0][0] == 0 and metas[1][0] == 0:
                             break
-                        if act_cnts[nxt] > 0:
+                        if metas[nxt][0] > 0:
                             cur, nxt = nxt, cur
                             fut = self._step_pool.submit(qs[cur].step, acts[cur])
                         else:
-                            while act_cnts[cur] > 0:
-                                acts[cur] = self._compute_acts_q(obss[cur], masks[cur], sjs[cur], g_ts[cur])
-                                obss[cur], masks[cur], sjs[cur], act_cnts[cur] = qs[cur].step(acts[cur])
+                            while metas[cur][0] > 0:
+                                acts[cur] = self._policy_argmax_sq(qs[cur], g_t, metas[cur])
+                                metas[cur] = qs[cur].step(acts[cur])
                             break
-            r0 = qs[0].results()
-            r1 = qs[1].results()
-            return (
-                np.concatenate([r0[0], r1[0]], axis=0),
-                np.concatenate([r0[1], r1[1]], axis=0),
-                np.concatenate([r0[2], r1[2]], axis=0),
-                np.concatenate([r0[3], r1[3]], axis=0) if track_ehp else None,
-                np.concatenate([r0[4], r1[4]], axis=0) if track_ehp else None,
-            )
+            d0 = qs[0].drain_done()
+            d1 = qs[1].drain_done()
+            jids = np.concatenate([d0[0], d1[0]], axis=0)
+            oc_r = np.concatenate([d0[1], d1[1]], axis=0)
+            hp_r = np.concatenate([d0[2], d1[2]], axis=0)
+            det_r = np.concatenate([d0[3], d1[3]], axis=0)
+            e0_r = np.concatenate([d0[4], d1[4]], axis=0)
+            em_r = np.concatenate([d0[5], d1[5]], axis=0)
+        else:
+            j0 = np.arange(n, dtype=np.int32)
+            sd0 = np.full(n, int(seed), dtype=np.uint64)
+            meta = qs[0].enqueue(scens, j0, sd0)
+            with torch.no_grad():
+                while meta[0] > 0:
+                    acts = self._policy_argmax_sq(qs[0], g_t, meta)
+                    meta = qs[0].step(acts)
+            jids, oc_r, hp_r, det_r, e0_r, em_r = qs[0].drain_done()
 
-        q = sts2.CombatQueue(scens, n_slots=min(n, 512), seed=int(seed), max_steps=300, turn_cap=H.TURN_CAP)
-        obs, mask, sj, ac = q.reset()
-        g_t = ({k: torch.from_numpy(v).to(self.device) for k, v in g_np.items()} if (self.is_eg and g_np is not None) else None)
-        with torch.no_grad():
-            while ac > 0:
-                acts = self._compute_acts_q(obs, mask, sj, g_t)
-                obs, mask, sj, ac = q.step(acts)
-        oc, hp, det, e0, em = q.results()
-        return oc, hp, det, (e0 if track_ehp else None), (em if track_ehp else None)
+        oc = np.empty(n, np.int32)
+        hp = np.empty(n, np.int32)
+        det = np.empty((n, sts2.DETAILS_COLS), np.float32)
+        oc[jids] = oc_r
+        hp[jids] = hp_r
+        det[jids] = det_r
+        if track_ehp:
+            e0 = np.empty(n, np.float32)
+            em = np.empty(n, np.float32)
+            e0[jids] = e0_r
+            em[jids] = em_r
+            return oc, hp, det, e0, em
+        return oc, hp, det, None, None
 
     def _run_blind_subset(self, sub_envs, scens, sub_goals, idxs):
         """Fast blind VecEnv rollout for trivial >=96% hallway fights (~0.01s/fight vs ~0.3s FastSearch)."""

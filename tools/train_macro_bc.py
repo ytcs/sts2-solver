@@ -395,7 +395,11 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
                         if choice == "heal":
                             act_idx = next((k for k, o in enumerate(env.options) if o.kind == "HEAL"), -1)
                         elif choice == "smith":
-                            # Find the exact upgraded card in next ~20 events
+                            act_idx = next((k for k, o in enumerate(env.options) if o.kind == "UPGRADE" and o.payload == "SMITH"), -1)
+                            if act_idx >= 0:
+                                _record(act_idx, "REST")
+                                act_idx = -1
+                            # Also record the 2nd-stage DECK_PICK("upgrade") card choice
                             upg_cid = None
                             for j in range(i + 1, min(n, i + 30)):
                                 ej = lines[j]
@@ -406,7 +410,11 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
                                     break
                             if upg_cid and upg_cid in CARD_ID:
                                 want_cid = CARD_ID[upg_cid] + 1
-                                act_idx = next((k for k, o in enumerate(env.options) if o.kind == "UPGRADE" and o.card_id == want_cid), -1)
+                                env._open_deck_pick("upgrade", cost=0, return_screen="rest_smith")
+                                if env.screen == "DECK_PICK" and len(env.options) >= 2:
+                                    pk_idx = next((k for k, o in enumerate(env.options) if o.card_id == want_cid), -1)
+                                    if pk_idx >= 0:
+                                        _record(pk_idx, "DECK_PICK")
                         else:
                             tag = choice.upper()
                             act_idx = next((k for k, o in enumerate(env.options) if o.kind == "REST_SPECIAL" and o.payload == tag), -1)

@@ -573,7 +573,7 @@ class MacroNet(nn.Module):
         if pad_n:
             x = x[:, :S0]
         x = self.final_norm(x)
-        return x[:, 0], (x[:, -MAX_OPTIONS:] if unpack_opts is not None else None)
+        return x[:, 0], (x[:, -unpack_opts.shape[1]:] if unpack_opts is not None else None)
 
     @torch.no_grad()
     def init_from_combat(self, combat_ckpt: str, target_rms: float = 0.35):
@@ -613,7 +613,8 @@ class MacroNet(nn.Module):
             _copy(self.pot_emb, sd["potion.weight"], keep_pad=True)
 
     def forward(self, batch: dict[str, torch.Tensor], policy: bool = True, state_only: bool = False,
-                both: bool = False, trim: tuple[int, int, int] | None = None, k_pack: int = 119):
+                both: bool = False, trim: tuple[int, int, int] | None = None, k_pack: int = 119,
+                max_opt: int = MAX_OPTIONS):
         B = batch["glob"].shape[0]
         dev = batch["glob"].device
         tw = self.tok_type.weight
@@ -716,26 +717,27 @@ class MacroNet(nn.Module):
             g_t_opt = (g_opt + h_cur_opt + tw[0]).unsqueeze(1)
             m_t_opt = h_map_opt[b_idx.unsqueeze(1), mrc[..., 0], mrc[..., 1]] + tw[6]
 
-            o_p = batch["opt_mask"]
-            orc = batch["opt_map_rc"].long()
-            o_map = h_map_opt[b_idx.unsqueeze(1), orc[..., 0], orc[..., 1]] * batch["opt_is_map"].float().unsqueeze(-1)
-            opt_cid_l = batch["opt_cid"].long()
-            opt_rid_l = batch["opt_rid"].long()
+            m_opt = min(int(max_opt), MAX_OPTIONS)
+            o_p = batch["opt_mask"][:, :m_opt]
+            orc = batch["opt_map_rc"][:, :m_opt].long()
+            o_map = h_map_opt[b_idx.unsqueeze(1), orc[..., 0], orc[..., 1]] * batch["opt_is_map"][:, :m_opt].float().unsqueeze(-1)
+            opt_cid_l = batch["opt_cid"][:, :m_opt].long()
+            opt_rid_l = batch["opt_rid"][:, :m_opt].long()
             o_parts = [
-                self.opt_kind_emb(batch["opt_kind"].long()),
+                self.opt_kind_emb(batch["opt_kind"][:, :m_opt].long()),
                 self.card_emb(opt_cid_l),
-                self.upg_emb(batch["opt_upg"].long()),
+                self.upg_emb(batch["opt_upg"][:, :m_opt].long()),
                 self.rel_emb(opt_rid_l),
-                self.pot_emb(batch["opt_pid"].long()),
-                self.event_emb(batch["opt_eid"].long()),
-                batch["opt_nums"],
+                self.pot_emb(batch["opt_pid"][:, :m_opt].long()),
+                self.event_emb(batch["opt_eid"][:, :m_opt].long()),
+                batch["opt_nums"][:, :m_opt],
             ]
             if self.static_feats:
                 o_parts.append(self.card_feats[opt_cid_l])
                 o_parts.append(self.rel_feats[opt_rid_l])
             o_t = self.opt_enc(torch.cat(o_parts, -1)) + o_map + tw[8]
 
-            # Compact permutation-invariant entity packing: static k_pack (96 or 120) cuts attention & FFN FLOPs with zero valid-token loss!
+            # Compact permutation-invariant entity packing: static k_pack (63/79/95/119) cuts attention & FFN FLOPs with zero valid-token loss!
             ent_opt = torch.cat([b_t, el_t, d_t, r_t, p_t, m_t_opt, ev_t], 1)
             ent_p = torch.cat([b_p, el_p, d_p, r_p, p_p, m_p, ev_p], 1)
             if ent_opt.shape[1] > k_pack:
@@ -750,8 +752,10 @@ class MacroNet(nn.Module):
             v_opt_m = torch.cat([ones_b1, ent_p_pk, o_p], 1)
             g_o, o_o = self._run_blocks(x_opt, v_opt_m, unpack_opts=o_p)
             vl_opt = self.val_head(g_o.float()).squeeze(-1)
-            logits = self.opt_head(torch.cat([o_o, g_o.unsqueeze(1).expand(-1, MAX_OPTIONS, -1)], -1)).squeeze(-1)
+            logits = self.opt_head(torch.cat([o_o, g_o.unsqueeze(1).expand(-1, m_opt, -1)], -1)).squeeze(-1)
             logits = logits.masked_fill(~o_p, -1e9)
+            if m_opt < MAX_OPTIONS:
+                logits = F.pad(logits, (0, MAX_OPTIONS - m_opt), value=-1e9)
 
             h_cur_st = h_map_st[b_idx, map_cur_l[:, 0], map_cur_l[:, 1]]
             g_t_st = (g_st + h_cur_st + tw[0]).unsqueeze(1)
@@ -789,20 +793,22 @@ class MacroNet(nn.Module):
             x = torch.cat([g_t, ent], 1)
             valid = torch.cat([ones_b1, ent_p], 1)
             o_p = None
+            m_opt = MAX_OPTIONS
         else:
-            o_p = batch["opt_mask"]
-            orc = batch["opt_map_rc"].long()
-            o_map = h_map[b_idx.unsqueeze(1), orc[..., 0], orc[..., 1]] * batch["opt_is_map"].float().unsqueeze(-1)
-            opt_cid_l = batch["opt_cid"].long()
-            opt_rid_l = batch["opt_rid"].long()
+            m_opt = min(int(max_opt), MAX_OPTIONS)
+            o_p = batch["opt_mask"][:, :m_opt]
+            orc = batch["opt_map_rc"][:, :m_opt].long()
+            o_map = h_map[b_idx.unsqueeze(1), orc[..., 0], orc[..., 1]] * batch["opt_is_map"][:, :m_opt].float().unsqueeze(-1)
+            opt_cid_l = batch["opt_cid"][:, :m_opt].long()
+            opt_rid_l = batch["opt_rid"][:, :m_opt].long()
             o_parts = [
-                self.opt_kind_emb(batch["opt_kind"].long()),
+                self.opt_kind_emb(batch["opt_kind"][:, :m_opt].long()),
                 self.card_emb(opt_cid_l),
-                self.upg_emb(batch["opt_upg"].long()),
+                self.upg_emb(batch["opt_upg"][:, :m_opt].long()),
                 self.rel_emb(opt_rid_l),
-                self.pot_emb(batch["opt_pid"].long()),
-                self.event_emb(batch["opt_eid"].long()),
-                batch["opt_nums"],
+                self.pot_emb(batch["opt_pid"][:, :m_opt].long()),
+                self.event_emb(batch["opt_eid"][:, :m_opt].long()),
+                batch["opt_nums"][:, :m_opt],
             ]
             if self.static_feats:
                 o_parts.append(self.card_feats[opt_cid_l])
@@ -815,8 +821,10 @@ class MacroNet(nn.Module):
         v_logit = self.val_head(g_o.float()).squeeze(-1)
         if state_only or not policy:
             return None, v_logit
-        logits = self.opt_head(torch.cat([o_o, g_o.unsqueeze(1).expand(-1, MAX_OPTIONS, -1)], -1)).squeeze(-1)
+        logits = self.opt_head(torch.cat([o_o, g_o.unsqueeze(1).expand(-1, m_opt, -1)], -1)).squeeze(-1)
         logits = logits.masked_fill(~o_p, -1e9)
+        if m_opt < MAX_OPTIONS:
+            logits = F.pad(logits, (0, MAX_OPTIONS - m_opt), value=-1e9)
         return logits, v_logit
 
 
@@ -844,11 +852,80 @@ def pad_batch_np(b_np: dict[str, np.ndarray], target_b: int) -> dict[str, np.nda
     return out
 
 
+def snap_k_pack(max_ent: int) -> int:
+    if max_ent <= 63:
+        return 63
+    if max_ent <= 79:
+        return 79
+    if max_ent <= 95:
+        return 95
+    return 119
+
+
+def snap_max_opt(max_opt: int) -> int:
+    if max_opt <= 8:
+        return 8
+    if max_opt <= 16:
+        return 16
+    return MAX_OPTIONS
+
+
+def pick_greedy_action(lg_row: np.ndarray, env: MacroRunEnv) -> int:
+    """Greedy macro action with hierarchical REST grouping (fixes 5.2x flat-argmax over-healing bias
+    when 10-15 split UPGRADE logits compete against a single HEAL logit)."""
+    n_opt = len(env.options)
+    if n_opt <= 1:
+        return 0
+    sub = lg_row[:n_opt].astype(np.float64)
+    if env.screen != "REST":
+        return int(np.argmax(sub))
+    m = float(np.max(sub))
+    p = np.exp(sub - m)
+    p /= max(float(p.sum()), 1e-12)
+    g_prob: dict[str, float] = {}
+    g_best: dict[str, tuple[float, int]] = {}
+    for i, opt in enumerate(env.options):
+        k = opt.kind
+        g_prob[k] = g_prob.get(k, 0.0) + float(p[i])
+        li = float(sub[i])
+        if k not in g_best or li > g_best[k][0]:
+            g_best[k] = (li, i)
+    best_k = max(g_prob, key=lambda k: g_prob[k])
+    return g_best[best_k][1]
+
+
+def rest_group_logp(lg_row: np.ndarray, env: MacroRunEnv) -> np.ndarray:
+    """Log-prior for 1-step macro lookahead: on REST, credits each option with its kind's total
+    probability mass `log(sum_{j in kind} p_j) + (lg_i - max_{j in kind} lg_j)` so split UPGRADE
+    options are not penalized by -log(15) relative to single HEAL."""
+    n_opt = len(env.options)
+    sub = lg_row[:n_opt].astype(np.float64)
+    m = float(np.max(sub))
+    lse = m + math.log(max(float(np.exp(sub - m).sum()), 1e-12))
+    lp = sub - lse
+    if env.screen != "REST" or n_opt <= 1:
+        return lp.astype(np.float32)
+    p = np.exp(lp)
+    g_prob: dict[str, float] = {}
+    g_max: dict[str, float] = {}
+    for i, opt in enumerate(env.options):
+        k = opt.kind
+        g_prob[k] = g_prob.get(k, 0.0) + float(p[i])
+        li = float(sub[i])
+        if k not in g_max or li > g_max[k]:
+            g_max[k] = li
+    out = np.empty(n_opt, np.float32)
+    for i, opt in enumerate(env.options):
+        k = opt.kind
+        out[i] = math.log(max(g_prob[k], 1e-12)) + (float(sub[i]) - g_max[k])
+    return out
+
+
 class StaticMacroRunner:
     """Static-shape (`dynamic=False`) torch.compile + CUDA-graph slab wrapper for MacroNet.
 
     Avoids PyTorch Inductor's 9.5-min SymPy `dynamic=True` stall on `MapDAGEncoder`'s 15-row loop
-    by compiling at most 2 static `(md, mr, mm)` trim buckets per fixed batch size (`train_b`, `pol_b`, `state_b`).
+    by compiling static `(md, mr, mm, k_pack, max_opt)` buckets per fixed batch size (`train_b`, `pol_b`, `state_b`).
     For `eval_policy_slab`, copies the entire pinned contiguous group slab in ONE `cudaMemcpyAsync` and replays
     a captured CUDA graph (zero Python launch overhead, reads live weights in-place!).
     """
@@ -859,35 +936,51 @@ class StaticMacroRunner:
         self.train_b = train_b
         self.pol_b = pol_b
         self.state_b = state_b
-        self._train_fns: dict[tuple[int, int, int], Any] = {}
-        self._train_pol_fns: dict[tuple[int, int, int], Any] = {}
-        self._pol_fns: dict[tuple[int, int, int], Any] = {}
-        self._pol_slab_graphs: dict[tuple[int, tuple[int, int, int], bool], Any] = {}
-        self._state_fns: dict[tuple[int, int, int], Any] = {}
+        self._train_fns: dict[tuple, Any] = {}
+        self._train_pol_fns: dict[tuple, Any] = {}
+        self._pol_fns: dict[tuple, Any] = {}
+        self._pol_slab_graphs: dict[tuple, Any] = {}
+        self._state_fns: dict[tuple, Any] = {}
         self._gpool = torch.cuda.graph_pool_handle() if self.enabled else None
 
-    def train_both(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119):
-        kp = 95 if max_ent <= 95 else 119
+    def train_both(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119, max_opt: int = MAX_OPTIONS):
+        kp = snap_k_pack(max_ent)
+        mo = snap_max_opt(max_opt)
         if not self.enabled or bt["glob"].shape[0] != self.train_b:
-            return self.net(bt, policy=True, both=True, trim=trim, k_pack=kp)
+            return self.net(bt, policy=True, both=True, trim=trim, k_pack=kp, max_opt=mo)
         bk = snap_trim_bucket(trim)
-        key = (bk, kp)
+        key = (bk, kp, mo)
         fn = self._train_fns.get(key)
         if fn is None:
-            fn = torch.compile(lambda b, _bk=bk, _kp=kp: self.net(b, policy=True, both=True, trim=_bk, k_pack=_kp), dynamic=False)
+            fn = torch.compile(lambda b, _bk=bk, _kp=kp, _mo=mo: self.net(b, policy=True, both=True, trim=_bk, k_pack=_kp, max_opt=_mo), dynamic=False)
             self._train_fns[key] = fn
         return fn(bt)
 
-    def train_pol(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119):
-        kp = 95 if max_ent <= 95 else 119
+    def train_pol(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119, max_opt: int = MAX_OPTIONS):
+        kp = snap_k_pack(max_ent)
+        mo = snap_max_opt(max_opt)
         if not self.enabled or bt["glob"].shape[0] != self.train_b:
-            return self.net(bt, policy=True, both=False, trim=trim, k_pack=kp)
+            return self.net(bt, policy=True, both=False, trim=trim, k_pack=kp, max_opt=mo)
         bk = snap_trim_bucket(trim)
-        key = (bk, kp)
+        key = (bk, kp, mo)
         fn = self._train_pol_fns.get(key)
         if fn is None:
-            fn = torch.compile(lambda b, _bk=bk, _kp=kp: self.net(b, policy=True, both=False, trim=_bk, k_pack=_kp), dynamic=False)
+            fn = torch.compile(lambda b, _bk=bk, _kp=kp, _mo=mo: self.net(b, policy=True, both=False, trim=_bk, k_pack=_kp, max_opt=_mo), dynamic=False)
             self._train_pol_fns[key] = fn
+        return fn(bt)
+
+    def eval_policy_gpu(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119, max_opt: int = MAX_OPTIONS):
+        kp = snap_k_pack(max_ent)
+        mo = snap_max_opt(max_opt)
+        n = bt["glob"].shape[0]
+        if not self.enabled or n != self.pol_b:
+            return self.net(bt, policy=True, trim=trim, k_pack=kp, max_opt=mo)
+        bk = snap_trim_bucket(trim)
+        key = (n, bk, kp, mo)
+        fn = self._pol_fns.get(key)
+        if fn is None:
+            fn = torch.compile(lambda b, _bk=bk, _kp=kp, _mo=mo: self.net(b, policy=True, trim=_bk, k_pack=_kp, max_opt=_mo), dynamic=False)
+            self._pol_fns[key] = fn
         return fn(bt)
 
     @staticmethod

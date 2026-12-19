@@ -29,7 +29,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "rl"))
 from model import DEV, load as load_combat  # noqa: E402
-from rl.macro.model import batch_trim_lens, encode_run_batch, load_macro, to_device  # noqa: E402
+from rl.macro.model import batch_trim_lens, encode_run_batch, load_macro, pick_greedy_action, rest_group_logp, to_device  # noqa: E402
 from rl.macro.shadow import shadow_goals  # noqa: E402
 from rl.macro.sim import CHARACTERS, MacroRunEnv, RealCombatBackend  # noqa: E402
 
@@ -43,12 +43,12 @@ def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float =
     b_np = encode_run_batch(envs)
     with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=(DEV.type == "cuda")):
         lg, _ = macro_net(to_device(b_np, dev=DEV), policy=True, trim=batch_trim_lens(b_np))
-    lg_f = lg.float()
+    lg_np = lg.float().cpu().numpy()
+    acts = [pick_greedy_action(lg_np[pos], e) for pos, e in enumerate(envs)]
     if lookahead_w <= 0.0:
-        return lg_f.argmax(1).cpu().numpy().astype(np.int32).tolist()
+        return acts
 
-    logp = F.log_softmax(lg_f, dim=-1).cpu().numpy()
-    acts = lg_f.argmax(1).cpu().numpy().astype(np.int32).tolist()
+    logp_list = [rest_group_logp(lg_np[pos], e) for pos, e in enumerate(envs)]
     cands: list[MacroRunEnv] = []
     owners: list[tuple[int, int]] = []
     for pos, e in enumerate(envs):
@@ -119,7 +119,7 @@ def _choose_macro_batch(macro_net, envs: list[MacroRunEnv], lookahead_w: float =
 
     best: dict[int, tuple[float, int]] = {}
     for (pos, opt_i), v in opt_v.items():
-        sc = float(logp[pos, opt_i]) + lookahead_w * v
+        sc = float(logp_list[pos][opt_i]) + lookahead_w * v
         if pos not in best or sc > best[pos][0]:
             best[pos] = (sc, opt_i)
     for pos, (_, opt_i) in best.items():

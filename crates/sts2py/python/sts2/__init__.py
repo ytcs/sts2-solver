@@ -1,7 +1,7 @@
 import json
 import numpy as np
 
-from ._sts2 import Sim, replay as _replay, replay_rows as _replay_rows, SearchEnginePy as _SearchEngine, BatchEnv as _BatchEnv, CombatQueue as _CombatQueue, FightStartsPy as _FightStarts, obs_size, action_space, layout, names  # noqa: F401
+from ._sts2 import Sim, replay as _replay, replay_rows as _replay_rows, SearchEnginePy as _SearchEngine, BatchEnv as _BatchEnv, CombatQueue as _CombatQueue, StreamingCombatQueue as _StreamingCombatQueue, FightStartsPy as _FightStarts, obs_size, action_space, layout, names  # noqa: F401
 
 OBS_SIZE = obs_size()
 ACTIONS = action_space()
@@ -89,6 +89,56 @@ class CombatQueue:
         em = np.empty(n, np.float32)
         self._q.results(oc, hp, det, e0, em)
         return oc.astype(np.int32), hp, det, e0, em
+
+
+class StreamingCombatQueue:
+    """Zero-copy pinned, Rust-compacted streaming combat queue (enqueue / step / drain_done)."""
+
+    def __init__(self, n_slots=256, max_steps=300, turn_cap=0, pin_cuda=False):
+        self._q = _StreamingCombatQueue(int(n_slots), int(max_steps), int(turn_cap))
+        self.n_slots = self._q.n_slots()
+        self._pinned = False
+        if pin_cuda:
+            import torch
+            if torch.cuda.is_available():
+                self.obs_t = torch.zeros((self.n_slots, OBS_SIZE), dtype=torch.float32, pin_memory=True)
+                self.mask_t = torch.zeros((self.n_slots, ACTIONS), dtype=torch.uint8, pin_memory=True)
+                self.slot_job_t = torch.full((self.n_slots,), -1, dtype=torch.int32, pin_memory=True)
+                self.dec_rows_t = torch.zeros((16,), dtype=torch.int32, pin_memory=True)
+                self.obs = self.obs_t.numpy()
+                self.mask = self.mask_t.numpy()
+                self.slot_job = self.slot_job_t.numpy()
+                self.dec_rows = self.dec_rows_t.numpy()
+                self._pinned = True
+        if not self._pinned:
+            self.obs_t = self.mask_t = self.slot_job_t = self.dec_rows_t = None
+            self.obs = np.zeros((self.n_slots, OBS_SIZE), np.float32)
+            self.mask = np.zeros((self.n_slots, ACTIONS), np.uint8)
+            self.slot_job = np.full((self.n_slots,), -1, np.int32)
+            self.dec_rows = np.zeros((16,), np.int32)
+
+    def clear(self):
+        self._q.clear()
+
+    def active_count(self):
+        return self._q.active_count()
+
+    def completed_count(self):
+        return self._q.completed_count()
+
+    def enqueue(self, scenarios, job_ids, seeds):
+        sj = [s if isinstance(s, str) else _ENC.encode(s) for s in scenarios]
+        j = np.ascontiguousarray(job_ids, dtype=np.int32)
+        sd = np.ascontiguousarray(seeds, dtype=np.uint64)
+        return self._q.enqueue(sj, j, sd, self.obs, self.mask, self.slot_job, self.dec_rows)
+
+    def step(self, actions):
+        a = np.ascontiguousarray(actions, dtype=np.int32)
+        return self._q.step(a, self.obs, self.mask, self.slot_job, self.dec_rows)
+
+    def drain_done(self):
+        jids, ocs, hps, det, e0, em = self._q.drain_done()
+        return jids, ocs.astype(np.int32), hps, det, e0, em
 
 
 class FightStarts:

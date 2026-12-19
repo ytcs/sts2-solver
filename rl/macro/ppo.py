@@ -25,7 +25,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "rl"))
 from model import DEV, load as load_combat  # noqa: E402
-from rl.macro.model import MacroNet, StaticMacroRunner, batch_trim_lens, encode_run_batch, load_macro, to_device  # noqa: E402
+from rl.macro.model import MacroNet, StaticMacroRunner, batch_trim_lens, encode_run_batch, load_macro, pick_greedy_action, to_device  # noqa: E402
 from rl.macro.mp_env import ParallelMacroPool  # noqa: E402
 from rl.macro.shadow import shadow_goals, unpack_shadow_goals  # noqa: E402
 from rl.macro.sim import CHARACTERS, HeuristicBackend, PredictorBackend, RealCombatBackend, VecMacroEnv  # noqa: E402
@@ -56,7 +56,8 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
         b_np = encode_run_batch([vec.envs[i] for i in active])
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
             lg, _ = macro_net(to_device(b_np, dev=dev), policy=True, trim=batch_trim_lens(b_np))
-        a_act = lg.argmax(1).cpu().numpy().astype(np.int32)
+        lg_np = lg.float().cpu().numpy()
+        a_act = np.array([pick_greedy_action(lg_np[pos], vec.envs[i]) for pos, i in enumerate(active)], dtype=np.int32)
         actions = np.zeros(n_runs, np.int32)
         actions[active] = a_act
         # Step only active envs cleanly
@@ -314,6 +315,7 @@ def train(a):
     pol_b = max((e1 - e0 for _, e0, e1 in groups_spec), default=N)
     run_net = StaticMacroRunner(net, compile_cuda=use_compile, train_b=a.mb, pol_b=pol_b, state_b=1024)
     run_ema = StaticMacroRunner(ema_net, compile_cuda=use_compile, train_b=a.mb, pol_b=pol_b, state_b=1024) if ema_net is not None else None
+    run_ref = StaticMacroRunner(ref_net, compile_cuda=use_compile, train_b=a.mb, pol_b=2048, state_b=1024) if ref_net is not None else None
 
     opt = torch.optim.AdamW(net_params, lr=a.lr, weight_decay=a.wd, eps=1e-5, fused=(DEV.type == "cuda"))
     amp = a.amp and DEV.type == "cuda"
@@ -447,11 +449,144 @@ def train(a):
                     ep_floors.append(fl)
                     ep_char_wins[CHARACTERS[ch_i]].append(ep_w)
 
-            # Kick off all groups concurrently on CPU
-            g_inflight: list[tuple[str, list[int]] | None] = []
-            for ws, _e0, _e1 in groups_spec:
-                mp_pool.begin_rollout_send(ws, T, need_phi=use_pbrs_now)
-                g_inflight.append(("begin", ws))
+            # Persistent streaming real-combat rollout (`StreamingCombatQueue`, zero wave-barrier tail drains!)
+            if is_real_be and n_groups == 1 and hasattr(backend, "stream_reset"):
+                ws, e0, e1 = groups_spec[0]
+                g_n = e1 - e0
+                # Map global env idx -> (worker_id, local_idx) once
+                env_to_w = np.empty(N, np.int32)
+                env_to_li = np.empty(N, np.int32)
+                for w_id in ws:
+                    ow = mp_pool.offsets[w_id]
+                    cw = mp_pool.counts[w_id]
+                    env_to_w[ow:ow + cw] = w_id
+                    env_to_li[ow:ow + cw] = np.arange(cw, dtype=np.int32)
+                backend.stream_reset(N)
+                mp_pool.begin_rollout_send(ws, T, need_phi=False)
+                for w, st_w in mp_pool.recv_ws(ws).items():
+                    w_state[w] = st_w
+                dec_thresh = max(32, int(0.10 * N))
+                while True:
+                    n_wait = sum(w_state[w][3] for w in ws)
+                    if n_wait > 0:
+                        prep_ws = [w for w in ws if w_state[w][3] > 0]
+                        mp_pool.combat_prep_send(prep_ws, use_sh_now, stream=True)
+                        res_map = mp_pool.recv_ws(prep_ws)
+                        all_jids, all_scens, all_rmeta = [], [], []
+                        sh_b_parts, sh_q_counts, sh_metas = [], [], []
+                        for w_id in prep_ws:
+                            active_c, _fur_done, scens_w, sh_pack, rmeta_w = res_map[w_id]
+                            ow = mp_pool.offsets[w_id]
+                            if active_c:
+                                all_jids.extend(ow + li for li in active_c)
+                                all_scens.extend(scens_w)
+                                all_rmeta.extend(rmeta_w)
+                            if use_sh_now and sh_pack is not None:
+                                sh_b_w, meta_w, fin_w, npots_w = sh_pack
+                                sh_metas.append((len(active_c), meta_w, fin_w, npots_w))
+                                if sh_b_w is not None:
+                                    sh_b_parts.append(sh_b_w)
+                                    sh_q_counts.append(sh_b_w["glob"].shape[0])
+                                else:
+                                    sh_q_counts.append(0)
+                            else:
+                                sh_metas.append(None)
+                                sh_q_counts.append(0)
+                            sw = w_state[w_id]
+                            w_state[w_id] = (sw[0], sw[1], sw[2], 0, sw[4])
+                        if all_scens:
+                            goals_all = None
+                            if use_sh_now:
+                                if sh_b_parts:
+                                    sh_keys = sh_b_parts[0].keys()
+                                    sh_b_all = {k: np.concatenate([p[k] for p in sh_b_parts], axis=0) for k in sh_keys}
+                                    with torch.no_grad():
+                                        v_win_all = torch.sigmoid(s_net.eval_state(sh_b_all, dev=DEV, amp=amp).float()).cpu().numpy()
+                                else:
+                                    v_win_all = np.empty(0, np.float32)
+                                g_parts = []
+                                q_off = 0
+                                for w_m, q_cnt in zip(sh_metas, sh_q_counts):
+                                    if w_m is not None:
+                                        _, meta_w, fin_w, npots_w = w_m
+                                        g_parts.append(unpack_shadow_goals(v_win_all[q_off:q_off + q_cnt], meta_w, fin_w, npots_w))
+                                        q_off += q_cnt
+                                if g_parts:
+                                    goals_all = {k: np.concatenate([g[k] for g in g_parts], axis=0) for k in g_parts[0]}
+                            j_arr = np.asarray(all_jids, np.int32)
+                            sd_arr = rng.integers(0, 1 << 31, size=len(all_jids), dtype=np.uint64)
+                            backend.stream_enqueue(j_arr, all_scens, all_rmeta, goals_all, sd_arr)
+                        continue
+                    n_dec = sum(len(w_state[w][0]) for w in ws)
+                    n_inf = backend.stream_active()
+                    if n_dec == 0 and n_inf == 0:
+                        break
+                    if n_dec > 0 and (n_inf == 0 or n_dec >= dec_thresh):
+                        active_ws = [w for w in ws if w_state[w][0]]
+                        t_arr = np.concatenate([w_state[w][1] for w in active_ws], axis=0)
+                        idx_arr = np.concatenate([np.asarray(w_state[w][0], np.int64) + mp_pool.offsets[w] for w in active_ws], axis=0)
+                        local_idx = idx_arr - e0
+                        g_trim = (
+                            max(w_state[w][4][0] for w in ws),
+                            max(w_state[w][4][1] for w in ws),
+                            max(w_state[w][4][2] for w in ws),
+                        )
+                        slab_t, slab_spec = mp_pool.pol_slab(0)
+                        with torch.no_grad():
+                            lg_all, vl_all = run_net.eval_policy_slab(slab_t, slab_spec, g_trim, dev=DEV, amp=amp)
+                            if len(local_idx) == g_n:
+                                lg, vl = lg_all, vl_all
+                            else:
+                                idx_t = torch.from_numpy(local_idx).to(DEV, non_blocking=True)
+                                lg, vl = lg_all[idx_t], vl_all[idx_t]
+                            lp = F.log_softmax(lg.float(), dim=-1)
+                            act = torch.multinomial(lp.exp(), 1).squeeze(1)
+                            logp = lp.gather(1, act.unsqueeze(1)).squeeze(1)
+                            v_p = torch.sigmoid(vl.float())
+                            pack_np = torch.stack([act.float(), logp, v_p], dim=0).cpu().numpy()
+                        act_np = pack_np[0].astype(np.int64)
+                        b_act[t_arr, idx_arr] = act_np
+                        b_logp[t_arr, idx_arr] = pack_np[1]
+                        b_val[t_arr, idx_arr] = pack_np[2]
+                        dec_lists = {w: w_state[w][0] for w in active_ws}
+                        acts_by_w = {}
+                        pos = 0
+                        for w in active_ws:
+                            k_w = len(dec_lists[w])
+                            acts_by_w[w] = act_np[pos:pos + k_w]
+                            pos += k_w
+                        sent_ws = mp_pool.dec_step_send(ws, dec_lists, acts_by_w, prog_w, _char_probs(), need_phi=False)
+                        for w, (ep_stats, next_dec, next_t, next_phi, next_nc, next_trim) in mp_pool.recv_ws(sent_ws).items():
+                            if ep_stats:
+                                _record_eps(ep_stats)
+                            w_state[w] = (next_dec, next_t, next_phi, next_nc, next_trim)
+                    else:
+                        min_d = max(32, int(0.12 * n_inf)) if (n_dec + n_inf) >= 64 else 1
+                        j_done, oc_done, hp_done, det_done = backend.stream_step_until(min_done=min_d, max_iters=16)
+                        if len(j_done) == 0:
+                            continue
+                        by_w: dict[int, list[int]] = {}
+                        for pos_d, jid in enumerate(j_done):
+                            by_w.setdefault(int(env_to_w[jid]), []).append(pos_d)
+                        done_ws = list(by_w.keys())
+                        payloads = []
+                        for w_id in done_ws:
+                            ps = by_w[w_id]
+                            ps_arr = np.asarray(ps, np.int64)
+                            ac_w = [int(env_to_li[j_done[p]]) for p in ps]
+                            payloads.append((ac_w, [], (oc_done[ps_arr], hp_done[ps_arr], det_done[ps_arr])))
+                        mp_pool.combat_apply_real_send(done_ws, payloads, prog_w, _char_probs(), need_phi=False, stream=True)
+                        for w, (ep_stats, _still_c, next_dec, next_t, next_phi, next_nc, next_trim) in mp_pool.recv_ws(done_ws).items():
+                            if ep_stats:
+                                _record_eps(ep_stats)
+                            w_state[w] = (next_dec, next_t, next_phi, next_nc, next_trim)
+                g_inflight = []
+            else:
+                # Kick off all groups concurrently on CPU
+                g_inflight: list[tuple[str, list[int]] | None] = []
+                for ws, _e0, _e1 in groups_spec:
+                    mp_pool.begin_rollout_send(ws, T, need_phi=use_pbrs_now)
+                    g_inflight.append(("begin", ws))
 
             while any(st is not None for st in g_inflight):
                 for g_i, (ws, e0, e1) in enumerate(groups_spec):
@@ -646,8 +781,8 @@ def train(a):
                     if mp_dead_probes:
                         p_scores = backend.eval_boss_probe([x[2] for x in mp_dead_probes], seed=a.seed + upd * 997)
                         for (ti, gi, _sc, act_k, bp_k), sc_v in zip(mp_dead_probes, p_scores):
-                            boss_b = 1.0 if (act_k >= 2 and bp_k >= 1) else (0.50 if act_k >= 2 else (0.20 if act_k >= 1 else 0.0))
-                            b_rew[ti, gi] = prog_w * (0.50 * float(sc_v) + 0.50 * boss_b)
+                            boss_b = 1.0 if (act_k >= 2 and bp_k >= 1) else (0.45 if act_k >= 2 else 0.0)
+                            b_rew[ti, gi] = prog_w * (0.65 * float(sc_v) + 0.35 * boss_b)
                 if use_pbrs_now:
                     if is_pl_be:
                         parts = []
@@ -792,8 +927,8 @@ def train(a):
                 t_pr0 = time.time()
                 p_scores = backend.eval_boss_probe([x[2] for x in dead_probes], seed=a.seed + upd * 997)
                 for (ti, i, _sc, act_k, bp_k), sc_v in zip(dead_probes, p_scores):
-                    boss_b = 1.0 if (act_k >= 2 and bp_k >= 1) else (0.50 if act_k >= 2 else (0.20 if act_k >= 1 else 0.0))
-                    b_rew[ti, i] = prog_w * (0.50 * float(sc_v) + 0.50 * boss_b)
+                    boss_b = 1.0 if (act_k >= 2 and bp_k >= 1) else (0.45 if act_k >= 2 else 0.0)
+                    b_rew[ti, i] = prog_w * (0.65 * float(sc_v) + 0.35 * boss_b)
                 t_pbrs = time.time() - t_pr0
 
             with torch.no_grad():
@@ -854,6 +989,7 @@ def train(a):
         d_lens = (flat_b["deck_cid"] > 0).sum(1)
         r_lens = (flat_b["rel_id"] > 0).sum(1)
         m_lens = flat_b["map_tok_mask"].sum(1)
+        o_lens = flat_b["opt_mask"].sum(1)
         ent_lens = (
             1 + (flat_b["boss_id"] > 0).sum(1) + (flat_b["rem_elite_id"] > 0).sum(1)
             + d_lens + r_lens + (flat_b["pot_id"] > 0).sum(1) + m_lens
@@ -873,8 +1009,10 @@ def train(a):
                         sub_i = ch_idx_t[r0:r1]
                         sub_np = ch_idx_np[r0:r1]
                         r_trim = (max(1, int(d_lens[sub_np].max())), max(1, int(r_lens[sub_np].max())), max(1, int(m_lens[sub_np].max())))
+                        r_ent = int(ent_lens[sub_np].max())
+                        r_opt = max(1, int(o_lens[sub_np].max()))
                         rb = {k: v[sub_i] for k, v in flat_gpu.items()}
-                        rlg = ref_net(rb, trim=r_trim)[0]
+                        rlg = run_ref.eval_policy_gpu(rb, r_trim, max_ent=r_ent, max_opt=r_opt)[0]
                         ref_lp_gpu[sub_i] = F.log_softmax(rlg.float(), dim=-1).to(torch.float16)
 
         net.train()
@@ -897,6 +1035,7 @@ def train(a):
             r_l_ep = r_lens[perm_np]
             m_l_ep = m_lens[perm_np]
             e_l_ep = ent_lens[perm_np]
+            o_l_ep = o_lens[perm_np]
             for mb_i, s0 in enumerate(range(0, B_tot, a.mb)):
                 s1 = min(s0 + a.mb, B_tot)
                 mb_trim = (
@@ -905,6 +1044,7 @@ def train(a):
                     max(1, int(m_l_ep[s0:s1].max())),
                 )
                 mb_ent = int(e_l_ep[s0:s1].max())
+                mb_opt = max(1, int(o_l_ep[s0:s1].max()))
                 bt = {k: v[s0:s1] for k, v in ep_gpu.items()}
                 at = ep_act[s0:s1]
                 old_lp = ep_logp[s0:s1]
@@ -916,9 +1056,9 @@ def train(a):
                 train_st_now = (not a.vl_st_ep0) or (_ep == 0 and (mb_i % vl_st_stride == 0))
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
                     if train_st_now:
-                        lg, vl, vl_state = run_net.train_both(bt, mb_trim, max_ent=mb_ent)
+                        lg, vl, vl_state = run_net.train_both(bt, mb_trim, max_ent=mb_ent, max_opt=mb_opt)
                     else:
-                        lg, vl = run_net.train_pol(bt, mb_trim, max_ent=mb_ent)
+                        lg, vl = run_net.train_pol(bt, mb_trim, max_ent=mb_ent, max_opt=mb_opt)
                         vl_state = None
 
                 lp = F.log_softmax(lg.float(), dim=-1)
