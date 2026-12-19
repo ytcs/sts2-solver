@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import math
 import os
 import sys
@@ -36,13 +37,39 @@ def _stack_batches(batches: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray
     return {k: np.concatenate([b[k] for b in batches], axis=0) for k in keys}
 
 
+def _load_backplay_snaps(path: str | None, act: int = -1, character: str | None = None) -> dict[str, list[dict]] | None:
+    if not path:
+        return None
+    with open(path, "r") as f:
+        raw = json.load(f)
+    by_ch: dict[str, list[dict]] = {}
+    for s in raw:
+        if act >= 0 and int(s.get("act", -1)) != act:
+            continue
+        ch = s.get("character")
+        if character is not None and ch != character:
+            continue
+        if ch in CHARACTERS:
+            by_ch.setdefault(ch, []).append(s)
+    return by_ch if by_ch else None
+
+
 @torch.no_grad()
 def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 7777, character: str | None = None,
-                  use_shadow: bool = False, dev=DEV, single_boss: bool = False, record_scens: list[dict] | None = None):
-    """Run `n_runs` complete A10 runs greedily and report true win rate, act reached, and floors."""
+                  use_shadow: bool = False, dev=DEV, single_boss: bool = False, record_scens: list[dict] | None = None,
+                  backplay_snaps: dict[str, list[dict]] | None = None):
+    """Run `n_runs` complete A10 runs (or balanced backplay runs) greedily and report true win rate, act reached, and floors."""
     was_train = macro_net.training
     macro_net.eval()
     vec = VecMacroEnv(n_runs, backend, seed=seed, character=character, single_boss=single_boss)
+    if backplay_snaps:
+        bp_chars = [c for c in CHARACTERS if backplay_snaps.get(c)]
+        if bp_chars:
+            bp_rng = np.random.default_rng(seed + 1337)
+            for idx, e in enumerate(vec.envs):
+                ch = bp_chars[idx % len(bp_chars)]
+                snaps = backplay_snaps[ch]
+                e.reset_from_snapshot(snaps[int(bp_rng.integers(0, len(snaps)))], seed=int(bp_rng.integers(0, 1 << 31)))
     shadow_fn = (lambda c_envs: shadow_goals(macro_net, c_envs, dev=dev)) if use_shadow else None
     done_mask = np.zeros(n_runs, bool)
     wins, acts, floors, chars = [], [], [], []
@@ -274,12 +301,15 @@ def train(a):
                 net.opt_kind_emb.weight[OPT_IDX["REMOVE"]].copy_(net.opt_kind_emb.weight[OPT_IDX["CARD"]])
             print("Reset opt_kind_emb[REMOVE] <- opt_kind_emb[CARD] to re-enable SHOP REMOVE exploration", flush=True)
     else:
+        from rl.macro.model import GLOBAL_DIM
         net = MacroNet(
             d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
             static_feats=a.static_feats, map_ctx=a.map_ctx,
+            glob_dim=GLOBAL_DIM, opt_enc_feat=True,
         ).to(DEV)
         net_args = dict(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
-                        static_feats=a.static_feats, map_ctx=a.map_ctx)
+                        static_feats=a.static_feats, map_ctx=a.map_ctx,
+                        glob_dim=GLOBAL_DIM, opt_enc_feat=True)
         if a.init_emb_from_combat and a.combat_ckpt:
             net.init_from_combat(a.combat_ckpt)
             print(f"Initialized MacroNet embeddings from combat checkpoint: {a.combat_ckpt}", flush=True)
@@ -289,11 +319,21 @@ def train(a):
         for p in ema_net.parameters():
             p.requires_grad_(False)
     ref_net = None
+    ref_scr_mask_gpu = None
     if a.ref_ckpt and a.ref_kl_coef > 0.0:
         ref_net = load_macro(a.ref_ckpt, dev=DEV).eval()
         for p in ref_net.parameters():
             p.requires_grad_(False)
-        print(f"Loaded frozen KL reference anchor: {a.ref_ckpt} (coef={a.ref_kl_coef:.4f}, zero_win={a.ref_kl_zero_win:.2f})", flush=True)
+        ref_ck = torch.load(a.ref_ckpt, map_location="cpu", weights_only=False)
+        bc_scrs = ref_ck.get("args", {}).get("bc_screens")
+        if bc_scrs:
+            from rl.macro.sim import SCREEN_IDX, SCREENS
+            m_scr = torch.zeros(len(SCREENS), dtype=torch.float32, device=DEV)
+            for snm in bc_scrs:
+                if snm in SCREEN_IDX:
+                    m_scr[SCREEN_IDX[snm]] = 1.0
+            ref_scr_mask_gpu = m_scr
+        print(f"Loaded frozen KL reference anchor: {a.ref_ckpt} (coef={a.ref_kl_coef:.4f}, zero_win={a.ref_kl_zero_win:.2f}, bc_screens={bc_scrs or 'ALL'})", flush=True)
     net_params = list(net.parameters())
     ema_params = list(ema_net.parameters()) if ema_net is not None else []
     N, T = a.envs, a.horizon
@@ -312,14 +352,27 @@ def train(a):
         n_workers = 0
     if is_pred_be and a.pbrs_coef > 0.0 and n_workers == 0:
         n_workers = 1
+    backplay_snaps = _load_backplay_snaps(a.backplay_file, act=a.backplay_act, character=a.character) if a.backplay_frac > 0.0 else None
+    if backplay_snaps:
+        bp_tot = sum(len(v) for v in backplay_snaps.values())
+        bp_by = " ".join(f"{k[:3]}={len(v)}" for k, v in sorted(backplay_snaps.items()))
+        print(f"Loaded Reverse-Act Backplay: {bp_tot} snaps (act={a.backplay_act}, frac={a.backplay_frac:.2f}) | {bp_by}", flush=True)
     n_groups = (a.groups if a.groups >= 1 else (1 if is_real_be else (2 if n_workers >= 2 else 1))) if n_workers > 0 else 1
     mp_pool = ParallelMacroPool(
         N, T, n_workers, seed=a.seed, character=a.character, progress_mode=a.progress_mode,
         is_eg=backend.is_eg, single_boss=a.single_boss,
         n_groups=n_groups, pred_lite=is_pl_be, pin_cuda=(DEV.type == "cuda"),
         real_combat=is_real_be, real_boss_probe=(is_real_be and a.real_boss_probe),
+        backplay_snaps=backplay_snaps, backplay_frac=a.backplay_frac,
     ) if n_workers > 0 else None
     vec = VecMacroEnv(N, backend, seed=a.seed, character=a.character, single_boss=a.single_boss) if mp_pool is None else None
+    if vec is not None and backplay_snaps and a.backplay_frac > 0.0:
+        bp_chars_v = [c for c in CHARACTERS if backplay_snaps.get(c)]
+        for e in vec.envs:
+            if float(vec.rng.random()) < a.backplay_frac:
+                ch = bp_chars_v[int(vec.rng.integers(0, len(bp_chars_v)))]
+                snaps = backplay_snaps[ch]
+                e.reset_from_snapshot(snaps[int(vec.rng.integers(0, len(snaps)))], seed=vec._next_seed())
     groups_spec = mp_pool.group_slices() if mp_pool is not None else []
     pol_b = max((e1 - e0 for _, e0, e1 in groups_spec), default=N)
     run_net = StaticMacroRunner(net, compile_cuda=use_compile, train_b=a.mb, pol_b=pol_b, state_b=1024)
@@ -413,6 +466,17 @@ def train(a):
             return CHARACTERS[int(vec.rng.choice(len(CHARACTERS), p=cp))]
         return None
 
+    def _reset_vec_env(e):
+        if backplay_snaps and a.backplay_frac > 0.0 and float(vec.rng.random()) < a.backplay_frac:
+            bp_chars_v = [c for c in CHARACTERS if backplay_snaps.get(c)]
+            ch_bp = _sample_char()
+            if ch_bp is None or ch_bp not in backplay_snaps or not backplay_snaps[ch_bp]:
+                ch_bp = bp_chars_v[int(vec.rng.integers(0, len(bp_chars_v)))]
+            snaps = backplay_snaps[ch_bp]
+            e.reset_from_snapshot(snaps[int(vec.rng.integers(0, len(snaps)))], seed=vec._next_seed())
+        else:
+            e.reset(seed=vec._next_seed(), character=_sample_char())
+
     def _shape_done(e, prog_w: float) -> float:
         r = 1.0 if e.won else 0.0
         if prog_w > 0.0 and r < 0.5:
@@ -423,7 +487,7 @@ def train(a):
                 pf = min(1.0, max(0.0, e.floor / 50.0))
                 ps = 0.15 * (pf ** 1.5) + (0.15 if e.act >= 1 else 0.0) + (0.25 if e.act >= 2 else 0.0) + (0.45 if (e.act >= 2 and e.boss_phase >= 1) else 0.0)
             elif a.progress_mode == "boss_only":
-                ps = (0.12 if e.act >= 2 else 0.0) + (0.88 if (e.act >= 2 and e.boss_phase >= 1) else 0.0)
+                ps = (0.06 if e.act >= 1 else 0.0) + (0.24 if e.act >= 2 else 0.0) + (0.70 if (e.act >= 2 and e.boss_phase >= 1) else 0.0)
             else:
                 ps = min(1.0, (e.floor / 52.0 + 0.15 * e.act) / 1.30)
             return prog_w * ps
@@ -888,7 +952,7 @@ def train(a):
                             ep_floors.append(e.floor)
                             if e.character in ep_char_wins:
                                 ep_char_wins[e.character].append(w)
-                            e.reset(seed=vec._next_seed(), character=_sample_char())
+                            _reset_vec_env(e)
                             env_t[i] = ti + 1
                         elif e.stage == "combat":
                             pending_combat[i] = True
@@ -927,7 +991,7 @@ def train(a):
                                 ep_floors.append(e.floor)
                                 if e.character in ep_char_wins:
                                     ep_char_wins[e.character].append(w)
-                                e.reset(seed=vec._next_seed(), character=_sample_char())
+                                _reset_vec_env(e)
                             else:
                                 b_rew[ti, i] = 0.0
                                 b_done[ti, i] = 0.0
@@ -1063,7 +1127,22 @@ def train(a):
                 adv_t = ep_adv[s0:s1]
                 ret_t = ep_ret[s0:s1]
                 ch_t = ep_ch[s0:s1]
-                adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
+                # Per-character choice-only advantage normalization (prevents strong chars from crushing weaker chars + excludes forced steps!)
+                adv_norm = torch.zeros_like(adv_t)
+                ch_bool = ch_t > 0.5
+                if ch_bool.any():
+                    g_vals = adv_t[ch_bool]
+                    g_mean = g_vals.mean()
+                    g_std = g_vals.std(unbiased=False) + 1e-8
+                    cids = bt["char_id"].long()
+                    for ci in range(len(CHARACTERS)):
+                        cm = ch_bool & (cids == ci)
+                        if int(cm.sum().item()) >= 16:
+                            cv = adv_t[cm]
+                            adv_norm[cm] = (cv - cv.mean()) / (cv.std(unbiased=False) + 1e-8)
+                        elif cm.any():
+                            adv_norm[cm] = (adv_t[cm] - g_mean) / g_std
+                adv_t = adv_norm
 
                 train_st_now = (not a.vl_st_ep0) or (_ep == 0 and (mb_i % vl_st_stride == 0))
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
@@ -1101,7 +1180,12 @@ def train(a):
                         kl_ref = 0.5 * (kl_rev + kl_fwd)
                     else:
                         kl_ref = ((lp.exp() * om_f) * (lp - ref_lp).clamp(-20.0, 20.0)).sum(1)
-                    loss = loss + ref_kl_now * ((kl_ref * ch_t).sum() / ch_sum)
+                    kl_w = ch_t
+                    if ref_scr_mask_gpu is not None:
+                        n_scr = int(ref_scr_mask_gpu.shape[0])
+                        scr_idx = (bt["glob"][:, 13] * (n_scr - 1)).round().long().clamp(0, n_scr - 1)
+                        kl_w = ch_t * ref_scr_mask_gpu[scr_idx]
+                    loss = loss + ref_kl_now * ((kl_ref * kl_w).sum() / kl_w.sum().clamp(min=1.0))
                 if a.z_loss > 0.0:
                     om_f = bt["opt_mask"].float()
                     lg_m = lg.float().masked_fill(~bt["opt_mask"], 0.0)
@@ -1153,9 +1237,11 @@ def train(a):
                       f"h/s={ev['heals']}/{ev['smiths']} rem={ev['shop_rems']} sk={ev['card_skips']}/{ev['card_takes']+ev['card_skips']} | {bc_t}", flush=True)
                 _refresh_pred_lite(rec_sc, seed_tag=7000 + upd)
             else:
-                ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss)
+                ev_bp = backplay_snaps if (backplay_snaps and a.backplay_frac >= 0.5) else None
+                ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss, backplay_snaps=ev_bp)
+                ev_tag = f"{a.backend},bp_a{a.backplay_act}" if ev_bp else a.backend
                 bc = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
-                print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
+                print(f"  eval({ev_tag}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
                       f"a2={ev['a2_clear']:.2f} a3b1={ev['a3b1_clear']:.2f} deck={ev['deck']:.1f}(b{ev['basics']:.1f}/u{ev['upgs']:.1f}) "
                       f"h/s={ev['heals']}/{ev['smiths']} rem={ev['shop_rems']} sk={ev['card_skips']}/{ev['card_takes']+ev['card_skips']} | {bc}", flush=True)
             ev_s = float(ev["win"]) + 0.15 * float(ev["a3b1_clear"]) + 0.05 * float(ev["a2_clear"]) + 0.05 * (float(ev["floor"]) / 52.0)
@@ -1175,7 +1261,7 @@ def train(a):
                     collapse_evals += 1
                 else:
                     collapse_evals = 0
-            if a.patience > 0 and upd >= max(30, int(0.35 * a.updates)):
+            if a.patience > 0 and upd >= max(16, int(0.35 * a.updates)):
                 if collapse_evals >= 2:
                     print(f"  [early stop] eval win collapsed ({ev['win']:.3f} vs best {best_eval_win:.3f}); best saved at _best_ema.pt", flush=True)
                     stop_early = True
@@ -1251,6 +1337,9 @@ def main():
     ap.add_argument("--pbrs-coef", type=float, default=0.0, help="annealed permanent deck-power shaping weight (zero HP/gold bias, zero death penalty)")
     ap.add_argument("--pbrs-probes", type=int, choices=[1, 2, 3, 4], default=2, help="number of boss probes per unique deck mutation (2 = Act1+Act2, 3 = +TEST_SUBJECT, 4 = +Act0)")
     ap.add_argument("--single-boss", action="store_true", help="Option B curriculum bridge: win on Act 3 Boss #1 before flipping to full A10 double-boss")
+    ap.add_argument("--backplay-file", default=None, help="JSON file of human Act 2/3 start snapshots for Reverse-Act Backplay curriculum")
+    ap.add_argument("--backplay-act", type=int, default=-1, help="0-indexed act filter for --backplay-file (-1 = all acts, 1 = Act 2 start, 2 = Act 3 start)")
+    ap.add_argument("--backplay-frac", type=float, default=0.0, help="probability of resetting an episode from --backplay-file (anneal to 0.0 for full runs)")
     ap.add_argument("--boss-search", action="store_true", help="for --backend real: run shallow batched FastSearch on Boss fights during Macro PPO rollouts to break greedy-combat scaling bias")
     ap.add_argument("--boss-K", type=int, default=4)
     ap.add_argument("--boss-M", type=int, default=3)

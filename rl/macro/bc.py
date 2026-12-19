@@ -35,7 +35,7 @@ OBS_KEYS = (
     "deck_cid", "deck_upg", "deck_enc", "deck_cnt", "deck_grow",
     "rel_id", "rel_val", "pot_id",
     "map_room", "map_edges", "map_cur", "map_tok_rc", "map_tok_mask",
-    "opt_kind", "opt_cid", "opt_upg", "opt_rid", "opt_pid", "opt_eid",
+    "opt_kind", "opt_cid", "opt_upg", "opt_enc_id", "opt_rid", "opt_pid", "opt_eid",
     "opt_nums", "opt_mask", "opt_map_rc", "opt_is_map",
 )
 

@@ -414,31 +414,31 @@ def on_obtain_relic(env: MacroRunEnv, rid: str):
         env._upgrade_first_matching(lambda c: c.cid.startswith("STRIKE_"))
         env._upgrade_first_matching(lambda c: c.cid.startswith("DEFEND_"))
     elif rid == "POMANDER":
-        env.post_combat_queue.append(("DECK_PICK", ("upgrade", 1)))
+        env.post_combat_queue.append(("DECK_PICK", ("upgrade", 0)))
     elif rid == "YUMMY_COOKIE":
         for _ in range(4):
-            env.post_combat_queue.append(("DECK_PICK", ("upgrade", 1)))
+            env.post_combat_queue.append(("DECK_PICK", ("upgrade", 0)))
     elif rid == "PRECISE_SCISSORS":
-        env.post_combat_queue.append(("DECK_PICK", ("remove", 1)))
+        env.post_combat_queue.append(("DECK_PICK", ("remove", 0)))
     elif rid == "EMPTY_CAGE":
         for _ in range(2):
-            env.post_combat_queue.append(("DECK_PICK", ("remove", 1)))
+            env.post_combat_queue.append(("DECK_PICK", ("remove", 0)))
     elif rid == "PRECARIOUS_SHEARS":
         env.hp = max(0, env.hp - 16)
         if env.hp <= 0:
             env._die()
         else:
             for _ in range(2):
-                env.post_combat_queue.append(("DECK_PICK", ("remove", 1)))
+                env.post_combat_queue.append(("DECK_PICK", ("remove", 0)))
     elif rid == "BIIIG_HUG":
         for _ in range(4):
-            env.post_combat_queue.append(("DECK_PICK", ("remove", 1)))
+            env.post_combat_queue.append(("DECK_PICK", ("remove", 0)))
     elif rid == "PRESERVED_FOG":
         env._add_card("FOLLY")
         for _ in range(3):
-            env.post_combat_queue.append(("DECK_PICK", ("remove", 1)))
+            env.post_combat_queue.append(("DECK_PICK", ("remove", 0)))
     elif rid == "NEW_LEAF":
-        env.post_combat_queue.append(("DECK_PICK", ("transform", 1)))
+        env.post_combat_queue.append(("DECK_PICK", ("transform", 0)))
     elif rid == "LEAFY_POULTICE":
         env._gain_max_hp(-12)
         env._transform_first_matching(lambda c: c.cid.startswith("STRIKE_"))
@@ -449,12 +449,12 @@ def on_obtain_relic(env: MacroRunEnv, rid: str):
                 env._transform_card_at(idx)
     elif rid == "ASTROLABE":
         for _ in range(3):
-            env.post_combat_queue.append(("DECK_PICK", ("transform_upgrade", 1)))
+            env.post_combat_queue.append(("DECK_PICK", ("transform_upgrade", 0)))
     elif rid == "DOLLYS_MIRROR":
-        env.post_combat_queue.append(("DECK_PICK", ("duplicate", 1)))
+        env.post_combat_queue.append(("DECK_PICK", ("duplicate", 0)))
     elif rid == "CLAWS":
         for _ in range(3):
-            env.post_combat_queue.append(("DECK_PICK", ("to_maul", 1)))
+            env.post_combat_queue.append(("DECK_PICK", ("to_maul", 0)))
     elif rid == "PAELS_TOOTH":
         # Remove up to 5 upgradable cards and store them; return 1 upgraded per combat
         rem_idxs = [i for i, c in enumerate(env.deck) if env._is_removable(c) and env._is_upgradable(c)]

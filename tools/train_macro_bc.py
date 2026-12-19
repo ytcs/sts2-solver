@@ -24,6 +24,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 from collections import Counter
@@ -37,11 +38,13 @@ sys.path.insert(0, os.path.join(ROOT, "rl"))
 import sts2  # noqa: E402
 from rl.macro.sim import (  # noqa: E402
     ACT_IDX,
+    ACT_NAMES,
     CARD_ID,
     CARD_META,
     CHARACTERS,
     ENC_ID,
     ENCH_ID,
+    EVENT_BY_ID,
     MAX_MAP_ROWS,
     MAX_OPTIONS,
     MAP_COLS,
@@ -54,8 +57,11 @@ from rl.macro.sim import (  # noqa: E402
     RunOption,
     _finalize_map,
 )
-from rl.macro.model import encode_run_batch  # noqa: E402
+from rl.macro.model import GLOBAL_DIM, encode_run_batch  # noqa: E402
 import fuzz_gen_mix as fg  # noqa: E402
+
+ACT_UP_TO_NAME = {k.upper(): k for k in ACT_NAMES}
+EVENT_UP_TO_ID = {re.sub(r"[^A-Z0-9]", "", k.upper()): k for k in EVENT_BY_ID}
 
 KIND_TO_RT = {
     "monster": "M",
@@ -158,25 +164,25 @@ def _deck_from_cards(cards: list[dict], known_cards: set[str], known_enchants: s
 
 
 def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
-                known_potions: set[str], known_enchants: set[str]) -> tuple[str, list[tuple[dict, int, str]]]:
+                known_potions: set[str], known_enchants: set[str]) -> tuple[str, list[tuple[dict, int, str]], list[dict]]:
     try:
         lines = [json.loads(l) for l in open(raw_path, "r", encoding="utf-8", errors="ignore") if l.strip()]
     except Exception:
-        return "", []
+        return "", [], []
     if not lines:
-        return "", []
+        return "", [], []
     hdr = next((x for x in lines if x.get("t") == "header"), None)
     if not hdr:
-        return "", []
+        return "", [], []
     if hdr.get("game_mode") != "standard" or hdr.get("modifiers"):
-        return "", []
+        return "", [], []
     if int(hdr.get("player_count", 1) or 1) != 1:
-        return "", []
+        return "", [], []
     if any(m.get("affects_gameplay") for m in hdr.get("mods") or []):
-        return "", []
+        return "", [], []
     ch = hdr.get("character", "")
     if ch not in fg.STARTERS:
-        return "", []
+        return "", [], []
 
     run_hash = os.path.splitext(os.path.basename(raw_path))[0]
     env = MacroRunEnv(seed=1)
@@ -211,8 +217,37 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
             rest_by_did[int(ev["decision_id"])] = ev
 
     samples: list[tuple[dict, int, str]] = []
+    backplay_snaps: list[dict] = []
+    snapped_acts: set[int] = set()
     in_combat = False
     n = len(lines)
+
+    def _maybe_snap_backplay():
+        if env.act in (1, 2) and env.act not in snapped_acts and len(env.deck) >= 8 and len(env.relics) >= 1:
+            snapped_acts.add(env.act)
+            backplay_snaps.append(dict(
+                run_hash=run_hash,
+                character=env.character,
+                act=int(env.act),
+                act_name=env.act_name,
+                floor=int(env.floor),
+                hp=int(env.hp),
+                max_hp=int(env.max_hp),
+                gold=int(env.gold),
+                max_energy=int(env.max_energy),
+                base_orb_slots=int(env.base_orb_slots),
+                max_potion_slots=int(env.max_potion_slots),
+                removals=int(env.removals),
+                darv_seen=bool(env.darv_seen),
+                deck=[
+                    dict(cid=c.cid, upgrade=int(c.upgrade), enchant=c.enchant, enchant_amt=int(c.enchant_amt), growth=int(c.growth))
+                    for c in env.deck
+                ],
+                relics=list(env.relics),
+                relic_props={k: int(v) for k, v in env.relic_props.items()},
+                potions=list(env.potions),
+                visited_events=sorted(env.visited_events),
+            ))
 
     def _record(act_idx: int, scr_name: str):
         if len(env.options) < 2 or not (0 <= act_idx < len(env.options)):
@@ -229,8 +264,10 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
 
         if t == "act":
             nm = str(ev.get("name", "")).upper()
-            if nm in ACT_IDX:
-                env.act_name = nm
+            if nm in ACT_UP_TO_NAME:
+                env.act_name = ACT_UP_TO_NAME[nm]
+            elif str(ev.get("name", "")) in ACT_IDX:
+                env.act_name = str(ev.get("name", ""))
         elif t == "map":
             m = _build_map_from_event(ev)
             if m is not None:
@@ -240,6 +277,7 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
             boss_s = ev.get("boss", "")
             if boss_s in ENC_ID:
                 env.bosses = [boss_s]
+            _maybe_snap_backplay()
         elif t == "resume":
             if "hp" in ev:
                 env.hp = max(1, int(ev["hp"]))
@@ -365,13 +403,13 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
                             if oi in idx_map and idx_map[oi] < len(env.options):
                                 _record(idx_map[oi], "CARD_REWARD")
 
-            # 3. ANCIENT (3 relics)
+            # 3. ANCIENT (3 relics) & NON-ANCIENT EVENTS
             elif dt == "event" and out is not None and out.get("outcome") == "chosen":
                 relic_opts = [o for o in raw_opts if o.get("grants_relic") in known_relics]
+                chosen_oi = int(out.get("option_index", -1))
                 if len(relic_opts) >= 2:
                     opts = []
                     act_idx = -1
-                    chosen_oi = int(out.get("option_index", -1))
                     for o in relic_opts:
                         rid = o["grants_relic"]
                         if int(o.get("option_index", -2)) == chosen_oi:
@@ -382,6 +420,24 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
                         env.stage = "decision"
                         env.options = opts[:MAX_OPTIONS]
                         _record(act_idx, "ANCIENT")
+                else:
+                    raw_ev_id = str(ev.get("event_id", ""))
+                    sim_ev_id = EVENT_UP_TO_ID.get(re.sub(r"[^A-Z0-9]", "", raw_ev_id.upper()))
+                    if sim_ev_id and sim_ev_id in EVENT_BY_ID:
+                        env.visited_events.add(sim_ev_id)
+                        sim_ev = EVENT_BY_ID[sim_ev_id]
+                        if sim_ev.get("options"):
+                            env._build_event_options(sim_ev_id, sim_ev["options"])
+                            if env.screen == "EVENT" and len(env.options) >= 2:
+                                chosen_o = next((o for o in raw_opts if int(o.get("option_index", -2)) == chosen_oi), None)
+                                chosen_oid = str((chosen_o or {}).get("option_id", out.get("option_id", "")))
+                                tail_key = chosen_oid.rsplit(".", 1)[-1].upper() if chosen_oid else ""
+                                act_idx = next(
+                                    (k for k, o in enumerate(env.options) if str(o.payload[1]).upper() == tail_key),
+                                    chosen_oi if (0 <= chosen_oi < len(env.options)) else -1,
+                                )
+                                if 0 <= act_idx < len(env.options):
+                                    _record(act_idx, "EVENT")
 
             # 4. REST SITE (HEAL vs SMITH(exact card) vs special)
             elif dt == "rest":
@@ -421,8 +477,8 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
                         if act_idx >= 0:
                             _record(act_idx, "REST")
 
-            # 5. DECK PICK (REMOVE / UPGRADE)
-            elif dt == "deck_select_remove" and out is not None and out.get("outcome") == "select":
+            # 5. DECK PICK (REMOVE / UPGRADE / TRANSFORM / ENCHANT)
+            elif dt in ("deck_select_remove", "deck_select_upgrade", "deck_select_transform", "deck_select_enchant") and out is not None and out.get("outcome") == "select":
                 sel = out.get("selected_option_indices") or []
                 if sel:
                     sel_oi = int(sel[0])
@@ -430,7 +486,14 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
                     if chosen_o and chosen_o.get("option_id") in CARD_ID:
                         want_cid = CARD_ID[chosen_o["option_id"]] + 1
                         want_up = int(chosen_o.get("up", 0) or 0)
-                        env._open_deck_pick("remove", cost=0, return_screen="queue")
+                        dp_mode = dt.replace("deck_select_", "")
+                        en_spec = None
+                        if dp_mode == "enchant":
+                            en_nm = str(chosen_o.get("enchant", "")).upper()
+                            if en_nm not in ENCH_ID:
+                                en_nm = "SHARP"
+                            en_spec = (en_nm, 1, None)
+                        env._open_deck_pick(dp_mode, cost=0, return_screen="queue", enchant_spec=en_spec)
                         if env.screen == "DECK_PICK" and len(env.options) >= 2:
                             act_idx = next(
                                 (k for k, o in enumerate(env.options) if o.card_id == want_cid and o.upgrade == want_up),
@@ -468,7 +531,7 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
                     continue
                 pid = p.get("id", "")
                 pr = int(p.get("cost", 9999))
-                if pid in known_potions and pr <= env.gold and len(env.potions) < env.max_potion_slots and "SOZU" not in env.relics and len(opts) < MAX_OPTIONS - 1:
+                if pid in known_potions and pr <= env.gold and "SOZU" not in env.relics and len(opts) < MAX_OPTIONS - 1:
                     card_slot_to_opt[("potion", int(p.get("slot", -1)))] = len(opts)
                     opts.append(RunOption("POTION", payload=("shop", 0, pid, pr), potion_id=POTION_ID[pid] + 1, price=pr, nums=(pr / 300.0, 0, 0, 0, 0, 0)))
             rem_opt = -1
@@ -497,7 +560,7 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
                 if act_idx >= 0:
                     _record(act_idx, "SHOP")
 
-    return run_hash, samples
+    return run_hash, samples, backplay_snaps
 
 
 def cmd_extract(a):
@@ -512,15 +575,19 @@ def cmd_extract(a):
     all_acts = []
     all_scr = []
     all_val = []
+    all_bp: list[dict] = []
     scr_cnt = Counter()
+    act_cnt = Counter()
     n_runs = 0
     t0 = time.time()
 
     for p in paths:
-        rh, samps = extract_run(p, known_cards, known_relics, known_potions, known_enchants)
+        res = extract_run(p, known_cards, known_relics, known_potions, known_enchants)
+        rh, samps, bp_snaps = res
         if not samps:
             continue
         n_runs += 1
+        all_bp.extend(bp_snaps)
         h = int(hashlib.md5(rh.encode()).hexdigest()[:8], 16) / 0xFFFFFFFF
         is_val = 1 if h < a.val_frac else 0
         for enc, act_idx, scr_name in samps:
@@ -529,6 +596,7 @@ def cmd_extract(a):
             all_scr.append(scr_name)
             all_val.append(is_val)
             scr_cnt[scr_name] += 1
+            act_cnt[int(enc["act_id"][0])] += 1
 
     assert all_encs, "No macro BC samples extracted!"
     keys = list(all_encs[0].keys())
@@ -544,7 +612,17 @@ def cmd_extract(a):
     np.savez_compressed(a.out, **packed)
     print(f"Extracted {len(all_acts):,} solo human A10 macro decisions from {n_runs} runs in {time.time() - t0:.1f}s -> {a.out}", flush=True)
     print(f"  by screen: {dict(scr_cnt.most_common())}", flush=True)
+    print(f"  by act_id: {dict(sorted(act_cnt.items()))}", flush=True)
     print(f"  train={sum(v == 0 for v in all_val):,} val={sum(v == 1 for v in all_val):,}", flush=True)
+    if a.save_backplay:
+        os.makedirs(os.path.dirname(os.path.abspath(a.save_backplay)), exist_ok=True)
+        with open(a.save_backplay, "w") as f:
+            json.dump(all_bp, f)
+        bp_by = Counter((s["act"], s["character"]) for s in all_bp)
+        print(f"Saved {len(all_bp)} Backplay Act 2/3 start checkpoints -> {a.save_backplay} | Act2={sum(s['act']==1 for s in all_bp)} Act3={sum(s['act']==2 for s in all_bp)}", flush=True)
+        for act_i in (1, 2):
+            cstr = " ".join(f"{c[:3]}={bp_by[(act_i, c)]}" for c in CHARACTERS)
+            print(f"  Backplay Act {act_i+1}: {cstr}", flush=True)
 
 
 def cmd_train(a):
@@ -589,14 +667,17 @@ def cmd_train(a):
         net = MacroNet(
             d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
             static_feats=a.static_feats, map_ctx=a.map_ctx,
+            glob_dim=GLOBAL_DIM, opt_enc_feat=True,
         ).to(DEV).train()
         net_args = dict(
             d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
             static_feats=a.static_feats, map_ctx=a.map_ctx,
+            glob_dim=GLOBAL_DIM, opt_enc_feat=True, bc_screens=list(scr_vocab),
         )
         if a.init_emb_from_combat:
             net.init_from_combat(a.init_emb_from_combat)
             print(f"Initialized clean MacroNet embeddings from combat checkpoint: {a.init_emb_from_combat}", flush=True)
+    net_args["bc_screens"] = list(scr_vocab)
 
     ema_net = copy.deepcopy(net).eval()
     for p in ema_net.parameters():
@@ -702,6 +783,7 @@ def main():
     ex = sub.add_parser("extract")
     ex.add_argument("--raw-dir", default="target/codex/raw")
     ex.add_argument("--out", default="target/codex/human_macro_bc.npz")
+    ex.add_argument("--save-backplay", default=None, help="optional JSON path to export Act 2/3 start Backplay checkpoints")
     ex.add_argument("--val-frac", type=float, default=0.12)
 
     tr = sub.add_parser("train")

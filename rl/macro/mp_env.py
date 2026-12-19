@@ -64,7 +64,8 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                  progress_mode: str, is_eg: bool, single_boss: bool, pred_lite: bool, pbrs_per_env: int,
                  shm_name: str, buf_spec: list, pol_g_spec: list, aux_spec: list,
                  pl_comb_spec: list | None, pl_pbrs_spec: list | None,
-                 real_combat: bool = False, real_boss_probe: bool = False):
+                 real_combat: bool = False, real_boss_probe: bool = False,
+                 backplay_snaps: dict[str, list[dict]] | None = None, backplay_frac: float = 0.0):
     root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
     if root not in sys.path:
         sys.path.insert(0, root)
@@ -129,7 +130,24 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
             return prog_w * ps
         return r
 
-    envs = [MacroRunEnv(seed=_next_seed(), character=character, single_boss=single_boss) for _ in range(n_local)]
+    bp_chars = [c for c in CHARACTERS if backplay_snaps and backplay_snaps.get(c)]
+
+    def _reset_env(e: MacroRunEnv, char_probs):
+        if backplay_snaps and bp_chars and backplay_frac > 0.0 and float(rng.random()) < backplay_frac:
+            ch = _sample_char(char_probs)
+            if ch is None or ch not in backplay_snaps or not backplay_snaps[ch]:
+                ch = bp_chars[int(rng.integers(0, len(bp_chars)))]
+            snaps = backplay_snaps[ch]
+            e.reset_from_snapshot(snaps[int(rng.integers(0, len(snaps)))], seed=_next_seed())
+        else:
+            e.reset(seed=_next_seed(), character=_sample_char(char_probs))
+
+    envs = []
+    for _ in range(n_local):
+        e = MacroRunEnv(seed=_next_seed(), character=character, single_boss=single_boss)
+        if backplay_snaps and bp_chars and backplay_frac > 0.0:
+            _reset_env(e, None)
+        envs.append(e)
     env_t = np.zeros(n_local, np.int32)
     pending_combat = np.zeros(n_local, np.bool_)
     in_flight_combat = np.zeros(n_local, np.bool_)
@@ -150,7 +168,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
             shm_rew[ti, gi] = _shape_done(e, prog_w)
         shm_done[ti, gi] = 1.0
         ep_stats.append((1.0 if e.won else 0.0, int(e.floor), char_to_i.get(e.character, 0)))
-        e.reset(seed=_next_seed(), character=_sample_char(char_probs))
+        _reset_env(e, char_probs)
 
     def _phi_sig(e: MacroRunEnv):
         return (
@@ -404,7 +422,8 @@ class ParallelMacroPool:
     def __init__(self, n_envs: int, horizon: int, n_workers: int, seed: int, character: str | None,
                  progress_mode: str, is_eg: bool, single_boss: bool = False,
                  n_groups: int = 1, pred_lite: bool = False, pin_cuda: bool = False,
-                 real_combat: bool = False, real_boss_probe: bool = False):
+                 real_combat: bool = False, real_boss_probe: bool = False,
+                 backplay_snaps: dict[str, list[dict]] | None = None, backplay_frac: float = 0.0):
         assert n_workers >= 1 and n_envs >= n_workers
         import torch
         from rl.macro.model import encode_run_batch
@@ -535,7 +554,7 @@ class ParallelMacroPool:
                 args=(child_c, w, self.offsets[w], w_lg_off[w], self.counts[w], seed, character,
                       progress_mode, is_eg, bool(single_boss), self.pred_lite, self.pbrs_per_env,
                       self._shm.name, buf_spec, pol_specs[g], aux_spec, pl_comb_spec, pl_pbrs_spec,
-                      self.real_combat, self.real_boss_probe),
+                      self.real_combat, self.real_boss_probe, backplay_snaps, float(backplay_frac)),
                 daemon=True,
             )
             p.start()

@@ -59,7 +59,7 @@ CHAR_IDX = {c: i for i, c in enumerate(CHARACTERS)}
 MAX_DECK_UNIQ = 48
 MAX_RELIC_TOK = 40
 MAX_REM_ELITES = 3
-GLOBAL_DIM = 27
+GLOBAL_DIM = 36
 CARD_TYPES = ("Attack", "Skill", "Power", "Status", "Curse", "Quest")
 CARD_RARITIES = ("Basic", "Common", "Uncommon", "Rare", "Ancient")
 REL_RARITIES = ("Starter", "Common", "Uncommon", "Rare", "Shop", "Ancient", "Event")
@@ -134,6 +134,7 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
     opt_kind = np.zeros((B, MAX_OPTIONS), np.uint8)
     opt_cid = np.zeros((B, MAX_OPTIONS), np.int16)
     opt_upg = np.zeros((B, MAX_OPTIONS), np.uint8)
+    opt_enc_id = np.zeros((B, MAX_OPTIONS), np.uint8)
     opt_rid = np.zeros((B, MAX_OPTIONS), np.int16)
     opt_pid = np.zeros((B, MAX_OPTIONS), np.int16)
     opt_eid = np.zeros((B, MAX_OPTIONS), np.int16)
@@ -155,7 +156,7 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
         sub = e.map["sub"].get((e.row, e.col), (0, 0, 0, 0, 0, 0, 0))
         char_id[b] = CHAR_IDX.get(e.character, 0)
         act_id[b] = ACT_IDX.get(e.act_name, 0)
-        glob[b] = (
+        glob[b, :27] = (
             hp / max(1.0, float(max_hp)),
             _fast_log1p(hp) * 0.2,
             _fast_log1p(max(1, max_hp)) * 0.2,
@@ -199,12 +200,12 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
         for j, el_enc in enumerate(e.remaining_elites()[:MAX_REM_ELITES]):
             rem_elite_id[b, j] = ENC_ID.get(el_enc, 0) + 1
 
-        # Exact per-env deck signature & cached deck encoding (unchanged on ~62% of consecutive steps!)
+        # Exact per-env deck signature & cached deck encoding + draw-density stats (unchanged on ~62% of consecutive steps!)
         deck_sig = tuple((c.cid, c.upgrade, c.enchant, c.growth) for c in e.deck)
         if not extra_upg and not (ov and ov.get("drop_card")):
             dc = getattr(e, "_enc_deck_cache", None)
             if dc is not None and dc[0] == deck_sig:
-                _, d_c, d_u, d_e, d_n, d_g = dc
+                _, d_c, d_u, d_e, d_n, d_g, d_stats = dc
             else:
                 cnt = Counter(deck_sig)
                 d_c = np.zeros(MAX_DECK_UNIQ, np.int16)
@@ -212,20 +213,56 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
                 d_e = np.zeros(MAX_DECK_UNIQ, np.uint8)
                 d_n = np.zeros(MAX_DECK_UNIQ, np.float32)
                 d_g = np.zeros(MAX_DECK_UNIQ, np.float32)
+                n_dk = max(1, len(e.deck))
+                n_bas = n_cur = n_atk = n_skl = n_pwr = n_upg = n_enc = 0
+                cost_sum = 0.0
+                cost_n = 0
                 for j, ((cid, up, en, gr), k) in enumerate(cnt.items()):
-                    if j >= MAX_DECK_UNIQ:
-                        break
-                    d_c[j] = CARD_ID.get(cid, 0) + 1
-                    d_u[j] = 3 if up > 3 else (0 if up < 0 else up)
-                    d_e[j] = (ENCH_ID.get(en, 0) + 1) if en else 0
-                    d_n[j] = _fast_log1p(k) * 0.5
-                    d_g[j] = _fast_log1p(gr) / 3.0
-                e._enc_deck_cache = (deck_sig, d_c, d_u, d_e, d_n, d_g)
+                    if j < MAX_DECK_UNIQ:
+                        d_c[j] = CARD_ID.get(cid, 0) + 1
+                        d_u[j] = 3 if up > 3 else (0 if up < 0 else up)
+                        d_e[j] = (ENCH_ID.get(en, 0) + 1) if en else 0
+                        d_n[j] = _fast_log1p(k) * 0.5
+                        d_g[j] = _fast_log1p(gr) / 3.0
+                    meta = CARD_META.get(cid, {})
+                    ct = meta.get("type", "")
+                    if cid.startswith(("STRIKE_", "DEFEND_")):
+                        n_bas += k
+                    if ct == "Curse" or cid == "ASCENDERS_BANE":
+                        n_cur += k
+                    elif ct == "Attack":
+                        n_atk += k
+                    elif ct == "Skill":
+                        n_skl += k
+                    elif ct == "Power":
+                        n_pwr += k
+                    if up > 0:
+                        n_upg += k
+                    if en:
+                        n_enc += k
+                    co = meta.get("cost")
+                    if isinstance(co, (int, float)) and co >= 0 and not meta.get("x", False):
+                        cost_sum += float(co) * k
+                        cost_n += k
+                inv_n = 1.0 / float(n_dk)
+                d_stats = (
+                    5.0 / max(5.0, float(n_dk)),  # exact draw probability of any single card in a 5-card hand
+                    n_bas * inv_n,
+                    n_cur * inv_n,
+                    n_atk * inv_n,
+                    n_skl * inv_n,
+                    n_pwr * inv_n,
+                    n_upg * inv_n,
+                    n_enc * inv_n,
+                    (cost_sum / max(1, cost_n)) / 3.0,
+                )
+                e._enc_deck_cache = (deck_sig, d_c, d_u, d_e, d_n, d_g, d_stats)
             deck_cid[b] = d_c
             deck_upg[b] = d_u
             deck_enc[b] = d_e
             deck_cnt[b] = d_n
             deck_grow[b] = d_g
+            glob[b, 27:36] = d_stats
         else:
             cnt = Counter(deck_sig)
             items = list(cnt.items())
@@ -243,12 +280,44 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
                     items[di] = ((cid, up, en, gr), k - 1)
                 else:
                     items.pop(di)
-            for j, ((cid, up, en, gr), k) in enumerate(items[:MAX_DECK_UNIQ]):
-                deck_cid[b, j] = CARD_ID.get(cid, 0) + 1
-                deck_upg[b, j] = 3 if up > 3 else (0 if up < 0 else up)
-                deck_enc[b, j] = (ENCH_ID.get(en, 0) + 1) if en else 0
-                deck_cnt[b, j] = _fast_log1p(k) * 0.5
-                deck_grow[b, j] = _fast_log1p(gr) / 3.0
+            n_dk = max(1, sum(k for _, k in items))
+            n_bas = n_cur = n_atk = n_skl = n_pwr = n_upg = n_enc = 0
+            cost_sum = 0.0
+            cost_n = 0
+            for j, ((cid, up, en, gr), k) in enumerate(items):
+                if j < MAX_DECK_UNIQ:
+                    deck_cid[b, j] = CARD_ID.get(cid, 0) + 1
+                    deck_upg[b, j] = 3 if up > 3 else (0 if up < 0 else up)
+                    deck_enc[b, j] = (ENCH_ID.get(en, 0) + 1) if en else 0
+                    deck_cnt[b, j] = _fast_log1p(k) * 0.5
+                    deck_grow[b, j] = _fast_log1p(gr) / 3.0
+                meta = CARD_META.get(cid, {})
+                ct = meta.get("type", "")
+                if cid.startswith(("STRIKE_", "DEFEND_")):
+                    n_bas += k
+                if ct == "Curse" or cid == "ASCENDERS_BANE":
+                    n_cur += k
+                elif ct == "Attack":
+                    n_atk += k
+                elif ct == "Skill":
+                    n_skl += k
+                elif ct == "Power":
+                    n_pwr += k
+                if up > 0:
+                    n_upg += k
+                if en:
+                    n_enc += k
+                co = meta.get("cost")
+                if isinstance(co, (int, float)) and co >= 0 and not meta.get("x", False):
+                    cost_sum += float(co) * k
+                    cost_n += k
+            inv_n = 1.0 / float(n_dk)
+            glob[b, 27:36] = (
+                5.0 / max(5.0, float(n_dk)),
+                n_bas * inv_n, n_cur * inv_n, n_atk * inv_n, n_skl * inv_n,
+                n_pwr * inv_n, n_upg * inv_n, n_enc * inv_n,
+                (cost_sum / max(1, cost_n)) / 3.0,
+            )
 
         # State-conditioned eligible unvisited event pool (exact cache keyed by full dependency tuple!)
         rel_sig = tuple(e.relics)
@@ -281,6 +350,7 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
                 opt_kind[b, j] = OPT_IDX[o.kind]
                 opt_cid[b, j] = o.card_id
                 opt_upg[b, j] = 3 if o.upgrade > 3 else (0 if o.upgrade < 0 else o.upgrade)
+                opt_enc_id[b, j] = getattr(o, "enchant_id", 0)
                 opt_rid[b, j] = o.relic_id
                 opt_pid[b, j] = o.potion_id
                 opt_eid[b, j] = o.event_id
@@ -297,7 +367,7 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
         rel_id=rel_id, rel_val=rel_val, pot_id=pot_id,
         map_room=map_room, map_edges=map_edges, map_cur=map_cur,
         map_tok_rc=map_tok_rc, map_tok_mask=map_tok_mask,
-        opt_kind=opt_kind, opt_cid=opt_cid, opt_upg=opt_upg, opt_rid=opt_rid, opt_pid=opt_pid, opt_eid=opt_eid,
+        opt_kind=opt_kind, opt_cid=opt_cid, opt_upg=opt_upg, opt_enc_id=opt_enc_id, opt_rid=opt_rid, opt_pid=opt_pid, opt_eid=opt_eid,
         opt_nums=opt_nums, opt_mask=opt_mask, opt_map_rc=opt_map_rc, opt_is_map=opt_is_map,
     )
 
@@ -499,11 +569,13 @@ class MacroNet(nn.Module):
     """Entity-token Transformer + lossless Act Map-DAG encoder for A10 macro (`pi_macro`, `V_macro`)."""
 
     def __init__(self, d: int = 128, e: int = 32, layers: int = 4, nhead: int = 4, ffn_mult: int = 2,
-                 static_feats: bool = False, map_ctx: bool = False):
+                 static_feats: bool = False, map_ctx: bool = False, glob_dim: int = GLOBAL_DIM, opt_enc_feat: bool = True):
         super().__init__()
         self.d, self.e, self.layers, self.nhead, self.ffn_mult = d, e, layers, nhead, ffn_mult
         self.static_feats = bool(static_feats)
         self.map_ctx = bool(map_ctx)
+        self.glob_dim = int(glob_dim)
+        self.opt_enc_feat = bool(opt_enc_feat)
         nm = sts2.names()
         self.card_emb = nn.Embedding(len(nm["card"]) + 1, e, padding_idx=0)
         self.upg_emb = nn.Embedding(4, 8)
@@ -518,19 +590,20 @@ class MacroNet(nn.Module):
 
         cf_d = CARD_FEAT_DIM if self.static_feats else 0
         rf_d = REL_FEAT_DIM if self.static_feats else 0
+        oe_d = 8 if self.opt_enc_feat else 0
         if self.static_feats:
             c_tbl, r_tbl = _build_static_tables()
             self.register_buffer("card_feats", c_tbl, persistent=False)
             self.register_buffer("rel_feats", r_tbl, persistent=False)
 
-        self.glob_enc = mlp(GLOBAL_DIM + 16 + 8, d, d)
+        self.glob_enc = mlp(self.glob_dim + 16 + 8, d, d)
         self.boss_enc = mlp(e, d, d)
         self.deck_enc = mlp(e + 8 + 8 + 2 + cf_d, d, d)
         self.rel_enc = mlp(e + 1 + rf_d, d, d)
         self.pot_enc = mlp(e, d, d)
         self.map_enc = MapDAGEncoder(d, map_ctx=self.map_ctx)
         self.elig_ev_enc = mlp(N_EVENTS, d, d)
-        self.opt_enc = mlp(16 + e + 8 + e + e + 16 + 6 + cf_d + rf_d, 2 * d, d)
+        self.opt_enc = mlp(16 + e + 8 + oe_d + e + e + 16 + 6 + cf_d + rf_d, 2 * d, d)
 
         # 9 token types: 0 global, 1 boss, 2 rem_elite, 3 deck, 4 relic, 5 potion, 6 map_node, 7 elig_events, 8 option
         self.tok_type = nn.Embedding(9, d)
@@ -613,7 +686,7 @@ class MacroNet(nn.Module):
             _copy(self.pot_emb, sd["potion.weight"], keep_pad=True)
 
     def forward(self, batch: dict[str, torch.Tensor], policy: bool = True, state_only: bool = False,
-                both: bool = False, trim: tuple[int, int, int] | None = None, k_pack: int = 119,
+                both: bool = False, trim: tuple[int, int, int] | None = None, k_pack: int = 167,
                 max_opt: int = MAX_OPTIONS):
         B = batch["glob"].shape[0]
         dev = batch["glob"].device
@@ -694,8 +767,9 @@ class MacroNet(nn.Module):
 
         if both:
             # Share all entity embeddings across policy+V_opt and screen-invariant V_state passes
-            g_opt = self.glob_enc(torch.cat([batch["glob"], char_a, act_a], -1))
-            g_in_st = batch["glob"].clone()
+            g_raw = batch["glob"][:, :self.glob_dim]
+            g_opt = self.glob_enc(torch.cat([g_raw, char_a, act_a], -1))
+            g_in_st = g_raw.clone()
             g_in_st[:, 13] = 0.0
             g_st = self.glob_enc(torch.cat([g_in_st, char_a, act_a], -1))
 
@@ -727,11 +801,16 @@ class MacroNet(nn.Module):
                 self.opt_kind_emb(batch["opt_kind"][:, :m_opt].long()),
                 self.card_emb(opt_cid_l),
                 self.upg_emb(batch["opt_upg"][:, :m_opt].long()),
+            ]
+            if self.opt_enc_feat:
+                o_en = batch["opt_enc_id"][:, :m_opt].long() if "opt_enc_id" in batch else opt_cid_l.new_zeros(opt_cid_l.shape)
+                o_parts.append(self.enc_emb(o_en))
+            o_parts.extend([
                 self.rel_emb(opt_rid_l),
                 self.pot_emb(batch["opt_pid"][:, :m_opt].long()),
                 self.event_emb(batch["opt_eid"][:, :m_opt].long()),
                 batch["opt_nums"][:, :m_opt],
-            ]
+            ])
             if self.static_feats:
                 o_parts.append(self.card_feats[opt_cid_l])
                 o_parts.append(self.rel_feats[opt_rid_l])
@@ -772,7 +851,7 @@ class MacroNet(nn.Module):
             vl_st = self.val_head(g_st_o.float()).squeeze(-1)
             return logits, vl_opt, vl_st
 
-        g_in = batch["glob"]
+        g_in = batch["glob"][:, :self.glob_dim]
         if state_only:
             g_in = g_in.clone()
             g_in[:, 13] = 0.0  # screen-invariant state value V_macro(state)
@@ -805,11 +884,16 @@ class MacroNet(nn.Module):
                 self.opt_kind_emb(batch["opt_kind"][:, :m_opt].long()),
                 self.card_emb(opt_cid_l),
                 self.upg_emb(batch["opt_upg"][:, :m_opt].long()),
+            ]
+            if self.opt_enc_feat:
+                o_en = batch["opt_enc_id"][:, :m_opt].long() if "opt_enc_id" in batch else opt_cid_l.new_zeros(opt_cid_l.shape)
+                o_parts.append(self.enc_emb(o_en))
+            o_parts.extend([
                 self.rel_emb(opt_rid_l),
                 self.pot_emb(batch["opt_pid"][:, :m_opt].long()),
                 self.event_emb(batch["opt_eid"][:, :m_opt].long()),
                 batch["opt_nums"][:, :m_opt],
-            ]
+            ])
             if self.static_feats:
                 o_parts.append(self.card_feats[opt_cid_l])
                 o_parts.append(self.rel_feats[opt_rid_l])
@@ -853,7 +937,7 @@ def pad_batch_np(b_np: dict[str, np.ndarray], target_b: int) -> dict[str, np.nda
 
 
 def snap_k_pack(max_ent: int) -> int:
-    return 95 if max_ent <= 95 else 119
+    return 95 if max_ent <= 95 else (127 if max_ent <= 127 else 167)
 
 
 def snap_max_opt(max_opt: int) -> int:
@@ -933,11 +1017,11 @@ class StaticMacroRunner:
         self._state_fns: dict[tuple, Any] = {}
         self._gpool = torch.cuda.graph_pool_handle() if self.enabled else None
 
-    def train_both(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119, max_opt: int = MAX_OPTIONS):
+    def train_both(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 167, max_opt: int = MAX_OPTIONS):
         # Runs only 4 mbs/upd (8% of minibatches); keeping it eager saves ~65s Inductor compile & ~4 GB VRAM!
         return self.net(bt, policy=True, both=True, trim=trim, k_pack=snap_k_pack(max_ent), max_opt=snap_max_opt(max_opt))
 
-    def train_pol(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119, max_opt: int = MAX_OPTIONS):
+    def train_pol(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 167, max_opt: int = MAX_OPTIONS):
         kp = snap_k_pack(max_ent)
         mo = snap_max_opt(max_opt)
         if not self.enabled or bt["glob"].shape[0] != self.train_b:
@@ -950,15 +1034,15 @@ class StaticMacroRunner:
             self._train_pol_fns[key] = fn
         return fn(bt)
 
-    def eval_policy_gpu(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119, max_opt: int = MAX_OPTIONS):
+    def eval_policy_gpu(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 167, max_opt: int = MAX_OPTIONS):
         n = bt["glob"].shape[0]
         if not self.enabled or n != self.pol_b:
             return self.net(bt, policy=True, trim=trim, k_pack=snap_k_pack(max_ent), max_opt=snap_max_opt(max_opt))
-        # Single static bucket for frozen ref_net forward-only pass
-        key = (n, 119, MAX_OPTIONS)
+        # Single static bucket for frozen ref_net forward-only pass (zero entity truncation!)
+        key = (n, 167, MAX_OPTIONS)
         fn = self._pol_fns.get(key)
         if fn is None:
-            fn = torch.compile(lambda b: self.net(b, policy=True, trim=None, k_pack=119, max_opt=MAX_OPTIONS), dynamic=False)
+            fn = torch.compile(lambda b: self.net(b, policy=True, trim=None, k_pack=167, max_opt=MAX_OPTIONS), dynamic=False)
             self._pol_fns[key] = fn
         return fn(bt)
 
@@ -1052,16 +1136,19 @@ def load_macro(path: str, dev=DEV, force_map_ctx: bool = False) -> MacroNet:
     ck = torch.load(path, map_location="cpu", weights_only=False)
     a = ck.get("args", {})
     use_ctx = bool(a.get("map_ctx", False)) or bool(force_map_ctx)
+    sd = ck["net"]
+    g_dim = int(a.get("glob_dim", sd["glob_enc.0.weight"].shape[1] - 24))
+    has_oe = bool(a.get("opt_enc_feat", False))
     net = MacroNet(
         d=int(a.get("d", 128)), e=int(a.get("e", 32)), layers=int(a.get("layers", 4)),
         nhead=int(a.get("nhead", 4)), ffn_mult=int(a.get("ffn_mult", 2)),
         static_feats=bool(a.get("static_feats", False)),
-        map_ctx=use_ctx,
+        map_ctx=use_ctx, glob_dim=g_dim, opt_enc_feat=has_oe,
     )
     if force_map_ctx and not bool(a.get("map_ctx", False)):
-        miss, unexp = net.load_state_dict(ck["net"], strict=False)
+        miss, unexp = net.load_state_dict(sd, strict=False)
         bad = [k for k in miss if not k.startswith(("map_enc.ctx_gate.", "map_enc.ctx_proj."))]
         assert not bad and not unexp, f"unexpected keys: miss={bad}, unexp={unexp}"
     else:
-        net.load_state_dict(ck["net"], strict=True)
+        net.load_state_dict(sd, strict=True)
     return net.to(dev).eval()

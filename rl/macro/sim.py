@@ -385,6 +385,7 @@ class RunOption:
     payload: Any = None
     card_id: int = 0
     upgrade: int = 0
+    enchant_id: int = 0
     relic_id: int = 0
     potion_id: int = 0
     event_id: int = 0
@@ -520,6 +521,43 @@ class MacroRunEnv:
         self._start_act(0)
         return self
 
+    def reset_from_snapshot(self, snap: dict, seed: int | None = None) -> MacroRunEnv:
+        """Reset env to a saved Act-start snapshot (Reverse-Act Backplay), then roll a fresh Act map/encounters/bosses."""
+        ch = snap["character"]
+        self.reset(character=ch, seed=seed)
+        self.max_hp = max(1, int(snap["max_hp"]))
+        self.hp = max(1, min(self.max_hp, int(snap["hp"])))
+        act = int(snap["act"])
+        if act in (1, 2) and snap.get("pre_act_heal", True):
+            # Exact A2 WearyTraveler act-transition heal (matches sim.py _drain_queue_or_map & raw replays)
+            self.hp = min(self.max_hp, self.hp + int((self.max_hp - self.hp) * HEAL_ANCIENT))
+        self.gold = max(0, int(snap.get("gold", 0)))
+        self.max_energy = max(1, int(snap.get("max_energy", 3)))
+        self.base_orb_slots = max(0, int(snap.get("base_orb_slots", 0)))
+        self.max_potion_slots = max(1, int(snap.get("max_potion_slots", 2)))
+        self.removals = max(0, int(snap.get("removals", 0)))
+        self.darv_seen = bool(snap.get("darv_seen", False))
+        self.deck = [
+            DeckCard(
+                c["cid"],
+                int(c.get("upgrade", 0)),
+                c.get("enchant"),
+                int(c.get("enchant_amt", 0)),
+                int(c.get("growth", 0)),
+            )
+            for c in snap.get("deck", [])
+            if c.get("cid") in CARD_ID
+        ]
+        self.relics = [r for r in snap.get("relics", []) if r in RELIC_ID]
+        for r in self.relics:
+            self.grab_bag.remove(r)
+        self.relic_props = {k: int(v) for k, v in snap.get("relic_props", {}).items()}
+        self.potions = [p for p in snap.get("potions", []) if p in POTION_ID][:self.max_potion_slots]
+        self.visited_events = set(snap.get("visited_events", []))
+        self.floor = max(0, int(snap.get("floor", 17 if act == 1 else 33)))
+        self._start_act(act)
+        return self
+
     def clone_light(self, rng_seed: int) -> MacroRunEnv:
         """Fast (~20x vs deepcopy) zero-leak shallow clone for deterministic lookahead.
 
@@ -560,6 +598,7 @@ class MacroRunEnv:
 
     def _start_act(self, act: int):
         self.act = act
+        self.floor += 1  # Ancient room floor (1 / 18 / 34, matching real STS2 total_floor!)
         self.act_name = self.act_order[act]
         use_spoils = (self.spoils_act == act and any(c.cid == "SPOILS_MAP" for c in self.deck))
         self.map = gen_act_map(self.rng, self.act_name, spoils=use_spoils)
@@ -865,6 +904,7 @@ class MacroRunEnv:
         if self.done:
             return
         if self.row == self.map["rows"] - 1:
+            self.floor += 1  # Boss room floor (17 / 33 / 48 / 49, matching real STS2 total_floor!)
             self._enter_combat("boss", self.bosses[self.boss_phase])
             return
         nr = self.row + 1
@@ -934,22 +974,32 @@ class MacroRunEnv:
                 en, ea = "SWIFT", 1
             elif "FRESNEL_LENS" in self.relics:
                 en, ea = "NIMBLE", 2
-            opts.append(RunOption("CARD", payload=(cid, up, en, ea), card_id=CARD_ID[cid] + 1, upgrade=up))
+            opts.append(RunOption(
+                "CARD", payload=(cid, up, en, ea), card_id=CARD_ID[cid] + 1, upgrade=up,
+                enchant_id=(ENCH_ID[en] + 1 if en in ENCH_ID else 0),
+            ))
         if "DRIFTWOOD" in self.relics and not self._card_reward_rerolled:
             opts.append(RunOption("REROLL", payload=source))
         if "PAELS_WING" in self.relics:
             opts.append(RunOption("SACRIFICE", payload=source))
         self.options = opts[:MAX_OPTIONS]
 
-    def _open_deck_pick(self, mode: str, cost: int = 0, return_screen: str = "queue"):
-        """Selectable card-choice screen over deck (remove / upgrade / transform / transform_upgrade / duplicate / to_maul)."""
+    def _open_deck_pick(self, mode: str, cost: int = 0, return_screen: str = "queue", enchant_spec: tuple[str, int, str | None] | None = None):
+        """Selectable card-choice screen over deck (remove / upgrade / transform / transform_upgrade / duplicate / to_maul / enchant)."""
         cands: list[tuple[int, DeckCard]] = []
         seen_key: set[tuple] = set()
+        en_id = (ENCH_ID[enchant_spec[0]] + 1 if (enchant_spec and enchant_spec[0] in ENCH_ID) else 0)
+        en_ct = enchant_spec[2] if enchant_spec else None
         for idx, c in enumerate(self.deck):
             if mode in ("remove", "transform", "transform_upgrade", "to_maul") and not self._is_removable(c):
                 continue
             if mode == "upgrade" and not self._is_upgradable(c):
                 continue
+            if mode == "enchant":
+                if c.enchant is not None or c.cid in REMOVABLE_CURSES or c.cid in ETERNAL_CARDS:
+                    continue
+                if en_ct and CARD_META.get(c.cid, {}).get("type") != en_ct:
+                    continue
             key = (c.cid, c.upgrade, c.enchant, c.growth)
             if key in seen_key:
                 continue
@@ -967,8 +1017,8 @@ class MacroRunEnv:
             return
         self.screen = "DECK_PICK"
         self.stage = "decision"
-        # Prioritize non-basic cards for upgrade, and removable curses/basics for remove/transform
-        if mode == "upgrade":
+        # Prioritize non-basic cards for upgrade/enchant, and removable curses/basics for remove/transform
+        if mode in ("upgrade", "enchant", "duplicate"):
             cands.sort(key=lambda ic: (1 if ic[1].cid.startswith(("STRIKE_", "DEFEND_")) else 0))
         else:
             cands.sort(key=lambda ic: (0 if ic[1].cid in REMOVABLE_CURSES else (1 if ic[1].cid.startswith(("STRIKE_", "DEFEND_")) else 2)))
@@ -977,15 +1027,16 @@ class MacroRunEnv:
         mode_nums = (
             cost / 300.0,
             1.0 if mode == "remove" else 0.0,
-            1.0 if mode == "upgrade" else 0.0,
+            1.0 if mode == "upgrade" else (0.5 if mode == "enchant" else 0.0),
             1.0 if mode in ("transform", "transform_upgrade") else 0.0,
             1.0 if mode == "duplicate" else 0.0,
-            1.0 if mode == "to_maul" else 0.0,
+            1.0 if mode == "to_maul" else (float(en_id) / 32.0 if mode == "enchant" else 0.0),
         )
         for idx, c in cands[:MAX_OPTIONS - len(opts)]:
+            c_en = ENCH_ID[c.enchant] + 1 if (c.enchant and c.enchant in ENCH_ID) else en_id
             opts.append(RunOption(
-                opt_kind, payload=(mode, idx, cost, return_screen),
-                card_id=CARD_ID[c.cid] + 1, upgrade=c.upgrade, price=cost,
+                opt_kind, payload=(mode, idx, cost, return_screen, enchant_spec),
+                card_id=CARD_ID[c.cid] + 1, upgrade=c.upgrade, enchant_id=c_en, price=cost,
                 nums=mode_nums,
             ))
         self.options = opts
@@ -1135,7 +1186,7 @@ class MacroRunEnv:
             pr = max(1, int(round(base_pr * mult)))
             if pr > self.gold:
                 continue
-            if kind == "POTION" and ("SOZU" in self.relics or len(self.potions) >= self.max_potion_slots):
+            if kind == "POTION" and "SOZU" in self.relics:
                 continue
             if kind == "CARD":
                 up = 1 if (CARD_META.get(eid, {}).get("max_upgrade", 0) > 0 and self._egg_upgrade(eid)) else 0
@@ -1247,38 +1298,96 @@ class MacroRunEnv:
         if not valid_raw:
             self._drain_queue_or_map()
             return
-        for o in valid_raw[:MAX_OPTIONS]:
+        for oi, o in enumerate(valid_raw[:MAX_OPTIONS]):
             efs = o.get("effects") or []
-            g_d, hp_d, mhp_d, has_rel, has_card, has_fight = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
-            cid_tok, rid_tok = 0, 0
-            for ef in efs:
-                if "gold" in ef:
-                    v = ef["gold"]
-                    g_d += (v[0] + v[1]) * 0.5 if isinstance(v, list) else float(v)
-                if "hp" in ef:
-                    v = ef["hp"]
-                    hp_d += (v[0] + v[1]) * 0.5 if isinstance(v, list) else float(v)
-                if "hp_frac" in ef:
-                    hp_d += float(ef["hp_frac"]) * self.max_hp
-                if "max_hp" in ef:
-                    mhp_d += float(ef["max_hp"])
-                if "relic" in ef:
-                    has_rel = 1.0
-                    if isinstance(ef["relic"], str) and ef["relic"] in RELIC_ID and not rid_tok:
-                        rid_tok = RELIC_ID[ef["relic"]] + 1
-                if "relic_random" in ef or "relic_one_of" in ef:
-                    has_rel = 1.0
-                if "card_add" in ef:
-                    has_card = 1.0
-                    if isinstance(ef["card_add"], str) and ef["card_add"] in CARD_ID and not cid_tok:
-                        cid_tok = CARD_ID[ef["card_add"]] + 1
-                if "card_add_random" in ef or "card_add_one_of" in ef or "card_upgrade" in ef or "card_upgrade_random" in ef or "card_enchant" in ef:
-                    has_card = 1.0
-                if "fight" in ef:
-                    has_fight = 1.0
+            opt_key = o.get("key", "")
+            g_d, hp_d, mhp_d, rel_sig, card_sig, risk_sig = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            cid_tok, rid_tok, pid_tok, enc_tok = 0, 0, 0, 0
+
+            def _walk(eff_list, w: float = 1.0):
+                nonlocal g_d, hp_d, mhp_d, rel_sig, card_sig, risk_sig, cid_tok, rid_tok, pid_tok, enc_tok
+                for ef in (eff_list or []):
+                    if not isinstance(ef, dict):
+                        continue
+                    if "gold" in ef:
+                        v = ef["gold"]
+                        g_d += w * ((v[0] + v[1]) * 0.5 if isinstance(v, list) else float(v))
+                    if "gold_set" in ef:
+                        g_d += w * (float(ef["gold_set"]) - float(self.gold))
+                    if "hp" in ef:
+                        v = ef["hp"]
+                        hp_d += w * ((v[0] + v[1]) * 0.5 if isinstance(v, list) else float(v))
+                    if "hp_frac" in ef:
+                        hp_d += w * float(ef["hp_frac"]) * self.max_hp
+                    if "max_hp" in ef:
+                        mhp_d += w * float(ef["max_hp"])
+                    if "max_hp_set" in ef:
+                        mhp_d += w * (float(ef["max_hp_set"]) - float(self.max_hp))
+                    if "relic" in ef:
+                        rel_sig += w * 1.0
+                        if isinstance(ef["relic"], str) and ef["relic"] in RELIC_ID and not rid_tok:
+                            rid_tok = RELIC_ID[ef["relic"]] + 1
+                    if "relic_random" in ef or "relic_one_of" in ef:
+                        rel_sig += w * 1.0
+                    if "relic_remove" in ef:
+                        rel_sig -= w * 1.0
+                    if "potion" in ef:
+                        rel_sig += w * 0.5
+                        sp = ef["potion"]
+                        p_nm = sp if isinstance(sp, str) else (sp.get("id") if isinstance(sp, dict) else None)
+                        if isinstance(p_nm, str) and p_nm in POTION_ID and not pid_tok:
+                            pid_tok = POTION_ID[p_nm] + 1
+                    if "potion_random" in ef:
+                        rel_sig += w * 0.5
+                    if "potion_remove" in ef:
+                        rel_sig -= w * 0.5
+                    if "card_add" in ef:
+                        sp = ef["card_add"]
+                        c_nm = sp if isinstance(sp, str) else (sp.get("id", "") if isinstance(sp, dict) else "")
+                        is_curse = c_nm in REMOVABLE_CURSES or CARD_META.get(c_nm, {}).get("type") == "Curse"
+                        card_sig += w * (-1.2 if is_curse else 1.0)
+                        if c_nm in CARD_ID and not cid_tok:
+                            cid_tok = CARD_ID[c_nm] + 1
+                    if "card_add_random" in ef or "card_add_one_of" in ef:
+                        card_sig += w * 1.0
+                    if "card_upgrade" in ef or "card_upgrade_random" in ef:
+                        card_sig += w * 0.6
+                    if "card_downgrade_random" in ef:
+                        card_sig -= w * 0.8
+                    if "card_remove" in ef:
+                        card_sig -= w * 0.6
+                    if "card_transform" in ef:
+                        card_sig -= w * 0.3
+                    if "card_duplicate_all" in ef:
+                        card_sig += w * 1.5
+                    if "card_enchant" in ef:
+                        card_sig += w * 0.8
+                        sp = ef["card_enchant"]
+                        if isinstance(sp, dict):
+                            en_nm = str(sp.get("id", "")).upper()
+                            if en_nm in ENCH_ID and not enc_tok:
+                                enc_tok = ENCH_ID[en_nm] + 1
+                    if "fight" in ef:
+                        risk_sig += w * 1.0
+                    if "chance" in ef:
+                        p = float(ef["chance"])
+                        _walk(ef.get("then"), w * p)
+                        _walk(ef.get("else"), w * (1.0 - p))
+                    if "choice" in ef and isinstance(ef["choice"], list):
+                        n_c = max(1, len(ef["choice"]))
+                        for sub_e in ef["choice"]:
+                            _walk(sub_e if isinstance(sub_e, list) else [sub_e], w / n_c)
+
+            _walk(efs, 1.0)
+            if ev_id == "Trial" and opt_key == "DOUBLE_DOWN":
+                hp_d = -1000.0
+                risk_sig = 2.0
+            # Include normalized option index in nums[5] to guarantee zero bit-identical option collisions!
+            slot_sig = risk_sig + 0.08 * float(oi + 1)
             self.options.append(RunOption(
-                "EVENT", payload=(ev_id, o.get("key", ""), efs), card_id=cid_tok, relic_id=rid_tok, event_id=eid,
-                nums=(g_d / 100.0, hp_d / 40.0, mhp_d / 15.0, has_rel, has_card, has_fight),
+                "EVENT", payload=(ev_id, opt_key, efs),
+                card_id=cid_tok, relic_id=rid_tok, potion_id=pid_tok, enchant_id=enc_tok, event_id=eid,
+                nums=(g_d / 100.0, hp_d / 40.0, mhp_d / 15.0, rel_sig, card_sig, slot_sig),
             ))
 
     def _open_event(self):
@@ -1338,7 +1447,8 @@ class MacroRunEnv:
             self.screen = "EVENT"
             self.stage = "decision"
             self.options = [
-                RunOption("EVENT", payload=("ColorfulPhilosophers", ch, [{"colorful_pool": ch}]), event_id=eid, nums=(0, 0, 0, 0, 1.0, 0))
+                RunOption("EVENT", payload=("ColorfulPhilosophers", ch, [{"colorful_pool": ch}]), event_id=eid,
+                          nums=(0, 0, 0, 0, 1.0, (CHARACTERS.index(ch) + 1) * 0.15))
                 for ch in picks
             ]
             return
@@ -1348,20 +1458,20 @@ class MacroRunEnv:
             self.screen = "EVENT"
             self.stage = "decision"
             self.options = [
-                RunOption("EVENT", payload=("WuppyInTrouble", "HELP", [{"card_add": "INJURY"}, {"wuppy_gain": 60}]), card_id=CARD_ID["INJURY"] + 1, relic_id=RELIC_ID["WUPPY"] + 1, event_id=eid, nums=(0, 0, 0, 1.0, 1.0, 0)),
-                RunOption("EVENT", payload=("WuppyInTrouble", "CAUTIOUS", [{"hp": -dmg}, {"wuppy_gain": 30}]), relic_id=RELIC_ID["WUPPY"] + 1, event_id=eid, nums=(0, -dmg / 40.0, 0, 1.0, 0, 0)),
-                RunOption("EVENT", payload=("WuppyInTrouble", "IGNORE", [{"potion_random": 1}]), event_id=eid, nums=(0, 0, 0, 0, 0, 0)),
+                RunOption("EVENT", payload=("WuppyInTrouble", "HELP", [{"card_add": "INJURY"}, {"wuppy_gain": 60}]), card_id=CARD_ID["INJURY"] + 1, relic_id=RELIC_ID["WUPPY"] + 1, event_id=eid, nums=(0, 0, 0, 1.0, -1.2, 0.08)),
+                RunOption("EVENT", payload=("WuppyInTrouble", "CAUTIOUS", [{"hp": -dmg}, {"wuppy_gain": 30}]), relic_id=RELIC_ID["WUPPY"] + 1, event_id=eid, nums=(0, -dmg / 40.0, 0, 1.0, 0, 0.16)),
+                RunOption("EVENT", payload=("WuppyInTrouble", "IGNORE", [{"potion_random": 1}]), event_id=eid, nums=(0, 0, 0, 0.5, 0, 0.24)),
             ]
             return
 
         if ev_id == "WarHistorianRepy":
             keys = sum(1 for c in self.deck if c.cid == "LANTERN_KEY")
             opts = [
-                RunOption("EVENT", payload=("WarHistorianRepy", "UNLOCK_CAGE", [{"remove_cid": "LANTERN_KEY"}, {"relic": "HISTORY_COURSE"}]), relic_id=RELIC_ID.get("HISTORY_COURSE", 0) + 1, event_id=eid, nums=(0, 0, 0, 1.0, 0, 0)),
-                RunOption("EVENT", payload=("WarHistorianRepy", "UNLOCK_CHEST", [{"remove_cid": "LANTERN_KEY"}, {"relic_random": 2}, {"potion_random": 2}]), event_id=eid, nums=(0, 0, 0, 1.0, 0, 0)),
+                RunOption("EVENT", payload=("WarHistorianRepy", "UNLOCK_CAGE", [{"remove_cid": "LANTERN_KEY"}, {"relic": "HISTORY_COURSE"}]), relic_id=RELIC_ID.get("HISTORY_COURSE", 0) + 1, event_id=eid, nums=(0, 0, 0, 1.0, -0.6, 0.08)),
+                RunOption("EVENT", payload=("WarHistorianRepy", "UNLOCK_CHEST", [{"remove_cid": "LANTERN_KEY"}, {"relic_random": 2}, {"potion_random": 2}]), event_id=eid, nums=(0, 0, 0, 2.5, -0.6, 0.16)),
             ]
             if keys >= 2:
-                opts.append(RunOption("EVENT", payload=("WarHistorianRepy", "BOTH", [{"remove_cid": "LANTERN_KEY"}, {"remove_cid": "LANTERN_KEY"}, {"relic": "HISTORY_COURSE"}, {"relic_random": 2}, {"potion_random": 2}]), event_id=eid, nums=(0, 0, 0, 1.0, 0, 0)))
+                opts.append(RunOption("EVENT", payload=("WarHistorianRepy", "BOTH", [{"remove_cid": "LANTERN_KEY"}, {"remove_cid": "LANTERN_KEY"}, {"relic": "HISTORY_COURSE"}, {"relic_random": 2}, {"potion_random": 2}]), event_id=eid, nums=(0, 0, 0, 3.5, -1.2, 0.24)))
             self.screen = "EVENT"
             self.stage = "decision"
             self.options = opts
@@ -1390,7 +1500,17 @@ class MacroRunEnv:
                 pool = [(d, w) for d, w in pool if d != self._conveyor_last] or pool
                 names, weights = zip(*pool)
                 dish = self.rng.choices(names, weights)[0]
-            opts.append(RunOption("EVENT", payload=("EndlessConveyor", "GRAB", [{"conveyor_dish": dish}]), event_id=eid, price=40, nums=(-0.4, 0, 0, 0, 0, 0)))
+            dish_nums = {
+                "CAVIAR": (-0.4, 0.0, 4.0 / 15.0, 0.0, 0.0, 0.16),
+                "CLAM_ROLL": (-0.4, 10.0 / 40.0, 0.0, 0.0, 0.0, 0.24),
+                "SPICY_SNAPPY": (-0.4, 0.0, 0.0, 0.0, 0.6, 0.32),
+                "JELLY_LIVER": (-0.4, 0.0, 0.0, 0.0, -0.3, 0.40),
+                "FRIED_EEL": (-0.4, 0.0, 0.0, 0.0, 1.0, 0.48),
+                "SUSPICIOUS_CONDIMENT": (-0.4, 0.0, 0.0, 0.5, 0.0, 0.56),
+                "GOLDEN_FYSH": (-0.4, 0.0, 0.0, 1.0, 0.0, 0.64),
+                "SEAPUNK_SALAD": (-0.4, 0.0, 0.0, 0.0, -1.2, 0.72),
+            }.get(dish, (-0.4, 0.0, 0.0, 0.0, 0.0, 0.80))
+            opts.append(RunOption("EVENT", payload=("EndlessConveyor", "GRAB", [{"conveyor_dish": dish}]), event_id=eid, price=40, nums=dish_nums))
         self.options = opts
 
     def _open_fake_merchant(self):
@@ -1652,23 +1772,21 @@ class MacroRunEnv:
                 spec = ef["card_remove"]
                 n_rm = int(spec) if isinstance(spec, int) else int(spec.get("n", 1)) if isinstance(spec, dict) else 1
                 match = spec.get("match") if isinstance(spec, dict) else None
-                for _ in range(n_rm):
-                    if match == "STRIKE":
-                        idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith("STRIKE_")), -1)
-                    elif match == "DEFEND":
-                        idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith("DEFEND_")), -1)
-                    elif match:
-                        idx = next((i for i, c in enumerate(self.deck) if c.cid == match), -1)
-                    else:
-                        idx = next((i for i, c in enumerate(self.deck) if c.cid in REMOVABLE_CURSES), -1)
-                        if idx < 0:
-                            idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith(("STRIKE_", "DEFEND_"))), -1)
-                        if idx < 0:
-                            idx = next((i for i, c in enumerate(self.deck) if self._is_removable(c)), -1)
-                    if idx >= 0:
-                        self.deck.pop(idx)
-            if "card_upgrade_random" in ef or "card_upgrade" in ef:
-                spec = ef.get("card_upgrade_random", ef.get("card_upgrade"))
+                if match is None:
+                    for _ in range(n_rm):
+                        self.post_combat_queue.append(("DECK_PICK", ("remove", 0)))
+                else:
+                    for _ in range(n_rm):
+                        if match == "STRIKE":
+                            idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith("STRIKE_")), -1)
+                        elif match == "DEFEND":
+                            idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith("DEFEND_")), -1)
+                        else:
+                            idx = next((i for i, c in enumerate(self.deck) if c.cid == match), -1)
+                        if idx >= 0:
+                            self.deck.pop(idx)
+            if "card_upgrade_random" in ef:
+                spec = ef["card_upgrade_random"]
                 if spec == "all" or (isinstance(spec, dict) and spec.get("all")):
                     for c in self.deck:
                         if self._is_upgradable(c):
@@ -1676,6 +1794,16 @@ class MacroRunEnv:
                 else:
                     n_u = int(spec) if isinstance(spec, int) else int(spec.get("n", 1)) if isinstance(spec, dict) else 1
                     self._upgrade_random_cards(n_u)
+            if "card_upgrade" in ef:
+                spec = ef["card_upgrade"]
+                if spec == "all" or (isinstance(spec, dict) and spec.get("all")):
+                    for c in self.deck:
+                        if self._is_upgradable(c):
+                            c.upgrade += 1
+                else:
+                    n_u = int(spec) if isinstance(spec, int) else int(spec.get("n", 1)) if isinstance(spec, dict) else 1
+                    for _ in range(n_u):
+                        self.post_combat_queue.append(("DECK_PICK", ("upgrade", 0)))
             if "card_downgrade_random" in ef:
                 spec = ef["card_downgrade_random"]
                 n_d = int(spec) if isinstance(spec, int) else int(spec.get("n", 1)) if isinstance(spec, dict) else 1
@@ -1687,12 +1815,16 @@ class MacroRunEnv:
                 spec = ef["card_transform"]
                 n_t = int(spec) if isinstance(spec, int) else int(spec.get("n", 1)) if isinstance(spec, dict) else 1
                 to_cid = spec.get("to") if isinstance(spec, dict) else None
-                for _ in range(n_t):
-                    idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith(("STRIKE_", "DEFEND_")) and self._is_removable(c)), -1)
-                    if idx < 0:
-                        idx = next((i for i, c in enumerate(self.deck) if self._is_removable(c)), -1)
-                    if idx >= 0:
-                        self._transform_card_at(idx, fixed_cid=to_cid)
+                if to_cid is None:
+                    for _ in range(n_t):
+                        self.post_combat_queue.append(("DECK_PICK", ("transform", 0)))
+                else:
+                    for _ in range(n_t):
+                        idx = next((i for i, c in enumerate(self.deck) if c.cid.startswith(("STRIKE_", "DEFEND_")) and self._is_removable(c)), -1)
+                        if idx < 0:
+                            idx = next((i for i, c in enumerate(self.deck) if self._is_removable(c)), -1)
+                        if idx >= 0:
+                            self._transform_card_at(idx, fixed_cid=to_cid)
             if "card_enchant" in ef:
                 spec = ef["card_enchant"]
                 if isinstance(spec, dict):
@@ -1700,7 +1832,8 @@ class MacroRunEnv:
                     amt = int(spec.get("amount", 1))
                     n_e = int(spec.get("n", 1))
                     ct = spec.get("type")
-                    self._enchant_random_cards(n_e, en, amt, card_type=ct)
+                    for _ in range(n_e):
+                        self.post_combat_queue.append(("DECK_PICK", ("enchant", 0, (en, amt, ct))))
             if "card_duplicate_all" in ef:
                 for c in list(self.deck):
                     self.deck.append(DeckCard(c.cid, c.upgrade, c.enchant, c.enchant_amt, c.growth))
@@ -1713,11 +1846,11 @@ class MacroRunEnv:
             self._die()
         return False
 
-    def _open_potion_swap(self, pid: str):
+    def _open_potion_swap(self, pid: str, return_screen: str = "queue"):
         self.screen = "POTION_SWAP"
         self.stage = "decision"
-        self.options = [RunOption("SKIP", payload=pid, potion_id=POTION_ID[pid] + 1)] + [
-            RunOption("POTION", payload=(k, pid), potion_id=POTION_ID[cur] + 1, nums=(k / 4.0, 0, 0, 0, 0, 0))
+        self.options = [RunOption("SKIP", payload=(pid, return_screen), potion_id=POTION_ID[pid] + 1)] + [
+            RunOption("POTION", payload=(k, pid, return_screen), potion_id=POTION_ID[cur] + 1, nums=(k / 4.0, 0, 0, 0, 0, 0))
             for k, cur in enumerate(self.potions)
         ]
 
@@ -1733,8 +1866,11 @@ class MacroRunEnv:
                 self._open_potion_swap(arg)
                 return
             if kind == "DECK_PICK":
-                mode, cost = arg
-                self._open_deck_pick(mode, cost=cost, return_screen="queue")
+                if len(arg) >= 3:
+                    mode, cost, en_spec = arg[0], arg[1], arg[2]
+                else:
+                    mode, cost, en_spec = arg[0], arg[1], None
+                self._open_deck_pick(mode, cost=cost, return_screen="queue", enchant_spec=en_spec)
                 return
         if self._after_boss_advance:
             self._after_boss_advance = False
@@ -2035,12 +2171,7 @@ class MacroRunEnv:
                 self.stage = "done"
                 return
             if self.act == 2 and self.boss_phase == 0:
-                # A10 Double Boss: Boss #1 pays FULL boss rewards (75g + potion roll + 3-Rare card reward) before Boss #2!
-                self._gain_gold(75)
-                if "AMETHYST_AUBERGINE" in self.relics:
-                    self._gain_gold(15)
-                self._roll_potion_reward("boss")
-                self.post_combat_queue.append(("CARD_REWARD", "boss"))
+                # Real STS2 A10 Double Boss (verified 143/143 human replays): no gold/potion/card reward between Boss #1 and Boss #2.
                 self.boss_phase = 1
                 self._drain_queue_or_map()
                 return
@@ -2301,13 +2432,21 @@ class MacroRunEnv:
                 elif kind == "RELIC":
                     self._add_relic(eid)
                 elif kind == "POTION":
-                    self.potions.append(eid)
+                    if len(self.potions) < self.max_potion_slots:
+                        self.potions.append(eid)
+                    else:
+                        self._open_potion_swap(eid, return_screen="shop")
+                        return self
                 if self.stage == "decision" and not self.post_combat_queue:
                     self._refresh_shop_options()
                 elif self.stage == "decision":
                     self._drain_queue_or_map()
         elif scr == "DECK_PICK":
-            mode, idx, cost, ret = opt.payload
+            if len(opt.payload) >= 5:
+                mode, idx, cost, ret, en_spec = opt.payload
+            else:
+                mode, idx, cost, ret = opt.payload
+                en_spec = None
             if idx >= 0 and idx < len(self.deck):
                 if cost > 0:
                     self.gold = max(0, self.gold - cost)
@@ -2320,6 +2459,11 @@ class MacroRunEnv:
                         self._shop_removed = True
                 elif mode == "upgrade":
                     self.deck[idx].upgrade += 1
+                elif mode == "enchant" and en_spec is not None:
+                    en_nm, en_amt, _ = en_spec
+                    if en_nm in ENCH_ID:
+                        self.deck[idx].enchant = en_nm
+                        self.deck[idx].enchant_amt = en_amt
                 elif mode == "transform":
                     self._transform_card_at(idx, upgrade=False)
                 elif mode == "transform_upgrade":
@@ -2342,10 +2486,19 @@ class MacroRunEnv:
             if not opened_sub and self.stage == "decision":
                 self._drain_queue_or_map()
         elif scr == "POTION_SWAP":
+            ret = "queue"
             if opt.kind == "POTION":
-                slot, pid = opt.payload
+                if len(opt.payload) >= 3:
+                    slot, pid, ret = opt.payload
+                else:
+                    slot, pid = opt.payload
                 self.potions[slot] = pid
-            self._drain_queue_or_map()
+            elif isinstance(opt.payload, tuple) and len(opt.payload) >= 2:
+                ret = opt.payload[1]
+            if ret == "shop":
+                self._refresh_shop_options()
+            else:
+                self._drain_queue_or_map()
         return self
 
 
