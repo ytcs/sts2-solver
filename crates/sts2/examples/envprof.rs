@@ -1,0 +1,71 @@
+use std::time::Instant;
+use sts2::env::*;
+use sts2::engine::ACTION_SPACE;
+
+fn hash(o: &[f32]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for (i, x) in o.iter().enumerate() {
+        if x.to_bits() != 0 {
+            h = (h ^ x.to_bits() as u64 ^ (i as u64) << 32).wrapping_mul(0x100000001b3);
+        }
+    }
+    h ^ (h >> 29)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let verify = std::env::var("STS2_LOOK_VERIFY").is_ok_and(|v| v == "1");
+    sts2::engine::LOOK_VERIFY.store(verify, std::sync::atomic::Ordering::Relaxed);
+    let path = args.get(1).expect("scenario json (a list of scenarios)");
+    let arg = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+    let (n, steps, n_scen) = (arg(2, 1024), arg(3, 200), arg(4, 4000));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut scen = vec![];
+    for sj in v.as_array().unwrap() {
+        let Ok((sc, ex)) = sts2::diff::convert::scenario_ex(sj) else { continue };
+        if sc.validate().is_ok() {
+            scen.push((sc, ex));
+        }
+        if scen.len() == n_scen {
+            break;
+        }
+    }
+    let cfg = RewardConfig { win: 1.0, loss: -1.0, hp_bonus: 0.5, turn_cap: 30 };
+    let mut env = BatchEnv::try_new(n, Box::new(PoolScenario::with_extras(scen)), cfg, 600, 1000).unwrap();
+    let osz = OBS;
+    let (mut obs, mut mask) = (vec![0f32; n * osz], vec![0u8; n * ACTION_SPACE]);
+    let (mut rew, mut done, mut oc, mut ill) = (vec![0f32; n], vec![0u8; n], vec![0i8; n], vec![0u8; n]);
+    env.observe_all(&mut obs, &mut mask).unwrap();
+    let mut acts = vec![0i32; n];
+    let mut h = 0xcbf29ce484222325u64;
+    let mix = |h: &mut u64, x: u64| *h = (*h ^ x).wrapping_mul(0x100000001b3);
+    let (mut t_step, mut eps, mut wins) = (0.0, 0u64, 0u64);
+    for _ in 0..steps {
+        for i in 0..n {
+            let hr = hash(&obs[i * osz..(i + 1) * osz]);
+            let m = &mask[i * ACTION_SPACE..(i + 1) * ACTION_SPACE];
+            mix(&mut h, hr);
+            let legal: Vec<usize> = (0..ACTION_SPACE).filter(|&a| m[a] > 0).collect();
+            mix(&mut h, legal.len() as u64 ^ (legal.iter().fold(0u64, |s, &a| s.wrapping_mul(31).wrapping_add(a as u64)) << 8));
+            acts[i] = if legal.is_empty() { 0 } else { legal[((hr >> 17) % legal.len() as u64) as usize] as i32 };
+        }
+        let t = Instant::now();
+        env.step(&acts, StepOut { obs: &mut obs, mask: &mut mask, reward: &mut rew, done: &mut done, outcome: &mut oc, illegal: &mut ill }).unwrap();
+        t_step += t.elapsed().as_secs_f64();
+        for i in 0..n {
+            mix(&mut h, rew[i].to_bits() as u64 ^ (done[i] as u64) << 32 ^ ((oc[i] as u8) as u64) << 40 ^ (ill[i] as u64) << 48);
+            eps += done[i] as u64;
+            wins += (oc[i] == OUTCOME_WIN) as u64;
+        }
+    }
+    let total = (n * steps) as f64;
+    println!(
+        "{n} envs x {steps} steps, {} threads: step {t_step:.2}s = {:.0} steps/s ({:.2} us per env step x threads); episodes {eps}, wins {wins}; checksum {h:016x}",
+        rayon::current_num_threads(),
+        total / t_step,
+        t_step * rayon::current_num_threads() as f64 / total * 1e6
+    );
+    if verify {
+        println!("  verified {} look-ahead cache hits against fresh projections", sts2::engine::LOOK_VERIFIED.load(std::sync::atomic::Ordering::Relaxed));
+    }
+}

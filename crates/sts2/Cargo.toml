@@ -1,0 +1,10 @@
+[package]
+name = "sts2"
+description = "Slay the Spire 2 combat + macro simulator, batched RL env, search engine, and replay diff"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+rayon = "1"
+serde_json = "1"

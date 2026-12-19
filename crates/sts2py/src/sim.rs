@@ -3,11 +3,11 @@ use numpy::PyReadwriteArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use serde_json::{json, Value};
-use sts2sim::engine::{ActionBuf, ObsCard, ObsCostMods, ObsEnemy, ACTION_SPACE};
-use sts2sim::observe::OBS_SIZE;
-use sts2sim::state::*;
-use sts2sim::types::*;
-use sts2sim::{Action, Combat};
+use sts2::engine::{ActionBuf, ObsCard, ObsCostMods, ObsEnemy, ACTION_SPACE};
+use sts2::observe::OBS_SIZE;
+use sts2::state::*;
+use sts2::types::*;
+use sts2::{Action, Combat};
 
 #[pyclass]
 #[derive(Clone)]
@@ -35,7 +35,7 @@ fn visible(mut v: Value) -> Value {
 }
 
 fn power_ids(name: &str) -> Option<u16> {
-    sts2sim::ids::power::NAMES.iter().position(|n| *n == name).map(|i| i as u16)
+    sts2::ids::power::NAMES.iter().position(|n| *n == name).map(|i| i as u16)
 }
 
 fn obs_powers(v: &Value) -> Option<Vec<(u16, i32)>> {
@@ -53,14 +53,14 @@ fn obs_powers_display(v: &Value) -> Vec<(u16, i32)> {
 }
 
 fn card_ids(name: &str) -> Option<u16> {
-    sts2sim::ids::card::NAMES.iter().position(|n| *n == name).map(|i| i as u16)
+    sts2::ids::card::NAMES.iter().position(|n| *n == name).map(|i| i as u16)
 }
 
 fn obs_belt(v: &Value, notes: &mut Vec<String>) -> Option<Vec<(usize, u16)>> {
     let mut belt = vec![];
     for (i, p) in v.as_array()?.iter().enumerate() {
         let name = p.as_str().or_else(|| p["id"].as_str()).unwrap_or("");
-        match sts2sim::ids::potion::NAMES.iter().position(|n| *n == name) {
+        match sts2::ids::potion::NAMES.iter().position(|n| *n == name) {
             Some(id) => belt.push((p["slot"].as_u64().map_or(i, |s| s as usize), id as u16)),
             None => notes.push(format!("unknown potion {name}")),
         }
@@ -82,9 +82,9 @@ fn obs_cost_mods(c: &Value, known: bool) -> Option<ObsCostMods> {
 fn obs_card(c: &Value, with_cost: bool, known: bool) -> Option<ObsCard> {
     let id = card_ids(c["id"].as_str().unwrap_or(""))?;
     let e = &c["enchantment"];
-    let enchant = e.as_str().or_else(|| e["id"].as_str()).and_then(|n| sts2sim::ids::enchantment::NAMES.iter().position(|x| *x == n)).map_or(0, |i| i as u8 + 1);
+    let enchant = e.as_str().or_else(|| e["id"].as_str()).and_then(|n| sts2::ids::enchantment::NAMES.iter().position(|x| *x == n)).map_or(0, |i| i as u8 + 1);
     let a = &c["affliction"];
-    let affliction = a.as_str().or_else(|| a["id"].as_str()).and_then(|n| sts2sim::ids::affliction::NAMES.iter().position(|x| *x == n)).map_or(0, |i| i as u8 + 1);
+    let affliction = a.as_str().or_else(|| a["id"].as_str()).and_then(|n| sts2::ids::affliction::NAMES.iter().position(|x| *x == n)).map_or(0, |i| i as u8 + 1);
     Some(ObsCard {
         id,
         upgrade: c["upgrade"].as_u64().unwrap_or(0) as u8,
@@ -141,7 +141,7 @@ impl Sim {
         let d = self.cx.decision.as_ref()?;
         let g = self.cx.decision_view(d).get(display)? as usize;
         let c = d.cands.get(g)?;
-        Some(sts2sim::ids::card::NAMES[self.cx.cards[c as usize].id as usize])
+        Some(sts2::ids::card::NAMES[self.cx.cards[c as usize].id as usize])
     }
 
     fn enemy_cid(&self, i: usize) -> PyResult<Cid> {
@@ -166,10 +166,10 @@ impl Sim {
     #[new]
     fn new(scenario_json: &str, seed: u64) -> PyResult<Self> {
         let v: Value = serde_json::from_str(scenario_json).map_err(err)?;
-        let (sc, ex) = sts2diff::convert::scenario_ex(&v).map_err(PyValueError::new_err)?;
+        let (sc, ex) = sts2::diff::convert::scenario_ex(&v).map_err(PyValueError::new_err)?;
         sc.validate().map_err(|e| PyValueError::new_err(format!("scenario uses unported content: {e:?}")))?;
         let mut cx = Combat::try_new_with(&sc, &ex).map_err(err)?;
-        cx.reset_validated(&sc, &ex, seed, sts2sim::state::RngSet::from_run_seed_fast(seed)).map_err(err)?;
+        cx.reset_validated(&sc, &ex, seed, sts2::state::RngSet::from_run_seed_fast(seed)).map_err(err)?;
         Ok(Sim { cx })
     }
 
@@ -188,7 +188,7 @@ impl Sim {
     }
 
     fn belt(&self) -> Vec<(usize, &'static str)> {
-        self.cx.player.potions.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, sts2sim::ids::potion::NAMES[p.id as usize]))).collect()
+        self.cx.player.potions.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, sts2::ids::potion::NAMES[p.id as usize]))).collect()
     }
 
     fn determinize(&mut self, seed: u64) -> bool {
@@ -239,7 +239,7 @@ impl Sim {
                     Action::EndTurn => "end turn".to_string(),
                     Action::PlayCard { hand_pos, target } => {
                         let c = self.cx.player.hand.as_slice()[hand_pos as usize];
-                        let name = sts2sim::ids::card::NAMES[self.cx.cards[c as usize].id as usize];
+                        let name = sts2::ids::card::NAMES[self.cx.cards[c as usize].id as usize];
                         match enemy_idx(target) {
                             Some(e) => format!("play {name} #{hand_pos} -> e{e}"),
                             None => format!("play {name} #{hand_pos}"),
@@ -344,7 +344,7 @@ impl Sim {
     }
 
     fn snapshot(&self) -> String {
-        visible(sts2diff::snapshot::snapshot(&self.cx)).to_string()
+        visible(sts2::diff::snapshot::snapshot(&self.cx)).to_string()
     }
 
     fn sync(&mut self, real_json: &str) -> PyResult<String> {
@@ -357,16 +357,16 @@ impl Sim {
     #[staticmethod]
     fn from_state(scenario_json: &str, seed: u64, state_json: &str) -> PyResult<Sim> {
         let v: Value = serde_json::from_str(scenario_json).map_err(err)?;
-        let (sc, ex) = sts2diff::convert::scenario_ex(&v).map_err(PyValueError::new_err)?;
+        let (sc, ex) = sts2::diff::convert::scenario_ex(&v).map_err(PyValueError::new_err)?;
         let state: Value = serde_json::from_str(state_json).map_err(err)?;
         Ok(Sim { cx: *start_combat(&sc, &ex, seed, &state).map_err(PyValueError::new_err)? })
     }
 }
 
-pub(crate) fn start_combat(sc: &sts2sim::Scenario, ex: &sts2sim::ScenarioExtras, seed: u64, state: &Value) -> Result<Box<Combat>, String> {
+pub(crate) fn start_combat(sc: &sts2::Scenario, ex: &sts2::ScenarioExtras, seed: u64, state: &Value) -> Result<Box<Combat>, String> {
     sc.validate().map_err(|e| format!("scenario uses unported content: {e:?}"))?;
     let mut cx = Box::new(Combat::try_new_with(sc, ex).map_err(|e| format!("{e:?}"))?);
-    cx.reset_validated(sc, ex, seed, sts2sim::state::RngSet::from_run_seed_fast(seed)).map_err(|e| format!("{e:?}"))?;
+    cx.reset_validated(sc, ex, seed, sts2::state::RngSet::from_run_seed_fast(seed)).map_err(|e| format!("{e:?}"))?;
     sync_state(&mut cx, state);
     cx.determinize(seed);
     Ok(cx)
@@ -412,7 +412,7 @@ fn sync_state(cx: &mut Combat, real: &Value) -> Value {
         cx.sync_power_display(PLAYER, &obs_powers_display(p));
     }
     if let Some(es) = real["enemies"].as_array() {
-        let monster = |name: &str| sts2sim::ids::monster::NAMES.iter().position(|n| *n == name).map_or(u16::MAX, |i| i as u16);
+        let monster = |name: &str| sts2::ids::monster::NAMES.iter().position(|n| *n == name).map_or(u16::MAX, |i| i as u16);
         let obs: Vec<ObsEnemy> = es
             .iter()
             .map(|e| ObsEnemy {
@@ -443,7 +443,7 @@ fn sync_state(cx: &mut Combat, real: &Value) -> Value {
     }
     let mut relics_changed = 0u32;
     if real.get("relics").is_some() {
-        let rr = cx.sync_relics(&sts2diff::convert::obs_relics(&real["relics"]));
+        let rr = cx.sync_relics(&sts2::diff::convert::obs_relics(&real["relics"]));
         relics_changed = rr.changed as u32;
         if rr.unpaired > 0 {
             notes.push(format!("relics: {} with no simulated relic of that id", rr.unpaired));
@@ -452,7 +452,7 @@ fn sync_state(cx: &mut Combat, real: &Value) -> Value {
             notes.push(format!("relic props not modelled: {}", rr.unknown_props.join(", ")));
         }
         for id in rr.counter_mismatch {
-            notes.push(format!("relic {}: shown counter not reproducible", sts2sim::ids::relic::NAMES[id as usize]));
+            notes.push(format!("relic {}: shown counter not reproducible", sts2::ids::relic::NAMES[id as usize]));
         }
     }
     let mut potions_changed = 0u32;

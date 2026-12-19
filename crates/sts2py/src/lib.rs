@@ -2,16 +2,16 @@ use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray1, PyReadwriteAr
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 mod sim;
-use sts2env::{BatchEnv, CombatQueue, PoolScenario, RewardConfig, RoundRobinScenario, StepOut, StreamingCombatQueue};
+use sts2::env::{BatchEnv, CombatQueue, PoolScenario, RewardConfig, RoundRobinScenario, StepOut, StreamingCombatQueue};
 
-fn parse_scenarios(py: Python<'_>, scenarios_json: &[String], validate: bool) -> PyResult<Vec<(sts2sim::Scenario, sts2sim::ScenarioExtras)>> {
+fn parse_scenarios(py: Python<'_>, scenarios_json: &[String], validate: bool) -> PyResult<Vec<(sts2::Scenario, sts2::ScenarioExtras)>> {
     use rayon::prelude::*;
-    let parsed: Vec<Result<(sts2sim::Scenario, sts2sim::ScenarioExtras), String>> = py.detach(|| {
+    let parsed: Vec<Result<(sts2::Scenario, sts2::ScenarioExtras), String>> = py.detach(|| {
         scenarios_json
             .par_iter()
             .map(|s| {
                 let v: serde_json::Value = serde_json::from_str(s).map_err(|e| e.to_string())?;
-                let (sc, ex) = sts2diff::convert::scenario_ex(&v)?;
+                let (sc, ex) = sts2::diff::convert::scenario_ex(&v)?;
                 if validate {
                     sc.validate().map_err(|e| format!("scenario uses unported content: {e:?}"))?;
                 }
@@ -38,7 +38,7 @@ impl BatchEnvPy {
         if scs.is_empty() {
             return Err(PyValueError::new_err("no scenarios"));
         }
-        let source: Box<dyn sts2env::ScenarioSource> = if round_robin { Box::new(RoundRobinScenario::with_extras(scs)) } else { Box::new(PoolScenario::with_extras(scs)) };
+        let source: Box<dyn sts2::env::ScenarioSource> = if round_robin { Box::new(RoundRobinScenario::with_extras(scs)) } else { Box::new(PoolScenario::with_extras(scs)) };
         let mut env = BatchEnv::try_new(n_envs, source, cfg, max_steps, seed)
             .map_err(|e| PyValueError::new_err(format!("cannot create the env: {e:?}")))?;
         env.set_auto_reset(auto_reset);
@@ -81,7 +81,7 @@ impl BatchEnvPy {
         if o.len() < n * 7 {
             return Err(PyValueError::new_err("buffer shorter than n_envs * 7"));
         }
-        let mut info = vec![sts2env::EpisodeInfo::default(); n];
+        let mut info = vec![sts2::env::EpisodeInfo::default(); n];
         self.env.episode_info(&mut info);
         for (k, i) in info.iter().enumerate() {
             o[k * 7..k * 7 + 7].copy_from_slice(&[i.scen as f32, i.hp_lost, i.hp_end, i.len as f32, i.hp_end_abs as f32, i.max_hp_end as f32, i.turns as f32]);
@@ -95,7 +95,7 @@ impl BatchEnvPy {
         if o.len() < n * 8 {
             return Err(PyValueError::new_err("buffer shorter than n_envs * 8"));
         }
-        let mut res = vec![sts2env::EpisodeResources::default(); n];
+        let mut res = vec![sts2::env::EpisodeResources::default(); n];
         self.env.episode_resources(&mut res);
         for (k, r) in res.iter().enumerate() {
             o[k * 8..k * 8 + 8].copy_from_slice(&[
@@ -115,11 +115,11 @@ impl BatchEnvPy {
     fn episode_goals(&self, mut out: PyReadwriteArray2<f32>) -> PyResult<()> {
         let o = out.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
         let n = self.env.len();
-        let w = 2 + sts2env::N_SETUP_RELICS;
+        let w = 2 + sts2::env::N_SETUP_RELICS;
         if o.len() < n * w {
             return Err(PyValueError::new_err("buffer shorter than n_envs * (2 + N_SETUP_RELICS)"));
         }
-        let mut goals = vec![sts2env::EpisodeGoals::default(); n];
+        let mut goals = vec![sts2::env::EpisodeGoals::default(); n];
         self.env.episode_goals(&mut goals);
         for (k, g) in goals.iter().enumerate() {
             let row = &mut o[k * w..(k + 1) * w];
@@ -135,11 +135,11 @@ impl BatchEnvPy {
     fn episode_details(&self, mut out: PyReadwriteArray2<f32>) -> PyResult<()> {
         let o = out.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
         let n = self.env.len();
-        let w = sts2env::DETAILS_COLS;
+        let w = sts2::env::DETAILS_COLS;
         if o.len() < n * w {
             return Err(PyValueError::new_err("buffer shorter than n_envs * DETAILS_COLS"));
         }
-        let mut det = vec![sts2env::EpisodeDetails::default(); n];
+        let mut det = vec![sts2::env::EpisodeDetails::default(); n];
         self.env.episode_details(&mut det);
         for (k, d) in det.iter().enumerate() {
             d.write_row(&mut o[k * w..(k + 1) * w]);
@@ -150,7 +150,7 @@ impl BatchEnvPy {
 
 #[pyclass]
 struct FightStartsPy {
-    starts: sts2env::FightStarts,
+    starts: sts2::env::FightStarts,
 }
 
 #[pymethods]
@@ -158,7 +158,7 @@ impl FightStartsPy {
     #[new]
     fn new(py: Python<'_>, scenarios_json: Vec<String>) -> PyResult<Self> {
         let scs = parse_scenarios(py, &scenarios_json, true)?;
-        let starts = sts2env::FightStarts::try_new(scs).map_err(|e| PyValueError::new_err(format!("cannot create the fight starts: {e:?}")))?;
+        let starts = sts2::env::FightStarts::try_new(scs).map_err(|e| PyValueError::new_err(format!("cannot create the fight starts: {e:?}")))?;
         Ok(FightStartsPy { starts })
     }
 
@@ -182,7 +182,7 @@ impl FightStartsPy {
 
 #[pyclass]
 struct SearchEnginePy {
-    eng: sts2env::search::SearchEngine,
+    eng: sts2::env::search::SearchEngine,
 }
 
 #[pymethods]
@@ -231,12 +231,12 @@ impl SearchEnginePy {
         let scs = parse_scenarios(py, &scenarios_json, true)?;
         let e = |x: numpy::NotContiguousError| PyValueError::new_err(x.to_string());
         let jobs: Vec<(u32, u64)> = job_scen.as_slice().map_err(e)?.iter().copied().zip(job_seed.as_slice().map_err(e)?.iter().copied()).collect();
-        let cfg = sts2env::search::SearchCfg { m, k, roll_cap, leaf_turns, max_steps, win, loss, hp_bonus, turn_cap, val_w, cover, futures, clairvoyant, exact: sts2env::search::ExactCfg { on: exact, loss: ex_loss, tie: ex_tie, dets: ex_dets, cap: ex_cap }, hp_cap, pot_cost, stolen_cost, gold_cost, maxhp_cost, greedy_from, conf_skip, sh };
-        let starts: Vec<Option<sts2sim::Combat>> = starts.unwrap_or_default().into_iter().map(|o| o.map(|s| s.cx.clone())).collect();
+        let cfg = sts2::env::search::SearchCfg { m, k, roll_cap, leaf_turns, max_steps, win, loss, hp_bonus, turn_cap, val_w, cover, futures, clairvoyant, exact: sts2::env::search::ExactCfg { on: exact, loss: ex_loss, tie: ex_tie, dets: ex_dets, cap: ex_cap }, hp_cap, pot_cost, stolen_cost, gold_cost, maxhp_cost, greedy_from, conf_skip, sh };
+        let starts: Vec<Option<sts2::Combat>> = starts.unwrap_or_default().into_iter().map(|o| o.map(|s| s.cx.clone())).collect();
         let n_scen = scs.len();
-        let mut eng = sts2env::search::SearchEngine::new_with_starts(scs, starts, jobs, n_roots, cfg, threads, record).map_err(|e| PyValueError::new_err(format!("cannot create the search engine: {e:?}")))?;
+        let mut eng = sts2::env::search::SearchEngine::new_with_starts(scs, starts, jobs, n_roots, cfg, threads, record).map_err(|e| PyValueError::new_err(format!("cannot create the search engine: {e:?}")))?;
         if let Some(wa) = worth {
-            use sts2env::search::{Worth, EXTRA_GLOBAL_W, HEAD_NC, POT, WORTH_EXTRA};
+            use sts2::env::search::{Worth, EXTRA_GLOBAL_W, HEAD_NC, POT, WORTH_EXTRA};
             let w = wa.as_slice().map_err(e)?;
             let width_base = 1 + HEAD_NC * (1 + POT);
             let width_ext = width_base + WORTH_EXTRA;
@@ -258,7 +258,7 @@ impl SearchEnginePy {
                     if has_ext_cols {
                         let off = width_base;
                         x.global_w.copy_from_slice(&r[off..off + EXTRA_GLOBAL_W]);
-                        let nr = sts2env::N_SETUP_RELICS;
+                        let nr = sts2::env::N_SETUP_RELICS;
                         x.relic_tgt.copy_from_slice(&r[off + EXTRA_GLOBAL_W..off + EXTRA_GLOBAL_W + nr]);
                         x.relic_bonus.copy_from_slice(&r[off + EXTRA_GLOBAL_W + nr..off + EXTRA_GLOBAL_W + 2 * nr]);
                         x.has_extra = x.global_w.iter().any(|&v| v != 0.0) || x.relic_bonus.iter().any(|&v| v != 0.0);
@@ -335,7 +335,7 @@ impl SearchEnginePy {
     }
 
     fn job_details(&self, mut out: PyReadwriteArray2<f32>) -> PyResult<()> {
-        let w = sts2env::DETAILS_COLS;
+        let w = sts2::env::DETAILS_COLS;
         let ncols = out.as_array().ncols();
         let o = out.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
         let r = self.eng.results();
@@ -352,7 +352,7 @@ impl SearchEnginePy {
     fn moves<'py>(&self, py: Python<'py>, job: usize) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
         use numpy::{PyArray1, PyArrayMethods};
         let mv = self.eng.moves(job);
-        let m = sts2env::search::MAX_M;
+        let m = sts2::env::search::MAX_M;
         let a: Vec<i32> = mv.iter().map(|x| x.action as i32).collect();
         let sr: Vec<u8> = mv.iter().map(|x| x.searched as u8).collect();
         let opts: Vec<i32> = mv.iter().flat_map(|x| x.opts.iter().map(|&o| o as i32)).collect();
@@ -428,15 +428,15 @@ impl SearchEnginePy {
 #[pyfunction]
 fn replay<'py>(py: Python<'py>, scenario_json: &str, seed: u64, actions: PyReadonlyArray1<i32>) -> PyResult<(Bound<'py, numpy::PyArray2<f32>>, Bound<'py, numpy::PyArray2<u8>>)> {
     use numpy::{PyArray1, PyArrayMethods};
-    let osz = sts2env::OBS;
+    let osz = sts2::env::OBS;
     let v: serde_json::Value = serde_json::from_str(scenario_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let scen = sts2diff::convert::scenario_ex(&v).map_err(PyValueError::new_err)?;
+    let scen = sts2::diff::convert::scenario_ex(&v).map_err(PyValueError::new_err)?;
     let acts: Vec<u16> = actions.as_slice().map_err(|e| PyValueError::new_err(e.to_string()))?.iter().map(|&a| a as u16).collect();
     let n = acts.len() + 1;
     let mut obs = vec![0f32; n * osz];
-    let mut mask = vec![0u8; n * sts2env::ACTIONS];
-    sts2env::search::replay(&scen, seed, &acts, &mut obs, &mut mask).map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
-    Ok((PyArray1::from_vec(py, obs).reshape([n, osz])?, PyArray1::from_vec(py, mask).reshape([n, sts2env::ACTIONS])?))
+    let mut mask = vec![0u8; n * sts2::env::ACTIONS];
+    sts2::env::search::replay(&scen, seed, &acts, &mut obs, &mut mask).map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
+    Ok((PyArray1::from_vec(py, obs).reshape([n, osz])?, PyArray1::from_vec(py, mask).reshape([n, sts2::env::ACTIONS])?))
 }
 
 /// `starts[s]`: scenario s's fights begin at this root (a copy), not at the fight start (rl/exit.py `root`).
@@ -447,15 +447,15 @@ fn replay_rows<'py>(py: Python<'py>, scenarios: Vec<String>, scen: Vec<u32>, see
                     steps: Vec<u32>, soff: Vec<usize>, starts: Option<Vec<Option<PyRef<'_, sim::Sim>>>>) -> PyResult<(Bound<'py, numpy::PyArray2<f32>>, Bound<'py, numpy::PyArray2<u8>>)> {
     use numpy::PyArrayMethods;
     use rayon::prelude::*;
-    let o = sts2env::OBS;
+    let o = sts2::env::OBS;
     let parsed = parse_scenarios(py, &scenarios, false)?;
-    let starts: Vec<Option<Box<sts2sim::Combat>>> = match starts {
+    let starts: Vec<Option<Box<sts2::Combat>>> = match starts {
         Some(v) if v.len() != parsed.len() => return Err(PyValueError::new_err("replay_rows: starts must list one entry per scenario")),
         Some(v) => v.into_iter().map(|s| s.map(|s| Box::new(s.cx.clone()))).collect(),
         None => (0..parsed.len()).map(|_| None).collect(),
     };
     let acts: Vec<u16> = actions.as_slice().map_err(|e| PyValueError::new_err(e.to_string()))?.iter().map(|&a| a as u16).collect();
-    let a = sts2env::ACTIONS;
+    let a = sts2::env::ACTIONS;
     let n = seeds.len();
     if scen.len() < n || off.len() <= n || soff.len() <= n || soff[n] > steps.len() || off[n] > acts.len() || scen.iter().take(n).any(|&s| s as usize >= parsed.len()) {
         return Err(PyValueError::new_err("replay_rows: scen / off / soff do not match the fights"));
@@ -480,8 +480,8 @@ fn replay_rows<'py>(py: Python<'py>, scenarios: Vec<String>, scen: Vec<u32>, see
                 let fa = acts.get(off[i]..off[i + 1]).ok_or_else(|| format!("fight {i}: bad action offsets"))?;
                 let (sc, st) = (&parsed[scen[i] as usize], &starts[scen[i] as usize]);
                 let r = match st {
-                    Some(root) => sts2env::search::replay_steps_from(&mut root.clone(), fa, &steps[soff[i]..soff[i + 1]], ho, hm),
-                    None => sts2env::search::replay_steps(sc, seeds[i], fa, &steps[soff[i]..soff[i + 1]], ho, hm),
+                    Some(root) => sts2::env::search::replay_steps_from(&mut root.clone(), fa, &steps[soff[i]..soff[i + 1]], ho, hm),
+                    None => sts2::env::search::replay_steps(sc, seeds[i], fa, &steps[soff[i]..soff[i + 1]], ho, hm),
                 };
                 r.map_err(|e| format!("fight {i}: {e:?}"))
             })
@@ -493,25 +493,25 @@ fn replay_rows<'py>(py: Python<'py>, scenarios: Vec<String>, scen: Vec<u32>, see
 
 #[pyfunction]
 fn obs_size() -> usize {
-    sts2env::OBS
+    sts2::env::OBS
 }
 
 #[pyfunction]
 fn action_space() -> usize {
-    sts2env::ACTIONS
+    sts2::env::ACTIONS
 }
 
 
 #[pyfunction]
 fn names(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
-    use sts2sim::ids;
+    use sts2::ids;
     let d = pyo3::types::PyDict::new(py);
-    d.set_item("head_nc", sts2env::search::HEAD_NC)?;
-    d.set_item("worth_pot", sts2env::search::POT)?;
-    d.set_item("worth_extra", sts2env::search::WORTH_EXTRA)?;
-    d.set_item("head_bin", sts2env::search::HEAD_BIN)?;
-    d.set_item("max_m", sts2env::search::MAX_M)?;
-    d.set_item("setup_relics", sts2env::SETUP_RELICS.to_vec())?;
+    d.set_item("head_nc", sts2::env::search::HEAD_NC)?;
+    d.set_item("worth_pot", sts2::env::search::POT)?;
+    d.set_item("worth_extra", sts2::env::search::WORTH_EXTRA)?;
+    d.set_item("head_bin", sts2::env::search::HEAD_BIN)?;
+    d.set_item("max_m", sts2::env::search::MAX_M)?;
+    d.set_item("setup_relics", sts2::env::SETUP_RELICS.to_vec())?;
     d.set_item("card", ids::card::NAMES.to_vec())?;
     d.set_item("power", ids::power::NAMES.to_vec())?;
     d.set_item("relic", ids::relic::NAMES.to_vec())?;
@@ -529,12 +529,12 @@ fn layout(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
     use pyo3::types::{PyDict, PyList};
     let d = PyDict::new(py);
     let secs = PyList::empty(py);
-    for (name, off, size) in sts2sim::observe::layout() {
+    for (name, off, size) in sts2::observe::layout() {
         secs.append((name, off, size))?;
     }
     d.set_item("sections", secs)?;
     let c = PyDict::new(py);
-    for (name, v) in sts2sim::observe::layout_consts() {
+    for (name, v) in sts2::observe::layout_consts() {
         c.set_item(name, v)?;
     }
     d.set_item("consts", c)?;
@@ -705,7 +705,7 @@ impl StreamingCombatQueuePy {
         use numpy::PyArrayMethods;
         let done = self.q.drain_done();
         let n = done.len();
-        let w = sts2env::DETAILS_COLS;
+        let w = sts2::env::DETAILS_COLS;
         let mut jids = vec![0i32; n];
         let mut ocs = vec![0i8; n];
         let mut hps = vec![0i32; n];
