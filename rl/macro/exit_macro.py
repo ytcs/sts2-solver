@@ -39,7 +39,7 @@ from rl.macro.sim import CHARACTERS, MAX_OPTIONS, RealCombatBackend, VecMacroEnv
 
 
 @torch.no_grad()
-def _policy_eval(net: MacroNet, envs: list, dev=DEV, amp: bool = True, batch: int = 512):
+def _policy_eval(net: MacroNet, envs: list, dev=DEV, amp: bool = True, batch: int = 512, mf_ext=None):
     """Batched `(logits, v_prob)` evaluation for a list of `MacroRunEnv`s."""
     n = len(envs)
     if n == 0:
@@ -48,6 +48,8 @@ def _policy_eval(net: MacroNet, envs: list, dev=DEV, amp: bool = True, batch: in
     vs = []
     for s0 in range(0, n, batch):
         sub = envs[s0:s0 + batch]
+        if mf_ext is not None:
+            mf_ext.update_envs(sub)
         b_np = encode_run_batch(sub)
         bt = to_device(b_np, dev=dev)
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=(amp and dev.type == "cuda")):
@@ -76,7 +78,7 @@ def _select_candidates(lg_row: np.ndarray, n_opts: int, k_max: int, rng: np.rand
 def collect_roots(net: MacroNet, backend: RealCombatBackend, n_runs: int, seed: int,
                   sample_rate: float = 0.25, temp: float = 0.35, character: str | None = None,
                   backplay_snaps: dict[str, list[dict]] | None = None, backplay_frac: float = 0.0,
-                  max_roots: int = 1024, use_shadow: bool = False, dev=DEV, amp: bool = True):
+                  max_roots: int = 1024, use_shadow: bool = False, dev=DEV, amp: bool = True, mf_ext=None):
     """Roll `n_runs` episodes and harvest diverse non-trivial decision roots."""
     rng = np.random.default_rng(seed)
     vec = VecMacroEnv(n_runs, backend, seed=seed, character=character)
@@ -95,7 +97,7 @@ def collect_roots(net: MacroNet, backend: RealCombatBackend, n_runs: int, seed: 
             break
         active = np.flatnonzero(~done)
         a_envs = [vec.envs[i] for i in active]
-        lgs, _ = _policy_eval(net, a_envs, dev=dev, amp=amp)
+        lgs, _ = _policy_eval(net, a_envs, dev=dev, amp=amp, mf_ext=mf_ext)
         combat_idx = []
         for pos, i in enumerate(active):
             e = vec.envs[i]
@@ -140,7 +142,7 @@ def collect_roots(net: MacroNet, backend: RealCombatBackend, n_runs: int, seed: 
 def evaluate_crn_roots(net: MacroNet, backend: RealCombatBackend, roots: list[tuple[object, np.ndarray]],
                        k_max: int = 5, m_seeds: int = 2, horizon: int = 36, batch_roots: int = 96,
                        seed: int = 101, tau: float = 0.03, prior_alpha: float = 0.25,
-                       use_shadow: bool = False, dev=DEV, amp: bool = True):
+                       use_shadow: bool = False, dev=DEV, amp: bool = True, mf_ext=None):
     """Run paired CRN branch rollouts over `roots` and return distilled `(obs, pi_tgt, srch_mask, v_tgt, weight)`."""
     rng = np.random.default_rng(seed)
     all_obs: list[dict[str, np.ndarray]] = []
@@ -192,7 +194,7 @@ def evaluate_crn_roots(net: MacroNet, backend: RealCombatBackend, roots: list[tu
             live = np.flatnonzero(~br_done)
             if len(live) == 0:
                 break
-            lgs_b, _ = _policy_eval(net, [branches[j] for j in live], dev=dev, amp=amp)
+            lgs_b, _ = _policy_eval(net, [branches[j] for j in live], dev=dev, amp=amp, mf_ext=mf_ext)
             c_idx = []
             for pos, j in enumerate(live):
                 b = branches[j]
@@ -224,7 +226,7 @@ def evaluate_crn_roots(net: MacroNet, backend: RealCombatBackend, roots: list[tu
             else:
                 alive.append(j)
         if alive:
-            _, v_al = _policy_eval(net, [branches[j] for j in alive], dev=dev, amp=amp)
+            _, v_al = _policy_eval(net, [branches[j] for j in alive], dev=dev, amp=amp, mf_ext=mf_ext)
             for pos, j in enumerate(alive):
                 leaf_val[j] = float(v_al[pos])
 
@@ -233,7 +235,10 @@ def evaluate_crn_roots(net: MacroNet, backend: RealCombatBackend, roots: list[tu
         for j, (ri, ci, _mi) in enumerate(branch_meta):
             q_sums[ri][ci] += float(leaf_val[j]) / m_seeds
 
-        obs_chunk = encode_run_batch([env_r for env_r, _ in chunk])
+        root_envs = [env_r for env_r, _ in chunk]
+        if mf_ext is not None:
+            mf_ext.update_envs(root_envs)
+        obs_chunk = encode_run_batch(root_envs)
         pi_arr = np.zeros((B, MAX_OPTIONS), dtype=np.float32)
         sm_arr = np.zeros((B, MAX_OPTIONS), dtype=bool)
         v_arr = np.zeros(B, dtype=np.float32)
@@ -420,21 +425,23 @@ def main():
         boss_conf_skip=a.boss_conf_skip, boss_min_act=a.boss_min_act,
         all_search=a.all_search, hall_M=a.hall_M, hall_K=a.hall_K, hall_conf_skip=a.hall_conf_skip,
     )
+    from rl.macro.micro_feats import make_micro_extractor
+    mf_ext = make_micro_extractor(net, backend=backend, dev=DEV, shuffles=2)
     bp_snaps = _load_backplay_snaps(a.backplay_file, act=a.backplay_act, character=a.character) if a.backplay_frac > 0.0 else None
 
     t1 = time.time()
     roots, w_r, fl_r = collect_roots(
         net, backend, n_runs=a.n_runs, seed=a.seed, sample_rate=a.sample_rate, temp=a.rollout_temp,
         character=a.character, backplay_snaps=bp_snaps, backplay_frac=a.backplay_frac,
-        max_roots=a.max_roots, use_shadow=a.use_shadow, dev=DEV, amp=a.amp,
+        max_roots=a.max_roots, use_shadow=a.use_shadow, dev=DEV, amp=a.amp, mf_ext=mf_ext,
     )
-    print(f"[CRN ExIt] harvested {len(roots)} roots from {a.n_runs} runs (win={w_r:.3f}, floor={fl_r:.1f}) in {time.time()-t1:.1f}s", flush=True)
+    print(f"[CRN ExIt] harvested {len(roots)} roots from {a.n_runs} runs (win={w_r:.3f}, floor={fl_r:.1f}, micro_feats={mf_ext is not None}) in {time.time()-t1:.1f}s", flush=True)
 
     t2 = time.time()
     obs, pi_tgt, sm, v_tgt, sw, stats = evaluate_crn_roots(
         net, backend, roots, k_max=a.k_max, m_seeds=a.m_seeds, horizon=a.horizon,
         batch_roots=a.batch_roots, seed=a.seed + 1000, tau=a.tau, prior_alpha=a.prior_alpha,
-        use_shadow=a.use_shadow, dev=DEV, amp=a.amp,
+        use_shadow=a.use_shadow, dev=DEV, amp=a.amp, mf_ext=mf_ext,
     )
     print(f"[CRN ExIt] evaluated {stats['n_roots']} roots in {time.time()-t2:.1f}s | "
           f"mean_gap={stats['mean_gap']:.4f} flip_rate={stats['flip_rate']:.1%} mean_v={stats['mean_v']:.3f}", flush=True)

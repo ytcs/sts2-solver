@@ -517,6 +517,7 @@ class MacroRunEnv:
         self._slippery_dmg = 3
         self._slippery_card_idx = -1
         self._fake_shop_items: list[str] = []
+        self._micro_glob = np.zeros(10, dtype=np.float32)
         self.act_order = [self.rng.choice(["Overgrowth", "Underdocks"]), "Hive", "Glory"]
         self._start_act(0)
         return self
@@ -594,6 +595,7 @@ class MacroRunEnv:
         c.unknown_odds = dict(self.unknown_odds)
         c.used_encounters = set(self.used_encounters)
         c.bosses = list(self.bosses)
+        c._micro_glob = self._micro_glob.copy()
         return c
 
     def _start_act(self, act: int):

@@ -164,7 +164,8 @@ def _deck_from_cards(cards: list[dict], known_cards: set[str], known_enchants: s
 
 
 def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
-                known_potions: set[str], known_enchants: set[str]) -> tuple[str, list[tuple[dict, int, str]], list[dict]]:
+                known_potions: set[str], known_enchants: set[str],
+                collect_micro: bool = False) -> tuple[str, list[tuple[dict, int, str, tuple | None]], list[dict]]:
     try:
         lines = [json.loads(l) for l in open(raw_path, "r", encoding="utf-8", errors="ignore") if l.strip()]
     except Exception:
@@ -253,7 +254,12 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
         if len(env.options) < 2 or not (0 <= act_idx < len(env.options)):
             return
         enc = encode_run_batch([env])
-        samples.append((enc, act_idx, scr_name))
+        mf_item = None
+        if collect_micro:
+            from rl.macro.micro_feats import _state_sig, build_mf_probes
+            pr_e, hp_e, mhp_e, meta_e = build_mf_probes(env)
+            mf_item = (_state_sig(env), pr_e, hp_e, mhp_e, meta_e)
+        samples.append((enc, act_idx, scr_name, mf_item))
 
     for i, ev in enumerate(lines):
         t = ev.get("t")
@@ -581,8 +587,21 @@ def cmd_extract(a):
     n_runs = 0
     t0 = time.time()
 
+    mf_ext = None
+    if a.micro_ckpt:
+        from model import DEV, load as load_combat
+        from rl.macro.micro_feats import MicroFeatureExtractor
+        from rl.macro.sim import PredictorBackend
+        cnet = load_combat(a.micro_ckpt)
+        mf_ext = MicroFeatureExtractor(
+            PredictorBackend(cnet, device=DEV, shuffles=a.micro_shuffles, compile_net=False),
+            shuffles=a.micro_shuffles,
+        )
+        print(f"Loaded micro readiness extractor from {a.micro_ckpt} (shuffles={a.micro_shuffles}, dev={DEV})", flush=True)
+
+    mf_jobs: list[tuple] = []
     for p in paths:
-        res = extract_run(p, known_cards, known_relics, known_potions, known_enchants)
+        res = extract_run(p, known_cards, known_relics, known_potions, known_enchants, collect_micro=(mf_ext is not None))
         rh, samps, bp_snaps = res
         if not samps:
             continue
@@ -590,15 +609,30 @@ def cmd_extract(a):
         all_bp.extend(bp_snaps)
         h = int(hashlib.md5(rh.encode()).hexdigest()[:8], 16) / 0xFFFFFFFF
         is_val = 1 if h < a.val_frac else 0
-        for enc, act_idx, scr_name in samps:
+        for enc, act_idx, scr_name, mf_item in samps:
+            idx_e = len(all_encs)
             all_encs.append(enc)
             all_acts.append(act_idx)
             all_scr.append(scr_name)
             all_val.append(is_val)
             scr_cnt[scr_name] += 1
             act_cnt[int(enc["act_id"][0])] += 1
+            if mf_item is not None:
+                sig, pr_e, hp_e, mhp_e, meta_e = mf_item
+                mf_jobs.append((idx_e, -1, -1, sig, pr_e, hp_e, mhp_e, meta_e))
 
     assert all_encs, "No macro BC samples extracted!"
+    if mf_ext is not None and mf_jobs:
+        from rl.macro.model import BASE_GLOBAL_DIM
+        t_mf = time.time()
+        chunk_sz = 256
+        for s0 in range(0, len(mf_jobs), chunk_sz):
+            out_vecs = mf_ext.eval_worker_jobs(mf_jobs[s0:s0 + chunk_sz])
+            for idx_e, _ti, _lg, vec in out_vecs:
+                all_encs[idx_e]["glob"][0, BASE_GLOBAL_DIM:GLOBAL_DIM] = vec
+            if (s0 // chunk_sz) % 10 == 0 or s0 + chunk_sz >= len(mf_jobs):
+                print(f"  micro_feats: {min(s0 + chunk_sz, len(mf_jobs)):,}/{len(mf_jobs):,} "
+                      f"(hits={mf_ext.cache_hits:,} misses={mf_ext.cache_misses:,}, {time.time() - t_mf:.1f}s)", flush=True)
     keys = list(all_encs[0].keys())
     packed = {k: np.concatenate([e[k] for e in all_encs], axis=0) for k in keys}
     packed["act"] = np.asarray(all_acts, dtype=np.int16)
@@ -664,15 +698,16 @@ def cmd_train(a):
         ck = torch.load(a.init, map_location="cpu", weights_only=False)
         net_args = ck.get("args", dict(d=a.d, e=a.e, layers=a.layers, nhead=a.nhead))
     else:
+        g_dim_data = int(obs_np["glob"].shape[1])
         net = MacroNet(
             d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
             static_feats=a.static_feats, map_ctx=a.map_ctx,
-            glob_dim=GLOBAL_DIM, opt_enc_feat=True,
+            glob_dim=g_dim_data, opt_enc_feat=True,
         ).to(DEV).train()
         net_args = dict(
             d=a.d, e=a.e, layers=a.layers, nhead=a.nhead, ffn_mult=a.ffn_mult,
             static_feats=a.static_feats, map_ctx=a.map_ctx,
-            glob_dim=GLOBAL_DIM, opt_enc_feat=True, bc_screens=list(scr_vocab),
+            glob_dim=g_dim_data, opt_enc_feat=True, bc_screens=list(scr_vocab),
         )
         if a.init_emb_from_combat:
             net.init_from_combat(a.init_emb_from_combat)
@@ -784,6 +819,8 @@ def main():
     ex.add_argument("--raw-dir", default="target/codex/raw")
     ex.add_argument("--out", default="target/codex/human_macro_bc.npz")
     ex.add_argument("--save-backplay", default=None, help="optional JSON path to export Act 2/3 start Backplay checkpoints")
+    ex.add_argument("--micro-ckpt", default=None, help="optional combat checkpoint (e.g. models/exit_v14.pt) to populate 10-d combat-readiness global features")
+    ex.add_argument("--micro-shuffles", type=int, default=2)
     ex.add_argument("--val-frac", type=float, default=0.12)
 
     tr = sub.add_parser("train")

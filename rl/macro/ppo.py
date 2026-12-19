@@ -57,10 +57,13 @@ def _load_backplay_snaps(path: str | None, act: int = -1, character: str | None 
 @torch.no_grad()
 def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 7777, character: str | None = None,
                   use_shadow: bool = False, dev=DEV, single_boss: bool = False, record_scens: list[dict] | None = None,
-                  backplay_snaps: dict[str, list[dict]] | None = None):
+                  backplay_snaps: dict[str, list[dict]] | None = None, mf_ext=None):
     """Run `n_runs` complete A10 runs (or balanced backplay runs) greedily and report true win rate, act reached, and floors."""
     was_train = macro_net.training
     macro_net.eval()
+    if mf_ext is None:
+        from rl.macro.micro_feats import make_micro_extractor
+        mf_ext = make_micro_extractor(macro_net, backend=backend, dev=dev)
     vec = VecMacroEnv(n_runs, backend, seed=seed, character=character, single_boss=single_boss)
     if backplay_snaps:
         bp_chars = [c for c in CHARACTERS if backplay_snaps.get(c)]
@@ -80,7 +83,10 @@ def evaluate_runs(macro_net: MacroNet, backend, n_runs: int = 64, seed: int = 77
         if done_mask.all():
             break
         active = np.flatnonzero(~done_mask)
-        b_np = encode_run_batch([vec.envs[i] for i in active])
+        a_envs = [vec.envs[i] for i in active]
+        if mf_ext is not None:
+            mf_ext.update_envs(a_envs)
+        b_np = encode_run_batch(a_envs)
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
             lg, _ = macro_net(to_device(b_np, dev=dev), policy=True, trim=batch_trim_lens(b_np))
         lg_np = lg.float().cpu().numpy()
@@ -358,6 +364,8 @@ def train(a):
         bp_tot = sum(len(v) for v in backplay_snaps.values())
         bp_by = " ".join(f"{k[:3]}={len(v)}" for k, v in sorted(backplay_snaps.items()))
         print(f"Loaded Reverse-Act Backplay: {bp_tot} snaps (act={a.backplay_act}, frac={a.backplay_frac:.2f}) | {bp_by}", flush=True)
+    from rl.macro.micro_feats import make_micro_extractor
+    mf_ext = make_micro_extractor(net, backend=backend, combat_ckpt=a.combat_ckpt, dev=DEV, shuffles=2)
     n_groups = (a.groups if a.groups >= 1 else (1 if is_real_be else (2 if n_workers >= 2 else 1))) if n_workers > 0 else 1
     mp_pool = ParallelMacroPool(
         N, T, n_workers, seed=a.seed, character=a.character, progress_mode=a.progress_mode,
@@ -365,6 +373,7 @@ def train(a):
         n_groups=n_groups, pred_lite=is_pl_be, pin_cuda=(DEV.type == "cuda"),
         real_combat=is_real_be, real_boss_probe=(is_real_be and a.real_boss_probe),
         backplay_snaps=backplay_snaps, backplay_frac=a.backplay_frac,
+        micro_feats=(mf_ext is not None),
     ) if n_workers > 0 else None
     vec = VecMacroEnv(N, backend, seed=a.seed, character=a.character, single_boss=a.single_boss) if mp_pool is None else None
     if vec is not None and backplay_snaps and a.backplay_frac > 0.0:
@@ -383,7 +392,11 @@ def train(a):
     opt = torch.optim.AdamW(net_params, lr=a.lr, weight_decay=a.wd, eps=1e-5, fused=(DEV.type == "cuda"))
     amp = a.amp and DEV.type == "cuda"
     n_params = sum(p.numel() for p in net_params)
-    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params), dev={DEV}, amp={amp}, compile={run_net.enabled}, workers={n_workers}, groups={n_groups}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}(min_w={a.shadow_min_win:.2f}), single_boss={a.single_boss}, pbrs={a.pbrs_coef:.2f}(p={a.pbrs_probes}), pl_shm={is_pl_be and mp_pool is not None}", flush=True)
+    print(f"Macro PPO start: backend={a.backend} ({n_params:,} params, glob={net.glob_dim}, micro_feats={mf_ext is not None}), dev={DEV}, amp={amp}, compile={run_net.enabled}, workers={n_workers}, groups={n_groups}, envs={N}, T={T}, updates={a.updates}, shadow={a.use_shadow}(min_w={a.shadow_min_win:.2f}), single_boss={a.single_boss}, pbrs={a.pbrs_coef:.2f}(p={a.pbrs_probes}), pl_shm={is_pl_be and mp_pool is not None}", flush=True)
+
+    def _flush_mf(jobs: list):
+        if mf_ext is not None and jobs and mp_pool is not None:
+            mp_pool.apply_micro_feats(mf_ext.eval_worker_jobs(jobs))
 
     total_steps = 0
     ep_wins, ep_floors = [], []
@@ -398,7 +411,9 @@ def train(a):
         buf = mp_pool.buf
         b_rew = mp_pool.rew
         b_done = mp_pool.done
-        mp_pool.encode_all(need_phi=False)  # populate all N slots of shared `mp_pool.pol_groups` for zero-gather eval_policy!
+        init_enc = mp_pool.encode_all(need_phi=False)  # populate all N slots of shared `mp_pool.pol_groups` for zero-gather eval_policy!
+        init_mf = [j for _, _, _, mj in init_enc if mj for j in mj]
+        _flush_mf(init_mf)
         if DEV.type == "cuda":
             buf_gpu_slab = torch.empty_like(mp_pool.buf_slab_t, device=DEV)
     else:
@@ -540,8 +555,12 @@ def train(a):
                     env_to_li[ow:ow + cw] = np.arange(cw, dtype=np.int32)
                 backend.stream_reset(N)
                 mp_pool.begin_rollout_send(ws, T, need_phi=False)
+                mf_batch = []
                 for w, st_w in mp_pool.recv_ws(ws).items():
-                    w_state[w] = st_w
+                    w_state[w] = st_w[:5]
+                    if st_w[5]:
+                        mf_batch.extend(st_w[5])
+                _flush_mf(mf_batch)
                 dec_thresh = max(128, int(0.35 * N))
                 while True:
                     n_wait = sum(w_state[w][3] for w in ws)
@@ -633,10 +652,14 @@ def train(a):
                             acts_by_w[w] = act_np[pos:pos + k_w]
                             pos += k_w
                         sent_ws = mp_pool.dec_step_send(ws, dec_lists, acts_by_w, prog_w, _char_probs(), need_phi=False)
-                        for w, (ep_stats, next_dec, next_t, next_phi, next_nc, next_trim) in mp_pool.recv_ws(sent_ws).items():
+                        mf_batch = []
+                        for w, (ep_stats, next_dec, next_t, next_phi, next_nc, next_trim, next_mf) in mp_pool.recv_ws(sent_ws).items():
                             if ep_stats:
                                 _record_eps(ep_stats)
                             w_state[w] = (next_dec, next_t, next_phi, next_nc, next_trim)
+                            if next_mf:
+                                mf_batch.extend(next_mf)
+                        _flush_mf(mf_batch)
                     else:
                         min_d = max(128, int(0.35 * n_inf)) if (n_dec + n_inf) >= 160 else 1
                         j_done, oc_done, hp_done, det_done = backend.stream_step_until(min_done=min_d, max_iters=24)
@@ -653,10 +676,14 @@ def train(a):
                             ac_w = [int(env_to_li[j_done[p]]) for p in ps]
                             payloads.append((ac_w, [], (oc_done[ps_arr], hp_done[ps_arr], det_done[ps_arr])))
                         mp_pool.combat_apply_real_send(done_ws, payloads, prog_w, _char_probs(), need_phi=False, stream=True)
-                        for w, (ep_stats, _still_c, next_dec, next_t, next_phi, next_nc, next_trim) in mp_pool.recv_ws(done_ws).items():
+                        mf_batch = []
+                        for w, (ep_stats, _still_c, next_dec, next_t, next_phi, next_nc, next_trim, next_mf) in mp_pool.recv_ws(done_ws).items():
                             if ep_stats:
                                 _record_eps(ep_stats)
                             w_state[w] = (next_dec, next_t, next_phi, next_nc, next_trim)
+                            if next_mf:
+                                mf_batch.extend(next_mf)
+                        _flush_mf(mf_batch)
                 g_inflight = []
             else:
                 # Kick off all groups concurrently on CPU
@@ -673,16 +700,25 @@ def train(a):
                     kind, wait_ws = inf
                     res_map = mp_pool.recv_ws(wait_ws)
                     if kind == "begin":
+                        mf_batch = []
                         for w, st_w in res_map.items():
-                            w_state[w] = st_w
+                            w_state[w] = st_w[:5]
+                            if st_w[5]:
+                                mf_batch.extend(st_w[5])
+                        _flush_mf(mf_batch)
                     elif kind == "dec":
-                        for w, (ep_stats, next_dec, next_t, next_phi, next_nc, next_trim) in res_map.items():
+                        mf_batch = []
+                        for w, (ep_stats, next_dec, next_t, next_phi, next_nc, next_trim, next_mf) in res_map.items():
                             if ep_stats:
                                 _record_eps(ep_stats)
                             w_state[w] = (next_dec, next_t, next_phi, next_nc, next_trim)
+                            if next_mf:
+                                mf_batch.extend(next_mf)
+                        _flush_mf(mf_batch)
                     elif kind == "combat_apply":
                         any_still_c = False
-                        for w, (ep_stats, still_c, next_dec, next_t, next_phi, next_nc, next_trim) in res_map.items():
+                        mf_batch = []
+                        for w, (ep_stats, still_c, next_dec, next_t, next_phi, next_nc, next_trim, next_mf) in res_map.items():
                             if ep_stats:
                                 _record_eps(ep_stats)
                             if still_c:
@@ -692,6 +728,9 @@ def train(a):
                                 prev_ch = w_state[w][2]
                                 merged_ch = (prev_ch + next_phi) if (prev_ch and next_phi) else (next_phi or prev_ch)
                                 w_state[w] = (next_dec, next_t, merged_ch, next_nc, next_trim)
+                                if next_mf:
+                                    mf_batch.extend(next_mf)
+                        _flush_mf(mf_batch)
                         if any_still_c:
                             mp_pool.combat_prep_send(ws, use_sh_now)
                             g_inflight[g_i] = ("combat_prep", ws)
@@ -850,9 +889,10 @@ def train(a):
             t_pbrs0 = time.time()
             with torch.no_grad():
                 enc_res = mp_pool.encode_all(need_phi=use_pbrs_now)
+                _flush_mf([j for _, _, _, mj in enc_res if mj for j in mj])
                 if is_real_be and a.real_boss_probe and prog_w > 0.0 and hasattr(backend, "eval_boss_probe"):
                     mp_dead_probes = []
-                    for _phi_w, _tr, dp_w in enc_res:
+                    for _phi_w, _tr, dp_w, _mj in enc_res:
                         if dp_w:
                             mp_dead_probes.extend(dp_w)
                     if mp_dead_probes:
@@ -864,7 +904,7 @@ def train(a):
                     if is_pl_be:
                         parts = []
                         per_e = mp_pool.pbrs_per_env
-                        for w, (cnt_w, _tr, _dp) in enumerate(enc_res):
+                        for w, (cnt_w, _tr, _dp, _mj) in enumerate(enc_res):
                             if cnt_w > 0:
                                 b0 = mp_pool.offsets[w] * per_e
                                 parts.append(np.arange(b0, b0 + cnt_w, dtype=np.int64))
@@ -881,7 +921,7 @@ def train(a):
                             b_phi[:] = prev_phi_val[None, :]
                         last_phi = deck_phi_cache.copy()
                     else:
-                        for w, (ch, _tr, _dp) in enumerate(enc_res):
+                        for w, (ch, _tr, _dp, _mj) in enumerate(enc_res):
                             if ch:
                                 off = mp_pool.offsets[w]
                                 for _, li, base in ch:
@@ -919,6 +959,8 @@ def train(a):
                 dec_idx = [i for i in range(N) if env_t[i] < T and not pending_combat[i]]
                 if dec_idx:
                     d_envs = [vec.envs[i] for i in dec_idx]
+                    if mf_ext is not None:
+                        mf_ext.update_envs(d_envs)
                     b_np = encode_run_batch(d_envs)
                     t_arr = env_t[dec_idx]
                     idx_arr = np.asarray(dec_idx, np.int64)
@@ -1009,6 +1051,8 @@ def train(a):
                 t_pbrs = time.time() - t_pr0
 
             with torch.no_grad():
+                if mf_ext is not None:
+                    mf_ext.update_envs(vec.envs)
                 last_np = encode_run_batch(vec.envs)
                 if N <= pol_b:
                     _, last_vl = run_net.eval_policy(last_np, dev=DEV, amp=amp)
@@ -1231,7 +1275,7 @@ def train(a):
             ev_net = ema_net if ema_net is not None else net
             if teacher_be is not None:
                 rec_sc: list[dict] = []
-                ev = evaluate_runs(ev_net, teacher_be, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss, record_scens=rec_sc)
+                ev = evaluate_runs(ev_net, teacher_be, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss, record_scens=rec_sc, mf_ext=mf_ext)
                 bc_t = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
                 print(f"  eval(pred_fs, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
                       f"a2={ev['a2_clear']:.2f} a3b1={ev['a3b1_clear']:.2f} deck={ev['deck']:.1f}(b{ev['basics']:.1f}/u{ev['upgs']:.1f}) "
@@ -1239,7 +1283,7 @@ def train(a):
                 _refresh_pred_lite(rec_sc, seed_tag=7000 + upd)
             else:
                 ev_bp = backplay_snaps if (backplay_snaps and a.backplay_frac >= 0.5) else None
-                ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss, backplay_snaps=ev_bp)
+                ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss, backplay_snaps=ev_bp, mf_ext=mf_ext)
                 ev_tag = f"{a.backend},bp_a{a.backplay_act}" if ev_bp else a.backend
                 bc = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
                 print(f"  eval({ev_tag}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
@@ -1272,7 +1316,7 @@ def train(a):
         elif teacher_be is not None and a.teacher_refresh_every > 0 and upd % a.teacher_refresh_every == 0:
             ev_net = ema_net if ema_net is not None else net
             rec_sc = []
-            evaluate_runs(ev_net, teacher_be, n_runs=min(a.eval_runs, 96), seed=9500 + upd, character=a.character, use_shadow=False, dev=DEV, single_boss=a.single_boss, record_scens=rec_sc)
+            evaluate_runs(ev_net, teacher_be, n_runs=min(a.eval_runs, 96), seed=9500 + upd, character=a.character, use_shadow=False, dev=DEV, single_boss=a.single_boss, record_scens=rec_sc, mf_ext=mf_ext)
             _refresh_pred_lite(rec_sc, seed_tag=7000 + upd)
 
         if a.save_every > 0 and (upd % a.save_every == 0 or upd == a.updates or stop_early):

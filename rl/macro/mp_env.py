@@ -65,7 +65,8 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                  shm_name: str, buf_spec: list, pol_g_spec: list, aux_spec: list,
                  pl_comb_spec: list | None, pl_pbrs_spec: list | None,
                  real_combat: bool = False, real_boss_probe: bool = False,
-                 backplay_snaps: dict[str, list[dict]] | None = None, backplay_frac: float = 0.0):
+                 backplay_snaps: dict[str, list[dict]] | None = None, backplay_frac: float = 0.0,
+                 micro_feats: bool = False):
     root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
     if root not in sys.path:
         sys.path.insert(0, root)
@@ -85,6 +86,8 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
     _off_lost = _off_pot + MAX_POTIONS
     if pred_lite:
         from rl.macro.pred_lite import encode_env_lite_into
+    if micro_feats:
+        from rl.macro.micro_feats import _state_sig as _mf_state_sig, build_mf_probes
 
     char_to_i = {c: i for i, c in enumerate(CHARACTERS)}
 
@@ -96,6 +99,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
     shm_done = shm_aux["done"]
     shm_phi_id = shm_aux.get("phi_id")
     shm_cur_phi = shm_aux.get("cur_phi_id")
+    shm_cur_micro = shm_aux.get("cur_micro")
     pl_comb = _attach_views(shm, pl_comb_spec) if pl_comb_spec is not None else None
     pl_pbrs = _attach_views(shm, pl_pbrs_spec) if pl_pbrs_spec is not None else None
     rng = np.random.default_rng(seed + wid * 1000003)
@@ -153,6 +157,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
     in_flight_combat = np.zeros(n_local, np.bool_)
     T = 0
     last_phi_sig: list[Any] = [None] * n_local
+    last_mf_sig: list[Any] = [None] * n_local
     REAL_PROBES = ((2, 42, "AEONGLASS_BOSS"), (2, 42, "QUEEN_BOSS"), (2, 42, "TEST_SUBJECT_BOSS"))
     probe_ctr = wid * 1000000
     dead_probes: list[tuple[int, int, dict, int, int]] = []
@@ -218,11 +223,28 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                 changed.append((pos, i, base))
         return changed
 
+    def _collect_mf_jobs(idxs: list[int], t_arr: np.ndarray | None):
+        if not micro_feats or not idxs:
+            return None
+        jobs = []
+        for pos, i in enumerate(idxs):
+            e = envs[i]
+            sig = _mf_state_sig(e)
+            if sig != last_mf_sig[i]:
+                last_mf_sig[i] = sig
+                pr_e, hp_e, mhp_e, meta_e = build_mf_probes(e)
+                ti = int(t_arr[pos]) if t_arr is not None else -1
+                jobs.append((offset_w + i, ti, lg_off + i, sig, pr_e, hp_e, mhp_e, meta_e))
+        return jobs or None
+
     def _encode_dec(need_phi: bool = False):
         dec_idx = [i for i in range(n_local) if env_t[i] < T and not pending_combat[i] and not in_flight_combat[i]]
         n_comb = int(pending_combat.sum())
         if not dec_idx:
-            return dec_idx, None, None, n_comb, (1, 1, 1)
+            return dec_idx, None, None, n_comb, (1, 1, 1), None
+        if micro_feats and shm_cur_micro is not None:
+            for i in dec_idx:
+                envs[i]._micro_glob[:] = shm_cur_micro[offset_w + i]
         b_np = encode_run_batch([envs[i] for i in dec_idx])
         trim = _trim_of(b_np)
         t_arr = env_t[dec_idx].copy()
@@ -233,7 +255,8 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
             shm_buf[k][t_arr, g_arr] = v
             shm_pol[k][lg_arr] = v
         phi_meta = _phi_update_for(dec_idx, need_phi, write_step=True)
-        return dec_idx, t_arr, phi_meta, n_comb, trim
+        mf_jobs = _collect_mf_jobs(dec_idx, t_arr)
+        return dec_idx, t_arr, phi_meta, n_comb, trim, mf_jobs
 
     try:
         while True:
@@ -274,8 +297,8 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                         shm_rew[ti, gi] = 0.0
                         shm_done[ti, gi] = 0.0
                         env_t[i] = ti + 1
-                next_dec, next_t, next_phi, next_nc, next_trim = _encode_dec(need_phi)
-                conn.send((ep_stats, next_dec, next_t, next_phi, next_nc, next_trim))
+                next_dec, next_t, next_phi, next_nc, next_trim, next_mf = _encode_dec(need_phi)
+                conn.send((ep_stats, next_dec, next_t, next_phi, next_nc, next_trim, next_mf))
             elif op == "COMBAT_PREP":
                 need_shadow = bool(cmd[1])
                 stream_mode = bool(cmd[2]) if len(cmd) > 2 else False
@@ -297,6 +320,9 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                         pending_combat[i] = False
                         in_flight_combat[i] = True
                 c_envs = [envs[i] for i in active_c]
+                if micro_feats and shm_cur_micro is not None and need_shadow and c_envs:
+                    for i, e in zip(active_c, c_envs):
+                        e._micro_glob[:] = shm_cur_micro[offset_w + i]
                 if pred_lite and pl_comb is not None:
                     for i, e in zip(active_c, c_envs):
                         encode_env_lite_into(e, pl_comb, offset_w + i, pbrs=False)
@@ -359,10 +385,10 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                         pending_combat[i] = False
                         env_t[i] = ti + 1
                 if still_c:
-                    conn.send((ep_stats, True, [], None, None, int(pending_combat.sum()), (1, 1, 1)))
+                    conn.send((ep_stats, True, [], None, None, int(pending_combat.sum()), (1, 1, 1), None))
                 else:
-                    next_dec, next_t, next_phi, next_nc, next_trim = _encode_dec(need_phi)
-                    conn.send((ep_stats, False, next_dec, next_t, next_phi, next_nc, next_trim))
+                    next_dec, next_t, next_phi, next_nc, next_trim, next_mf = _encode_dec(need_phi)
+                    conn.send((ep_stats, False, next_dec, next_t, next_phi, next_nc, next_trim, next_mf))
             elif op == "COMBAT_APPLY":
                 _, active_c, fur_done, P_w, PK_w, SR_w, R_w, rt_w, prog_w, char_probs, need_phi = cmd
                 ep_stats = []
@@ -395,23 +421,27 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                         pending_combat[i] = False
                         env_t[i] = ti + 1
                 if still_c:
-                    conn.send((ep_stats, True, [], None, None, int(pending_combat.sum()), (1, 1, 1)))
+                    conn.send((ep_stats, True, [], None, None, int(pending_combat.sum()), (1, 1, 1), None))
                 else:
-                    next_dec, next_t, next_phi, next_nc, next_trim = _encode_dec(need_phi)
-                    conn.send((ep_stats, False, next_dec, next_t, next_phi, next_nc, next_trim))
+                    next_dec, next_t, next_phi, next_nc, next_trim, next_mf = _encode_dec(need_phi)
+                    conn.send((ep_stats, False, next_dec, next_t, next_phi, next_nc, next_trim, next_mf))
             elif op == "ENCODE_ALL":
                 need_phi = bool(cmd[1]) if len(cmd) > 1 else False
+                if micro_feats and shm_cur_micro is not None:
+                    for i in range(n_local):
+                        envs[i]._micro_glob[:] = shm_cur_micro[offset_w + i]
                 b_all = encode_run_batch(envs)
                 trim = _trim_of(b_all)
                 for k, v in b_all.items():
                     shm_pol[k][lg_off:lg_off + n_local] = v
                 phi_meta = _phi_update_for(list(range(n_local)), need_phi, write_step=False)
+                mf_jobs = _collect_mf_jobs(list(range(n_local)), None)
                 dp_out = dead_probes
                 dead_probes = []
                 if pred_lite:
-                    conn.send((pbrs_cur, trim, dp_out))
+                    conn.send((pbrs_cur, trim, dp_out, mf_jobs))
                 else:
-                    conn.send((phi_meta, trim, dp_out))
+                    conn.send((phi_meta, trim, dp_out, mf_jobs))
     finally:
         shm.close()
 
@@ -423,10 +453,11 @@ class ParallelMacroPool:
                  progress_mode: str, is_eg: bool, single_boss: bool = False,
                  n_groups: int = 1, pred_lite: bool = False, pin_cuda: bool = False,
                  real_combat: bool = False, real_boss_probe: bool = False,
-                 backplay_snaps: dict[str, list[dict]] | None = None, backplay_frac: float = 0.0):
+                 backplay_snaps: dict[str, list[dict]] | None = None, backplay_frac: float = 0.0,
+                 micro_feats: bool = False):
         assert n_workers >= 1 and n_envs >= n_workers
         import torch
-        from rl.macro.model import encode_run_batch
+        from rl.macro.model import MICRO_GLOB_DIM, encode_run_batch
         from rl.macro.sim import MacroRunEnv
 
         self.n_envs = n_envs
@@ -435,6 +466,7 @@ class ParallelMacroPool:
         self.pred_lite = bool(pred_lite)
         self.real_combat = bool(real_combat)
         self.real_boss_probe = bool(real_boss_probe)
+        self.micro_feats = bool(micro_feats)
         self.pbrs_per_env = horizon + 2
 
         base, rem = divmod(n_envs, n_workers)
@@ -459,6 +491,9 @@ class ParallelMacroPool:
                 w_group[w] = g
                 w_lg_off[w] = self.offsets[w] - e0
             w0 += cnt
+        self.env_group = np.empty(n_envs, np.int32)
+        for g_i, (_ws, e0, e1) in enumerate(self._groups_spec):
+            self.env_group[e0:e1] = g_i
 
         tmpl = encode_run_batch([MacroRunEnv(seed=seed, character=character)])
         off = 0
@@ -488,6 +523,8 @@ class ParallelMacroPool:
         if self.pred_lite:
             aux_items.append(("phi_id", (horizon, n_envs), "<i4"))
             aux_items.append(("cur_phi_id", (n_envs,), "<i4"))
+        if self.micro_feats:
+            aux_items.append(("cur_micro", (n_envs, MICRO_GLOB_DIM), "<f4"))
         _, off, aux_spec, _ = _alloc_block(off, aux_items)
 
         # 4. Compact PredLite combat & PBRS shm buffers (zero dicts over Pipe!)
@@ -518,6 +555,9 @@ class ParallelMacroPool:
         self.done = self.aux["done"]
         self.phi_id = self.aux.get("phi_id")
         self.cur_phi_id = self.aux.get("cur_phi_id")
+        self.cur_micro = self.aux.get("cur_micro")
+        if self.cur_micro is not None:
+            self.cur_micro.fill(0.0)
         self.pl_comb = _attach_views(self._shm, pl_comb_spec) if pl_comb_spec is not None else None
         self.pl_pbrs = _attach_views(self._shm, pl_pbrs_spec) if pl_pbrs_spec is not None else None
 
@@ -554,7 +594,8 @@ class ParallelMacroPool:
                 args=(child_c, w, self.offsets[w], w_lg_off[w], self.counts[w], seed, character,
                       progress_mode, is_eg, bool(single_boss), self.pred_lite, self.pbrs_per_env,
                       self._shm.name, buf_spec, pol_specs[g], aux_spec, pl_comb_spec, pl_pbrs_spec,
-                      self.real_combat, self.real_boss_probe, backplay_snaps, float(backplay_frac)),
+                      self.real_combat, self.real_boss_probe, backplay_snaps, float(backplay_frac),
+                      self.micro_feats),
                 daemon=True,
             )
             p.start()
@@ -573,7 +614,7 @@ class ParallelMacroPool:
                     pass
                 self._pinned_ptr = 0
             for attr in ("_shm_t", "buf_slab_t", "_pol_slab_ts", "buf", "pol_groups", "aux", "rew", "done",
-                         "phi_id", "cur_phi_id", "pl_comb", "pl_pbrs", "_shm_u8"):
+                         "phi_id", "cur_phi_id", "cur_micro", "pl_comb", "pl_pbrs", "_shm_u8"):
                 if hasattr(self, attr):
                     setattr(self, attr, None)
             try:
@@ -590,6 +631,21 @@ class ParallelMacroPool:
 
     def pol_slab(self, g_i: int):
         return self._pol_slab_ts[g_i], self._pol_gpu_specs[g_i]
+
+    def apply_micro_feats(self, results: list[tuple[int, int, int, np.ndarray]]):
+        """Write GPU-evaluated 10-d micro readiness vectors into shared `cur_micro`, `pol_groups`, and `buf`."""
+        if not results or self.cur_micro is None:
+            return
+        from rl.macro.model import BASE_GLOBAL_DIM, GLOBAL_DIM
+        buf_g = self.buf["glob"]
+        cm = self.cur_micro
+        eg = self.env_group
+        pg = self.pol_groups
+        for gi, ti, lg_i, vec in results:
+            cm[gi] = vec
+            pg[int(eg[gi])]["glob"][lg_i, BASE_GLOBAL_DIM:GLOBAL_DIM] = vec
+            if ti >= 0:
+                buf_g[ti, gi, BASE_GLOBAL_DIM:GLOBAL_DIM] = vec
 
     def encode_all(self, need_phi: bool = False):
         for c in self.conns:

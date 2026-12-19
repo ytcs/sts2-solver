@@ -59,7 +59,9 @@ CHAR_IDX = {c: i for i, c in enumerate(CHARACTERS)}
 MAX_DECK_UNIQ = 48
 MAX_RELIC_TOK = 40
 MAX_REM_ELITES = 3
-GLOBAL_DIM = 36
+BASE_GLOBAL_DIM = 36
+MICRO_GLOB_DIM = 10
+GLOBAL_DIM = BASE_GLOBAL_DIM + MICRO_GLOB_DIM
 CARD_TYPES = ("Attack", "Skill", "Power", "Status", "Curse", "Quest")
 CARD_RARITIES = ("Basic", "Common", "Uncommon", "Rare", "Ancient")
 REL_RARITIES = ("Starter", "Common", "Uncommon", "Rare", "Shop", "Ancient", "Event")
@@ -109,7 +111,8 @@ def _fast_log1p(x: int) -> float:
     return _LOG1P_LUT[x] if 0 <= x < 512 else math.log1p(max(0, x))
 
 
-def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = None) -> dict[str, np.ndarray]:
+def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = None,
+                     micro_feats: np.ndarray | None = None) -> dict[str, np.ndarray]:
     """Pack a list of MacroRunEnvs (optionally with lightweight counterfactual overrides for shadow pricing) into compact numpy tensors."""
     B = len(envs)
     char_id = np.zeros(B, np.uint8)
@@ -319,6 +322,12 @@ def encode_run_batch(envs: list[MacroRunEnv], overrides: list[dict] | None = Non
                 (cost_sum / max(1, cost_n)) / 3.0,
             )
 
+        if micro_feats is not None:
+            glob[b, BASE_GLOBAL_DIM:GLOBAL_DIM] = micro_feats[b]
+        else:
+            mg = getattr(e, "_micro_glob", None)
+            if mg is not None:
+                glob[b, BASE_GLOBAL_DIM:GLOBAL_DIM] = mg
         # State-conditioned eligible unvisited event pool (exact cache keyed by full dependency tuple!)
         rel_sig = tuple(e.relics)
         if ov is None:
