@@ -29,6 +29,11 @@ class VecEnv:
         self._res = np.zeros((n_envs, 8), np.float32)
         self._goals = np.zeros((n_envs, 2 + len(SETUP_RELICS)), np.float32)
         self._details = np.zeros((n_envs, DETAILS_COLS), np.float32)
+        self._dec_rows = np.zeros((n_envs,), np.int32)
+
+    def shape_meta(self):
+        e_max, l_max, n_dec = self._env.shape_meta(self._dec_rows)
+        return int(e_max), int(l_max), self._dec_rows[:int(n_dec)].copy()
 
     def reset(self):
         self._env.observe_all(self.obs, self.mask)
@@ -131,6 +136,9 @@ class StreamingCombatQueue:
         j = np.ascontiguousarray(job_ids, dtype=np.int32)
         sd = np.ascontiguousarray(seeds, dtype=np.uint64)
         return self._q.enqueue(sj, j, sd, self.obs, self.mask, self.slot_job, self.dec_rows)
+
+    def enqueue_from_macro(self, macro_env, idxs):
+        return self._q.enqueue_from_macro(macro_env, [int(i) for i in idxs], self.obs, self.mask, self.slot_job, self.dec_rows)
 
     def step(self, actions):
         a = np.ascontiguousarray(actions, dtype=np.int32)
