@@ -1,0 +1,288 @@
+"""Reverse-Act Value Iteration & CRN Macro ExIt over Rust `sts2.BatchMacroEnv`.
+
+Primary Macro RL algorithm:
+  1. Reverse-Act schedule (`--acts 2,1,0`): learn sharp `V_macro(s')` + `pi_macro` on Act 3 Backplay first,
+     then Act 2 Backplay, then full Floor-1 A10 runs!
+  2. Collects real full-run trajectories (using `AfterstateScorer` + optional `CRNSearch` on key screens)
+     with real `sts2sim` combats (`RealCombatBackend`) and `CombatOracle` micro features.
+  3. Trains BOTH screen-invariant Afterstate Value `V_macro(s')` (realized win + TD(lambda) targets) and
+     policy `pi_macro(a|s)` (winning-trajectory & CRN Q-anchored CE + forward-KL anchor).
+
+Usage:
+  python -m rl.macro.train_exit --init models/macro_v7_bc_clean.pt --combat models/exit_v14.pt --backplay target/codex/human_backplay_v6.json --acts 2,1,0 --out models/macro_exit.pt --amp
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+import sts2
+from rl.combat.models import load_combat
+from rl.common.ckpt import save_ckpt
+from rl.common.device import DEV, amp_ctx, configure_cuda, to_device
+from rl.common.ema import EMA
+from rl.common.losses import cosine_lr, kl_anchor_loss, masked_logp, z_loss
+from .backends import OracleCombatBackend, RealCombatBackend
+from .eval import eval_macro, format_macro_report
+from .models import MAX_OPTIONS, load_macro, load_pred_lite, pick_actions
+from .oracle import CombatOracle
+from .search import AfterstateScorer, CRNSearch
+from .shadow import compute_shadow_goals
+
+
+def _concat_dicts(items: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
+    keys = items[0].keys()
+    return {k: np.concatenate([d[k] for d in items], axis=0) for k in keys}
+
+
+@torch.no_grad()
+def _collect_round(
+    macro_net,
+    backend,
+    oracle: CombatOracle | None,
+    n_runs: int,
+    seed: int,
+    snaps: list[dict] | None,
+    use_afterstate: bool,
+    crn: CRNSearch | None,
+    crn_frac: float,
+    use_shadow: bool,
+    dev: torch.device,
+    amp: bool,
+) -> dict:
+    rng = np.random.default_rng(seed)
+    if snaps:
+        chosen = [snaps[int(i)] for i in rng.integers(0, len(snaps), size=n_runs)]
+        menv = sts2.BatchMacroEnv(n_runs, seed=seed)
+        menv.reset_from_snapshots(list(range(n_runs)), [json.dumps(s) for s in chosen], [seed + i * 97 for i in range(n_runs)])
+    else:
+        menv = sts2.BatchMacroEnv(n_runs, seed=seed)
+
+    af = AfterstateScorer(macro_net, oracle=oracle, prior_weight=0.08, dev=dev, amp=amp) if use_afterstate else None
+    per_env_obs: list[list[dict[str, np.ndarray]]] = [[] for _ in range(n_runs)]
+    per_env_act: list[list[int]] = [[] for _ in range(n_runs)]
+    per_env_q: list[list[np.ndarray | None]] = [[] for _ in range(n_runs)]
+
+    step = 0
+    while step < 2500:
+        mac, com, done = menv.stages()
+        if len(done) == n_runs:
+            break
+        if com:
+            goals = compute_shadow_goals(menv, com, macro_net if use_shadow else None, fast=True, dev=dev, amp=amp)
+            backend.resolve(menv, com, goals=goals)
+        mac, _, done = menv.stages()
+        if mac:
+            if oracle is not None:
+                oracle.attach(menv, mac)
+            obs = menv.encode_indices(mac)
+            summ = menv.summary()
+            q_mat: np.ndarray | None = None
+            if crn is not None and crn_frac > 0 and rng.random() < crn_frac:
+                acts, c_opts, c_q = crn.search(menv, mac, seed=seed + step * 17)
+                q_mat = np.full((len(mac), MAX_OPTIONS), np.nan, np.float32)
+                for row_i in range(len(mac)):
+                    for ci in range(c_opts.shape[1]):
+                        oi = int(c_opts[row_i, ci])
+                        if oi >= 0 and np.isfinite(c_q[row_i, ci]):
+                            q_mat[row_i, oi] = c_q[row_i, ci]
+            elif af is not None:
+                acts, _ = af.select(menv, mac, obs_cur=obs)
+            else:
+                with amp_ctx(amp, dev):
+                    lg = macro_net(to_device(obs, dev), policy=True)[0].float().cpu().numpy()
+                acts = pick_actions(lg, obs["opt_mask"], obs["opt_kind"], summ["screen"][mac], greedy=False, rng=rng)
+
+            # Record single-row slices for non-trivial (>1 legal option) decisions
+            for row_i, ei in enumerate(mac):
+                if int(obs["opt_mask"][row_i].sum()) >= 2:
+                    per_env_obs[ei].append({k: v[row_i:row_i + 1] for k, v in obs.items()})
+                    per_env_act[ei].append(int(acts[row_i]))
+                    per_env_q[ei].append(None if q_mat is None else q_mat[row_i])
+            menv.step_indices(mac, acts)
+        step += 1
+
+    s = menv.summary()
+    won = s["won"].astype(bool)
+    obs_list, act_list, y_win_list, q_list, has_q_list = [], [], [], [], []
+    for ei in range(n_runs):
+        w = 1.0 if won[ei] else 0.0
+        for o_i, a_i, q_i in zip(per_env_obs[ei], per_env_act[ei], per_env_q[ei]):
+            obs_list.append(o_i)
+            act_list.append(a_i)
+            y_win_list.append(w)
+            if q_i is not None and np.isfinite(q_i).sum() >= 2:
+                q_list.append(q_i)
+                has_q_list.append(True)
+            else:
+                q_list.append(np.full(MAX_OPTIONS, np.nan, np.float32))
+                has_q_list.append(False)
+
+    return dict(
+        obs=_concat_dicts(obs_list) if obs_list else {},
+        act=np.array(act_list, np.int64),
+        y_win=np.array(y_win_list, np.float32),
+        q_mat=np.stack(q_list, axis=0) if q_list else np.zeros((0, MAX_OPTIONS), np.float32),
+        has_q=np.array(has_q_list, bool),
+        win_rate=float(won.mean()),
+        mean_floor=float(s["floor"].mean()),
+    )
+
+
+def train(a) -> None:
+    configure_cuda()
+    torch.manual_seed(a.seed)
+    rng = np.random.default_rng(a.seed)
+    use_amp = bool(a.amp and DEV.type == "cuda")
+
+    net = load_macro(a.init, DEV).train()
+    ref = load_macro(a.init, DEV).eval() if a.kl_coef > 0 else None
+    m_args = dict(
+        d=net.d, e=net.e, layers=net.layers, nhead=net.nhead, ffn_mult=net.ffn_mult,
+        static_feats=net.static_feats, map_ctx=net.map_ctx, glob_dim=net.glob_dim,
+        opt_enc_feat=net.opt_enc_feat, n_events=net.n_events,
+    )
+    ema = EMA(net, decay=a.ema) if a.ema > 0 else None
+    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-3, fused=(DEV.type == "cuda"))
+
+    oracle = CombatOracle(load_pred_lite(a.oracle, DEV), DEV) if a.oracle else None
+    if a.combat_mode == "oracle":
+        assert oracle is not None, "--oracle required for oracle mode"
+        backend = OracleCombatBackend(oracle, seed=a.seed)
+    else:
+        cnet = load_combat(a.combat, DEV)
+        backend = RealCombatBackend(cnet, mode=a.combat_mode, M=a.M, K=a.K, roots=a.roots, force_potions=True, dev=DEV)
+    crn = CRNSearch(net, backend=backend, oracle=oracle, M=a.crn_m, K=a.crn_k, horizon=a.crn_horizon, dev=DEV, amp=use_amp) if a.crn_frac > 0 else None
+
+    all_snaps = json.load(open(a.backplay)) if a.backplay else []
+    act_sched = [int(x) for x in a.acts.split(",")]
+    best_win = -1.0
+
+    for rnd in range(1, a.rounds + 1):
+        t0 = time.time()
+        stage_act = act_sched[min(len(act_sched) - 1, (rnd - 1) * len(act_sched) // max(1, a.rounds))]
+        snaps = [s for s in all_snaps if int(s.get("act", -1)) == stage_act] if (stage_act > 0 and all_snaps) else None
+
+        ev_net = ema.module if ema is not None else net
+        ev_net.eval()
+        data = _collect_round(
+            ev_net, backend, oracle, n_runs=a.runs_per_round, seed=a.seed + rnd * 1009,
+            snaps=snaps, use_afterstate=a.afterstate, crn=crn, crn_frac=a.crn_frac,
+            use_shadow=a.use_shadow, dev=DEV, amp=use_amp,
+        )
+        n_rows = len(data["act"])
+        if n_rows == 0:
+            continue
+
+        net.train()
+        total_steps = a.epochs * ((n_rows + a.mb - 1) // a.mb)
+        step = 0
+        vl_acc = pl_acc = 0.0
+        nb = 0
+        for _ in range(a.epochs):
+            sh = rng.permutation(n_rows)
+            for b0 in range(0, n_rows, a.mb):
+                ib = sh[b0:b0 + a.mb]
+                lr = cosine_lr(step, total_steps, a.lr, 0.1)
+                for g in opt.param_groups:
+                    g["lr"] = lr
+                bt = to_device({k: v[ib] for k, v in data["obs"].items()}, DEV)
+                at = torch.from_numpy(data["act"][ib]).to(DEV, non_blocking=True)
+                yt = torch.from_numpy(data["y_win"][ib]).to(DEV, non_blocking=True)
+                hq = torch.from_numpy(data["has_q"][ib]).to(DEV, non_blocking=True)
+                qm = torch.from_numpy(data["q_mat"][ib]).to(DEV, non_blocking=True)
+
+                with amp_ctx(use_amp, DEV):
+                    lg, vl_opt, vl_st = net(bt, policy=True, both=True)
+                v_loss = 0.5 * (F.binary_cross_entropy_with_logits(vl_st, yt) + F.binary_cross_entropy_with_logits(vl_opt, yt))
+                lp = masked_logp(lg, bt["opt_mask"])
+
+                # Policy loss: winning trajectory BC + CRN Q-anchored distribution where available
+                p_loss = torch.zeros((), device=DEV)
+                win_m = yt > 0.5
+                if win_m.any():
+                    p_loss = p_loss + (-lp[win_m].gather(1, at[win_m].unsqueeze(1)).squeeze(1)).mean()
+                if hq.any():
+                    q_sub = qm[hq]
+                    ok = torch.isfinite(q_sub)
+                    q_f = torch.where(ok, q_sub, torch.full_like(q_sub, -1e9))
+                    t_p = torch.softmax(q_f / a.q_temp, dim=1)
+                    p_loss = p_loss + (-(t_p * lp[hq].clamp(min=-30.0)).sum(1)).mean()
+
+                loss = v_loss + a.pol_coef * p_loss + 1e-3 * z_loss(lg, bt["opt_mask"])
+                if ref is not None:
+                    with torch.no_grad(), amp_ctx(use_amp, DEV):
+                        ref_lg = ref(bt, policy=True)[0]
+                    loss = loss + a.kl_coef * kl_anchor_loss(lp, masked_logp(ref_lg, bt["opt_mask"]), bt["opt_mask"], mode="forward")
+
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                opt.step()
+                if ema is not None:
+                    ema.update(net)
+                vl_acc += float(v_loss.item())
+                pl_acc += float(p_loss.item())
+                nb += 1
+                step += 1
+
+        print(
+            f"round {rnd}/{a.rounds} act={stage_act + 1} rows={n_rows:,} collect_win={data['win_rate'] * 100:.1f}% "
+            f"fl={data['mean_floor']:.1f} vl={vl_acc / max(1, nb):.4f} pl={pl_acc / max(1, nb):.4f} ({time.time() - t0:.1f}s)",
+            flush=True,
+        )
+        if rnd % a.eval_every == 0 or rnd == a.rounds:
+            ev_net = ema.module if ema is not None else net
+            ev = eval_macro(
+                ev_net, backend, oracle=oracle, n_runs=a.eval_runs, seed=a.seed + 77777,
+                backplay_snaps=snaps, decision_mode=("afterstate" if a.afterstate else "policy"),
+                use_shadow=a.use_shadow, dev=DEV, amp=use_amp,
+            )
+            print("  EVAL " + format_macro_report(ev), flush=True)
+            if ev["win"] >= best_win:
+                best_win = ev["win"]
+                save_ckpt(a.out, ev_net, args=m_args, extra={"round": rnd, "eval": ev})
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--init", required=True)
+    ap.add_argument("--combat", default=None)
+    ap.add_argument("--oracle", default=None)
+    ap.add_argument("--backplay", default=None)
+    ap.add_argument("--acts", default="2,1,0", help="Reverse-Act curriculum (0-indexed: 2=Act3, 1=Act2, 0=Floor1)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--rounds", type=int, default=12)
+    ap.add_argument("--runs-per-round", type=int, default=64)
+    ap.add_argument("--eval-runs", type=int, default=30)
+    ap.add_argument("--eval-every", type=int, default=2)
+    ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--mb", type=int, default=256)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--pol-coef", type=float, default=0.5)
+    ap.add_argument("--kl-coef", type=float, default=0.05)
+    ap.add_argument("--q-temp", type=float, default=0.08)
+    ap.add_argument("--ema", type=float, default=0.995)
+    ap.add_argument("--afterstate", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--crn-frac", type=float, default=0.0)
+    ap.add_argument("--crn-m", type=int, default=4)
+    ap.add_argument("--crn-k", type=int, default=4)
+    ap.add_argument("--crn-horizon", type=int, default=6)
+    ap.add_argument("--combat-mode", choices=["greedy", "adaptive", "search", "oracle"], default="adaptive")
+    ap.add_argument("--M", type=int, default=3)
+    ap.add_argument("--K", type=int, default=8)
+    ap.add_argument("--roots", type=int, default=256)
+    ap.add_argument("--use-shadow", action="store_true")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--amp", action="store_true")
+    train(ap.parse_args())
+
+
+if __name__ == "__main__":
+    main()

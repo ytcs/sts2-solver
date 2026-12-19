@@ -1,0 +1,214 @@
+"""Uniform combat resolution backends over Rust `sts2.BatchMacroEnv` (zero JSON!).
+
+- `RealCombatBackend`: executes exact `sts2sim` combats via `StreamingCombatQueue.enqueue_from_macro`
+  (greedy) and/or `FastSearch.run_from_macro` (adaptive / full search), ALWAYS wiring `goals -> worth`
+  and `force_potions=True`.
+- `OracleCombatBackend`: ultra-fast GPU surrogate resolver sampling combat outcomes from `CombatOracle`.
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+import numpy as np
+import torch
+
+import sts2
+from rl.combat import heads as H
+from rl.combat.search import FastSearch
+from rl.common.cuda_graph import BucketedGraphRunner
+from rl.common.device import DEV
+from .models import MAX_POTIONS
+from .oracle import CombatOracle
+
+
+class CombatBackend(Protocol):
+    def resolve(self, menv: sts2.BatchMacroEnv, combat_idxs: list[int], goals: dict[str, np.ndarray] | None = None) -> None: ...
+
+
+class RealCombatBackend:
+    """Zero-JSON real `sts2sim` combat backend supporting `greedy`, `adaptive`, and `search` modes."""
+
+    def __init__(
+        self,
+        combat_net,
+        mode: str = "adaptive",
+        roll_net=None,
+        n_slots: int = 256,
+        max_steps: int = 600,
+        M: int = 3,
+        K: int = 8,
+        roots: int = 256,
+        cover: bool = False,
+        futures: int = 0,
+        exact_turn: bool = False,
+        conf_skip: float = 1.0,
+        sh: bool = False,
+        force_potions: bool = True,
+        amp: bool = True,
+        dev: torch.device = DEV,
+    ):
+        assert mode in ("greedy", "adaptive", "search"), mode
+        self.net = combat_net.to(dev).eval()
+        self.mode = mode
+        self.dev = dev
+        self.amp = bool(amp and dev.type == "cuda")
+        self.is_eg = bool(getattr(self.net, "entity_goals", False))
+        self.q = sts2.StreamingCombatQueue(n_slots=n_slots, max_steps=max_steps, turn_cap=H.TURN_CAP, pin_cuda=(dev.type == "cuda"))
+        self._graphs: dict[tuple[int, int, bool], BucketedGraphRunner] = {}
+        self.fs = (
+            FastSearch(
+                self.net, roll_net=roll_net, M=M, K=K, max_steps=max_steps, roots=roots,
+                amp=self.amp, cover=cover, futures=futures, exact_turn=exact_turn,
+                conf_skip=conf_skip, sh=sh, force_potions=force_potions,
+            )
+            if mode in ("adaptive", "search")
+            else None
+        )
+        self.n_greedy = 0
+        self.n_search = 0
+
+    def _get_runner(self, E_b: int, L_b: int, has_dec: bool) -> BucketedGraphRunner:
+        key = (E_b, L_b, has_dec)
+        r = self._graphs.get(key)
+        if r is None:
+            if self.is_eg:
+                def _fn(o, m, hk, gw, pk, rg):
+                    gs = dict(hp_knots=hk, global_w=gw, pot_keep=pk, relic_goals=rg)
+                    return self.net(o, m, value=False, goals=gs, E=E_b, L=L_b, has_dec=has_dec)[0].argmax(dim=-1).to(torch.int32)
+            else:
+                def _fn(o, m):
+                    return self.net(o, m, value=False, E=E_b, L=L_b, has_dec=has_dec)[0].argmax(dim=-1).to(torch.int32)
+            r = BucketedGraphRunner(_fn, buckets=(16, 32, 64, 128, 256, 512), dev=self.dev, amp=self.amp, use_graphs=(self.dev.type == "cuda"))
+            self._graphs[key] = r
+        return r
+
+    @torch.no_grad()
+    def _resolve_greedy(self, menv: sts2.BatchMacroEnv, idxs: list[int], goals: dict[str, np.ndarray] | None) -> None:
+        if not idxs:
+            return
+        self.n_greedy += len(idxs)
+        self.q.clear()
+        g_by_ei: dict[int, int] = {ei: pos for pos, ei in enumerate(idxs)}
+        g_t = {k: torch.as_tensor(v, dtype=torch.float32, device=self.dev) for k, v in goals.items()} if (self.is_eg and goals is not None) else None
+        if self.is_eg and g_t is None:
+            g_np = H.sample_goals(np.random.default_rng(0), len(idxs), sts2.SETUP_RELICS, mode="macro")
+            g_t = {k: torch.from_numpy(v).to(self.dev) for k, v in g_np.items()}
+
+        active, _, E_max, L_max, n_dec = self.q.enqueue_from_macro(menv, idxs)
+        done_ids: list[int] = []
+        done_ocs: list[np.ndarray] = []
+        done_hps: list[np.ndarray] = []
+        done_det: list[np.ndarray] = []
+
+        def _drain():
+            if self.q.completed_count() > 0:
+                jids, ocs, hps, dts, _, _ = self.q.drain_done()
+                done_ids.extend(int(x) for x in jids)
+                done_ocs.append(ocs.astype(np.int8))
+                done_hps.append(hps.astype(np.int32))
+                done_det.append(dts)
+
+        _drain()
+        while active > 0:
+            E_b = 8 if E_max > 4 else 4
+            L_b = 64 if L_max > 32 else 32
+            has_dec = n_dec > 0
+            ot = (self.q.obs_t[:active] if self.q._pinned else torch.from_numpy(self.q.obs[:active])).to(self.dev, non_blocking=True)
+            mt = (self.q.mask_t[:active] if self.q._pinned else torch.from_numpy(self.q.mask[:active])).to(self.dev, non_blocking=True)
+            if self.is_eg and g_t is not None:
+                pos_arr = np.array([g_by_ei[int(j)] for j in self.q.slot_job[:active]], dtype=np.int64)
+                pt = torch.from_numpy(pos_arr).to(self.dev, non_blocking=True)
+                ins = [ot, mt, g_t["hp_knots"][pt], g_t["global_w"][pt], g_t["pot_keep"][pt], g_t["relic_goals"][pt]]
+            else:
+                ins = [ot, mt]
+            acts = self._get_runner(E_b, L_b, has_dec).run((E_b, L_b, has_dec), ins, active)[0].cpu().numpy()
+            active, _, E_max, L_max, n_dec = self.q.step(acts)
+            _drain()
+
+        if done_ids:
+            menv.apply_combat_rows(done_ids, np.concatenate(done_ocs), np.concatenate(done_hps), np.concatenate(done_det, axis=0))
+
+    def _resolve_search(self, menv: sts2.BatchMacroEnv, idxs: list[int], goals: dict[str, np.ndarray] | None) -> None:
+        if not idxs:
+            return
+        assert self.fs is not None
+        self.n_search += len(idxs)
+        if goals is None and self.is_eg:
+            goals = H.sample_goals(np.random.default_rng(0), len(idxs), sts2.SETUP_RELICS, mode="macro")
+        # `FastSearch.run_from_macro` automatically wires `worth = H.goals_to_worth(goals, max_hps)`!
+        res = self.fs.run_from_macro(menv, idxs, goals=goals)
+        ocs = np.rint(res[:, 1]).astype(np.int8)
+        hps = np.rint(res[:, 6]).astype(np.int32)
+        menv.apply_combat_rows(idxs, ocs, hps, self.fs.details)
+
+    def resolve(self, menv: sts2.BatchMacroEnv, combat_idxs: list[int], goals: dict[str, np.ndarray] | None = None) -> None:
+        if not combat_idxs:
+            return
+        if self.mode == "greedy":
+            self._resolve_greedy(menv, combat_idxs, goals)
+            return
+        if self.mode == "search":
+            self._resolve_search(menv, combat_idxs, goals)
+            return
+        # Adaptive: Bosses (kind==2), Elites (kind==1), or low-HP hallways (<55% HP) use FastSearch; safe hallways use greedy
+        summ = menv.summary()
+        hp_arr, mhp_arr = summ["hp"], np.maximum(summ["max_hp"], 1)
+        meta = {ei: (k, act, bp) for ei, k, act, bp in menv.pending_combat_meta(combat_idxs)}
+        s_pos, g_pos = [], []
+        for pos, ei in enumerate(combat_idxs):
+            k, _, _ = meta.get(ei, (0, 0, 0))
+            if k >= 1 or (float(hp_arr[ei]) / float(mhp_arr[ei]) < 0.55):
+                s_pos.append(pos)
+            else:
+                g_pos.append(pos)
+        if g_pos:
+            g_idxs = [combat_idxs[p] for p in g_pos]
+            g_sub = {k: v[g_pos] for k, v in goals.items()} if goals is not None else None
+            self._resolve_greedy(menv, g_idxs, g_sub)
+        if s_pos:
+            s_idxs = [combat_idxs[p] for p in s_pos]
+            s_sub = {k: v[s_pos] for k, v in goals.items()} if goals is not None else None
+            self._resolve_search(menv, s_idxs, s_sub)
+
+
+class OracleCombatBackend:
+    """Ultra-fast GPU surrogate combat resolver using `CombatOracle` (`PredLiteNet`) for fast proposals/ablation."""
+
+    def __init__(self, oracle: CombatOracle, seed: int = 0):
+        self.oracle = oracle
+        self.rng = np.random.default_rng(seed)
+
+    def resolve(self, menv: sts2.BatchMacroEnv, combat_idxs: list[int], goals: dict[str, np.ndarray] | None = None) -> None:
+        if not combat_idxs:
+            return
+        # Use first oracle probe per env (actual pending encounter approximated by oracle hallway/boss/elite)
+        pl_dict, _ = menv.encode_oracle_probes(combat_idxs)
+        n = len(combat_idxs)
+        # First probe of each env is at uniform stride if we just build 1-per-env from pending meta;
+        # `encode_oracle_probes` returns ~6-8 probes/env; use hallway/elite/boss matching pending kind
+        P_all, PK_all, SR_all, R_all = self.oracle.predict_batch(pl_dict)
+        meta = {ei: (k, act, bp) for ei, k, act, bp in menv.pending_combat_meta(combat_idxs)}
+        summ = menv.summary()
+        # Sample outcomes cleanly from matching probe rows (stride ~= len(P_all) // n)
+        stride = max(1, len(P_all) // max(1, n))
+        ocs = np.empty(n, np.int8)
+        hps = np.empty(n, np.int32)
+        det = np.zeros((n, sts2.DETAILS_COLS), np.float32)
+        n_sr = len(sts2.SETUP_RELICS)
+        off_pot = 16 + n_sr
+        for i, ei in enumerate(combat_idxs):
+            k, _, _ = meta.get(ei, (0, 0, 0))
+            base_row = min(len(P_all) - 1, i * stride + (0 if k == 0 else (1 if k == 1 else min(stride - 1, 2))))
+            p = P_all[base_row]
+            p = p / max(float(p.sum()), 1e-8)
+            cls = int(self.rng.choice(len(p), p=p))
+            if cls == 0:
+                ocs[i] = -1
+                hps[i] = 0
+            else:
+                ocs[i] = 1
+                hps[i] = int(min(int(summ["max_hp"][ei]), max(1, round(float(H.CENTERS0[cls])))))
+            # Preserve potions unless low-prob win; write sentinel -1 for empty slots
+            det[i, off_pot:off_pot + MAX_POTIONS] = -1.0
+        menv.apply_combat_rows(combat_idxs, ocs, hps, det)
