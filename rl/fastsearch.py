@@ -665,9 +665,9 @@ class FastSearch:
         job_scen = np.ascontiguousarray(job_scen, np.uint32)
         job_seed = np.ascontiguousarray(job_seed, np.uint64)
         nj = len(job_scen)
-        sj = [json.dumps(s) for s in scenarios]
+        sj = [s if isinstance(s, str) else json.dumps(s) for s in scenarios]
         # Longest-first job scheduling (Act 2 Boss -> Act 1 Boss -> Act 0 Boss -> Elite -> Hallway) eliminates tail-drain stragglers!
-        if nj > self.roots and len(scenarios) > 1:
+        if nj > self.roots and len(scenarios) > 1 and isinstance(scenarios[0], dict):
             sc_prio = [
                 (2 if "BOSS" in s.get("encounter", "") else (1 if "ELITE" in s.get("encounter", "") else 0)) * 10 + int(s.get("act", 0))
                 for s in scenarios

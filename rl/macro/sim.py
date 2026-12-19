@@ -2605,7 +2605,9 @@ class RealCombatBackend:
     def __init__(self, net, device=None, use_search: bool = False, M: int = 3, K: int = 8, cover: bool = False,
                  exact_turn: bool = False, batch: int = 256, record: bool = False,
                  adaptive_search: bool = False, deep_K: int = 32, futures: int = 0,
-                 roll_net=None, conf_skip: float = 1.0, pred_net=None, record_exit: bool = False, sh: bool = False):
+                 roll_net=None, conf_skip: float = 1.0, pred_net=None, record_exit: bool = False, sh: bool = False,
+                 boss_search: bool = False, boss_K: int = 8, boss_M: int = 2, boss_futures: int = 24,
+                 boss_conf_skip: float = 0.92, boss_min_act: int = 0):
         from model import DEV, EntityTransformer
         self.net = net.eval()
         self.roll_net = roll_net.eval() if roll_net is not None else None
@@ -2617,6 +2619,13 @@ class RealCombatBackend:
         self.futures = int(futures)
         self.conf_skip = float(conf_skip)
         self.sh = bool(sh)
+        self.boss_search = bool(boss_search)
+        self.boss_K = int(boss_K)
+        self.boss_M = int(boss_M)
+        self.boss_futures = int(boss_futures)
+        self.boss_conf_skip = float(boss_conf_skip)
+        self.boss_min_act = int(boss_min_act)
+        self._boss_pending: list[tuple[int, Any, dict[str, np.ndarray] | None, int]] = []
         self.pred_backend = PredictorBackend(pred_net, device=self.device, shuffles=1) if pred_net is not None else None
         self.batch = batch
         self.record = record
@@ -2905,6 +2914,7 @@ class RealCombatBackend:
             q.clear()
         self._sq_metas = [(0, 0, 1, 1, 0), (0, 0, 1, 1, 0)]
         self._stream_rr = 0
+        self._boss_pending.clear()
         if self.is_eg and (self._stream_g is None or self._stream_n != n_envs):
             self._stream_n = int(n_envs)
             self._stream_g = {
@@ -2915,20 +2925,36 @@ class RealCombatBackend:
             }
 
     def stream_active(self) -> int:
-        if self._sq_metas is None:
-            return 0
-        return int(self._sq_metas[0][0] + self._sq_metas[1][0])
+        base = int(self._sq_metas[0][0] + self._sq_metas[1][0]) if self._sq_metas is not None else 0
+        return base + len(self._boss_pending)
 
     def stream_enqueue(self, job_ids: np.ndarray, scens: list, room_meta: list[tuple[str, int, int]],
                        sub_goals: dict[str, np.ndarray] | None, seeds: np.ndarray):
-        """Enqueue newly entered real combats into the lighter of the two 256-slot persistent queues."""
+        """Enqueue newly entered real combats into streaming queues (or shallow Boss FastSearch when `boss_search=True`)."""
         import torch
         n = len(scens)
         if n == 0:
             return
+        g_np = (sub_goals if sub_goals is not None else self._default_room_goals_meta(room_meta)) if self.is_eg else None
+        if self.boss_search:
+            boss_i = [i for i, (kind, act, _bp) in enumerate(room_meta) if kind == "boss" and act >= self.boss_min_act]
+            if boss_i:
+                bset = set(boss_i)
+                for i in boss_i:
+                    gi = ({k: v[i] for k, v in g_np.items()} if g_np is not None else None)
+                    self._boss_pending.append((int(job_ids[i]), scens[i], gi, int(seeds[i])))
+                keep = [i for i in range(n) if i not in bset]
+                if not keep:
+                    return
+                k_arr = np.asarray(keep, np.int64)
+                job_ids = np.asarray(job_ids)[k_arr]
+                scens = [scens[i] for i in keep]
+                seeds = np.asarray(seeds)[k_arr]
+                if g_np is not None:
+                    g_np = {k: v[k_arr] for k, v in g_np.items()}
+                n = len(scens)
         qs = self._ensure_sq()
-        if self.is_eg and self._stream_g is not None:
-            g_np = sub_goals if sub_goals is not None else self._default_room_goals_meta(room_meta)
+        if self.is_eg and self._stream_g is not None and g_np is not None:
             j_t = torch.from_numpy(np.asarray(job_ids, np.int64)).to(self.device, non_blocking=True)
             for k, v in g_np.items():
                 self._stream_g[k][j_t] = torch.from_numpy(v).to(self.device, non_blocking=True)
@@ -2950,6 +2976,28 @@ class RealCombatBackend:
             h = 0 if ac0 <= ac1 else 1
             self._sq_metas[h] = qs[h].enqueue(scens, job_ids, seeds)
 
+    def _flush_boss_search(self):
+        """Resolve all queued Boss fights in a single batched GPU shallow FastSearch call."""
+        pend = self._boss_pending
+        self._boss_pending = []
+        m = len(pend)
+        j_arr = np.array([p[0] for p in pend], dtype=np.int32)
+        sc_list = [p[1] for p in pend]
+        sd_arr = np.array([p[3] for p in pend], dtype=np.uint64)
+        g_b = None
+        if self.is_eg and pend[0][2] is not None:
+            g_b = {k: np.stack([p[2][k] for p in pend], axis=0) for k in pend[0][2]}
+        fs = self._get_fs(
+            no_w=True, M=self.boss_M, K=self.boss_K, cover=True, exact_turn=True,
+            futures=self.boss_futures, conf_skip=self.boss_conf_skip, groups=(1 if m < 32 else 2),
+        )
+        res = fs.run(sc_list, np.arange(m, dtype=np.uint32), sd_arr, goals=g_b)
+        oc = np.rint(res[:, 1]).astype(np.int32)
+        won = (oc == 1) | (oc == 5)
+        hp = np.where(won, np.rint(res[:, 6]).astype(np.int32), 0)
+        det = fs.details.astype(np.float32)
+        return j_arr, oc, hp, det
+
     def stream_step_until(self, min_done: int = 48, max_iters: int = 16):
         """Step persistent 2-half streaming queues with Rust/GPU overlap until >= `min_done` fights complete."""
         import torch
@@ -2958,6 +3006,8 @@ class RealCombatBackend:
         metas = self._sq_metas
         g_t = self._stream_g if self.is_eg else None
         tot_ac = metas[0][0] + metas[1][0]
+        if self._boss_pending and (len(self._boss_pending) >= 24 or tot_ac == 0):
+            return self._flush_boss_search()
         tot_done = metas[0][1] + metas[1][1]
         if tot_ac > 0 and tot_done < min_done:
             with torch.no_grad():
