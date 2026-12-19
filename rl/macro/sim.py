@@ -1379,6 +1379,8 @@ class MacroRunEnv:
                             _walk(sub_e if isinstance(sub_e, list) else [sub_e], w / n_c)
 
             _walk(efs, 1.0)
+            if hp_d < 0.0 and (-hp_d) >= self.hp:
+                risk_sig = max(risk_sig, 1.0)
             if ev_id == "Trial" and opt_key == "DOUBLE_DOWN":
                 hp_d = -1000.0
                 risk_sig = 2.0
@@ -1530,9 +1532,10 @@ class MacroRunEnv:
         self.screen = "EVENT"
         self.stage = "decision"
         dmg = self._abyssal_dmg
+        lethal = 1.0 if (dmg - 2) >= self.hp else 0.0
         self.options = [
             RunOption("EVENT", payload=("AbyssalBaths", "LEAVE", []), event_id=eid),
-            RunOption("EVENT", payload=("AbyssalBaths", "LINGER", [{"abyssal_linger": dmg}]), event_id=eid, nums=(0, -dmg / 40.0, 2.0 / 15.0, 0, 0, 0)),
+            RunOption("EVENT", payload=("AbyssalBaths", "LINGER", [{"abyssal_linger": dmg}]), event_id=eid, nums=(0, -dmg / 40.0, 2.0 / 15.0, 0, 0, lethal)),
         ]
 
     def _open_slippery_step(self):
@@ -1547,11 +1550,12 @@ class MacroRunEnv:
         self._slippery_card_idx = idx
         c = self.deck[idx]
         dmg = self._slippery_dmg
+        lethal = 1.0 if dmg >= self.hp else 0.0
         self.screen = "EVENT"
         self.stage = "decision"
         self.options = [
             RunOption("EVENT", payload=("SlipperyBridge", "OVERCOME", [{"remove_idx": idx}]), card_id=CARD_ID[c.cid] + 1, event_id=eid, nums=(0, 0, 0, 0, -1.0, 0)),
-            RunOption("EVENT", payload=("SlipperyBridge", "HOLD_ON", [{"slippery_hold": dmg}]), event_id=eid, nums=(0, -dmg / 40.0, 0, 0, 0, 0)),
+            RunOption("EVENT", payload=("SlipperyBridge", "HOLD_ON", [{"slippery_hold": dmg}]), event_id=eid, nums=(0, -dmg / 40.0, 0, 0, 0, lethal)),
         ]
 
     def _run_crystal_sphere(self, mode: str, cost: int, clicks: int, avoid_curse_strict: bool):

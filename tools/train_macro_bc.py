@@ -434,7 +434,7 @@ def extract_run(raw_path: str, known_cards: set[str], known_relics: set[str],
                                 tail_key = chosen_oid.rsplit(".", 1)[-1].upper() if chosen_oid else ""
                                 act_idx = next(
                                     (k for k, o in enumerate(env.options) if str(o.payload[1]).upper() == tail_key),
-                                    chosen_oi if (0 <= chosen_oi < len(env.options)) else -1,
+                                    -1,
                                 )
                                 if 0 <= act_idx < len(env.options):
                                     _record(act_idx, "EVENT")
