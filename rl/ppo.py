@@ -321,6 +321,95 @@ def make_net(a):
     return net, args
 
 
+@torch.no_grad()
+def _build_curriculum_pool(net, scenarios, rng, seed=7001, max_steps=600, batch=512, easy_floor=0.15):
+    """Dynamic difficulty curriculum (Prioritized Level Replay): shift easy solved fights down to `easy_floor`
+    while upsampling frontier losses & close wins (especially long/hard Boss & Elite fights). Zero card/relic heuristics."""
+    was_train = net.training
+    net.eval()
+    is_tx = isinstance(net, EntityTransformer)
+    is_eg = is_tx and net.entity_goals
+    if is_tx:
+        net.sync_eval_caches()
+    n_tot = len(scenarios)
+    use_amp = (DEV.type == "cuda")
+    oc_all = np.zeros(n_tot, np.int8)
+    hp_lost = np.zeros(n_tot, np.float32)
+    p0_all = np.zeros(n_tot, np.float32)
+    chunk = min(batch, n_tot)
+    for s0 in range(0, n_tot, chunk):
+        sub = scenarios[s0:s0 + chunk]
+        m = len(sub)
+        env = sts2.VecEnv(m, sub, seed=seed + s0, max_steps=max_steps, win=H.WIN, loss=H.LOSS,
+                          hp_bonus=H.HP_BONUS, round_robin=True, turn_cap=H.TURN_CAP)
+        obs, mask = env.reset()
+        if is_eg:
+            g_np = H.sample_goals(np.random.default_rng(0), m, sts2.SETUP_RELICS, max_potions=POT_K, mode="linear")
+            g_t = _goals_to_dev(g_np, dev=DEV)
+        else:
+            pr_t = torch.from_numpy(np.broadcast_to(H.DEFAULT_LINEAR_PRICE[None, :], (m, H.PRICE_DIM)).copy()).to(DEV)
+        shp0 = _host_shape_kwargs(obs, DEV) if is_tx else {}
+        ot0 = torch.from_numpy(obs).to(DEV, non_blocking=True)
+        with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
+            ol0 = net.heads_out(ot0, goals=g_t, **shp0) if is_eg else (net.heads_out(ot0, price=pr_t, **shp0) if is_tx else net.heads_out(ot0))
+        p0_all[s0:s0 + m] = 1.0 - torch.softmax(ol0.float(), 1)[:, 0].cpu().numpy()
+
+        finished = np.zeros(m, bool)
+        steps = 0
+        while not finished.all() and steps < max_steps + 5:
+            acts = np.zeros(m, np.int32)
+            active = np.flatnonzero(~finished)
+            ob_b = obs[active]
+            shp = _host_shape_kwargs(ob_b, DEV) if is_tx else {}
+            ot = torch.from_numpy(ob_b).to(DEV, non_blocking=True)
+            mt = torch.from_numpy(mask[active]).to(DEV, non_blocking=True)
+            with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=use_amp):
+                if is_eg:
+                    lg = net(ot, mt, value=False, goals={k: v[active] for k, v in g_t.items()}, **shp)[0]
+                elif is_tx:
+                    lg = net(ot, mt, value=False, price=pr_t[active], **shp)[0]
+                else:
+                    lg = net(ot, mt, value=False)[0]
+            acts[active] = lg.argmax(1).cpu().numpy().astype(np.int32)
+            obs, mask, _r, done, info = env.step(acts)
+            newly = (~finished) & (done > 0)
+            if newly.any():
+                ei = env.episode_info()
+                oc_all[s0 + np.flatnonzero(newly)] = info["outcome"][newly]
+                mx = np.maximum(ei["max_hp_end"][newly], 1.0)
+                hp0 = np.array([float(sub[i].get("hp", sub[i].get("max_hp", 80))) for i in np.flatnonzero(newly)], np.float32)
+                hp_lost[s0 + np.flatnonzero(newly)] = np.maximum(0.0, hp0 - ei["hp_end_abs"][newly]) / mx
+                finished[newly] = True
+            steps += 1
+    if was_train:
+        net.train()
+
+    pool = []
+    n_easy = n_easy_kept = n_close = n_floss = n_xloss = 0
+    for i, sc in enumerate(scenarios):
+        won = (oc_all[i] == 1)
+        p0 = float(p0_all[i])
+        if not won:
+            if p0 >= 0.03:
+                pool.extend([sc] * 6)
+                n_floss += 1
+            else:
+                pool.extend([sc] * 2)
+                n_xloss += 1
+        elif hp_lost[i] >= 0.25 or p0 < 0.85:
+            pool.extend([sc] * 3)
+            n_close += 1
+        else:
+            n_easy += 1
+            if rng.random() < easy_floor:
+                pool.append(sc)
+                n_easy_kept += 1
+    if not pool:
+        pool = list(scenarios)
+    stats = f"pool {n_tot}->{len(pool)} (easy={n_easy} kept {n_easy_kept}, close={n_close}x3, frontier_loss={n_floss}x6, extreme_loss={n_xloss}x2)"
+    return pool, stats
+
+
 def save_ckpt(path, net, net_args, step, extra=None):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     payload = {"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "args": net_args, "ppo_step": step}
@@ -364,21 +453,37 @@ def train(a):
     n_groups = 2 if (N >= 64 and N % 2 == 0) else 1
     ng = N // n_groups
     roll_runner = _RolloutGraphRunner(net, ng, is_eg, amp, DEV) if use_cg else None
-    envs_g = [
-        sts2.VecEnv(ng, scenarios, seed=a.seed + g * 1000003, max_steps=a.max_steps, win=H.WIN, loss=H.LOSS, hp_bonus=H.HP_BONUS, round_robin=False, turn_cap=H.TURN_CAP)
-        for g in range(n_groups)
-    ]
-    obs_g, mask_g = [], []
-    _pinned_ptrs = []
-    for ev_i in envs_g:
-        if DEV.type == "cuda":
-            for arr in (ev_i.obs, ev_i.mask):
-                ptr = int(arr.ctypes.data)
-                if int(torch.cuda.cudart().cudaHostRegister(ptr, arr.nbytes, 0)) == 0:
-                    _pinned_ptrs.append(ptr)
-        o_i, m_i = ev_i.reset()
-        obs_g.append(o_i)
-        mask_g.append(m_i)
+    envs_g, obs_g, mask_g, _pinned_ptrs = [], [], [], []
+
+    def _reset_envs(scen_pool, seed_off=0):
+        for ptr in _pinned_ptrs:
+            try:
+                torch.cuda.cudart().cudaHostUnregister(ptr)
+            except Exception:
+                pass
+        _pinned_ptrs.clear()
+        envs_g.clear()
+        obs_g.clear()
+        mask_g.clear()
+        for g in range(n_groups):
+            ev_i = sts2.VecEnv(ng, scen_pool, seed=a.seed + seed_off + g * 1000003, max_steps=a.max_steps,
+                               win=H.WIN, loss=H.LOSS, hp_bonus=H.HP_BONUS, round_robin=False, turn_cap=H.TURN_CAP)
+            if DEV.type == "cuda":
+                for arr in (ev_i.obs, ev_i.mask):
+                    ptr = int(arr.ctypes.data)
+                    if int(torch.cuda.cudart().cudaHostRegister(ptr, arr.nbytes, 0)) == 0:
+                        _pinned_ptrs.append(ptr)
+            o_i, m_i = ev_i.reset()
+            envs_g.append(ev_i)
+            obs_g.append(o_i)
+            mask_g.append(m_i)
+
+    init_pool = scenarios
+    if a.curriculum_every > 0 and a.init:
+        t_c = time.time()
+        init_pool, c_stats = _build_curriculum_pool(net, scenarios, rng, seed=a.seed + 7001, max_steps=a.max_steps, easy_floor=a.easy_floor)
+        print(f"  [curriculum upd 0, {time.time() - t_c:.1f}s] {c_stats}", flush=True)
+    _reset_envs(init_pool, seed_off=0)
     step_pool = concurrent.futures.ThreadPoolExecutor(1) if n_groups > 1 else None
     best_eval_s = -1e9
     best_eval_brier = 1e9
@@ -907,6 +1012,13 @@ def train(a):
             if ema_net is not None:
                 stem, ext = os.path.splitext(a.out)
                 save_ckpt(f"{stem}_ema{ext}", ema_net, net_args, total_steps, extra=vars(a))
+        if a.curriculum_every > 0 and upd % a.curriculum_every == 0 and upd < a.updates and not stop_early:
+            t_c = time.time()
+            cur_net = ema_net if ema_net is not None else net
+            new_pool, c_stats = _build_curriculum_pool(cur_net, scenarios, rng, seed=a.seed + 7001 + upd * 131, max_steps=a.max_steps, easy_floor=a.easy_floor)
+            _reset_envs(new_pool, seed_off=upd * 97)
+            print(f"  [curriculum upd {upd}, {time.time() - t_c:.1f}s] {c_stats}", flush=True)
+
         if stop_early:
             break
 
@@ -956,7 +1068,10 @@ def main():
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--ema", type=float, default=0.995)
     ap.add_argument("--price-mode", choices=["mix", "linear", "macro"], default="mix")
-    ap.add_argument("--max-steps", type=int, default=300)
+    ap.add_argument("--max-steps", type=int, default=600)
+    ap.add_argument("--curriculum-every", type=int, default=0,
+                    help="re-weight scenario pool every K updates (0 = disabled): shift solved easy fights down to --easy-floor and upsample frontier losses/close wins")
+    ap.add_argument("--easy-floor", type=float, default=0.15, help="retention probability for solved easy fights in dynamic curriculum")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=True,
