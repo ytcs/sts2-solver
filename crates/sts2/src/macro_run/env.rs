@@ -752,11 +752,11 @@ impl MacroRunEnv {
         self.screen = SCR_POTION_SWAP;
         self.stage = Stage::Decision;
         self.options.clear();
-        self.options.push(MacroOption::skip());
+        self.options.push(MacroOption { potion_id: pid + 1, ..MacroOption::skip() });
         for (slot, &cur) in self.potions.iter().enumerate() {
             self.options.push(MacroOption {
                 kind: OPT_POTION, card_id: 0, upgrade: 0, enchant_id: 0, relic_id: 0,
-                potion_id: cur + 1, event_id: 0, price: 0, nums: [slot as f32 / 4.0, (pid + 1) as f32 / 100.0, 0.0, 0.0, 0.0, 0.0],
+                potion_id: cur + 1, event_id: 0, price: 0, nums: [slot as f32 / 4.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 payload: OptPayload::PotionSwap { slot: slot as u8, new_pid: pid },
             });
         }
@@ -794,6 +794,16 @@ impl MacroRunEnv {
 
     fn open_deck_pick(&mut self, mode: DeckPickMode, count: u8, cost: i32, ret: ReturnTarget) {
         self.options.clear();
+        let (is_rem, is_upg, is_trn, is_dup, extra_f) = match mode {
+            DeckPickMode::Remove => (1.0f32, 0.0, 0.0, 0.0, 0.0),
+            DeckPickMode::Upgrade => (0.0, 1.0, 0.0, 0.0, 0.0),
+            DeckPickMode::Transform => (0.0, 0.0, 1.0, 0.0, 0.0),
+            DeckPickMode::Duplicate => (0.0, 0.0, 0.0, 1.0, 0.0),
+            DeckPickMode::TransformMaul => (0.0, 0.0, 0.0, 0.0, 1.0),
+            DeckPickMode::Enchant(e_id, _) => (0.0, 0.5, 0.0, 0.0, e_id as f32 / 32.0),
+        };
+        let mode_nums = [cost as f32 / 300.0, is_rem, is_upg, is_trn, is_dup, extra_f];
+        let en_opt = match mode { DeckPickMode::Enchant(e_id, _) => e_id, _ => 0 };
         for (i, c) in self.deck.iter().enumerate() {
             let def = content::card_def(c.cid);
             let ok = match mode {
@@ -811,8 +821,8 @@ impl MacroRunEnv {
                     _ => OPT_CARD,
                 };
                 self.options.push(MacroOption {
-                    kind, card_id: c.cid + 1, upgrade: c.upgrade, enchant_id: c.enchant,
-                    relic_id: 0, potion_id: 0, event_id: 0, price: cost, nums: [cost as f32 / 300.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    kind, card_id: c.cid + 1, upgrade: c.upgrade, enchant_id: if c.enchant != 0 { c.enchant } else { en_opt },
+                    relic_id: 0, potion_id: 0, event_id: 0, price: cost, nums: mode_nums,
                     payload: OptPayload::DeckPick { deck_idx: i as u16 },
                 });
             }
@@ -1089,34 +1099,50 @@ impl MacroRunEnv {
         self.screen = SCR_REST;
         self.stage = Stage::Decision;
         self.options.clear();
+        let mhp_f = self.max_hp.max(1) as f32;
+        let hp_frac = self.hp as f32 / mhp_f;
         let can_heal = self.rest_taken & 1 == 0;
         if can_heal {
-            let heal_amt = ((self.max_hp as f32) * 0.30).round() as i32 + if self.has_relic(rel::REGAL_PILLOW) { 15 } else { 0 };
+            let heal_amt = ((mhp_f * 0.30).round() as i32).max(1) + if self.has_relic(rel::REGAL_PILLOW) { 15 } else { 0 };
             self.options.push(MacroOption {
                 kind: OPT_HEAL, card_id: 0, upgrade: 0, enchant_id: 0, relic_id: 0, potion_id: 0, event_id: 0, price: 0,
-                nums: [heal_amt as f32 / self.max_hp.max(1) as f32, 0.0, 0.0, 0.0, 0.0, 0.0],
+                nums: [heal_amt as f32 / mhp_f, hp_frac, 0.0, 0.0, 0.0, 0.0],
                 payload: OptPayload::RestHeal,
             });
         }
-        let can_smith = self.upgradable_count() > 0 && (self.rest_taken & 2 == 0);
+        let n_upg = self.upgradable_count();
+        let can_smith = n_upg > 0 && (self.rest_taken & 2 == 0);
         if can_smith {
             self.options.push(MacroOption {
                 kind: OPT_UPGRADE, card_id: 0, upgrade: 0, enchant_id: 0, relic_id: 0, potion_id: 0, event_id: 0, price: 0,
-                nums: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                nums: [n_upg.min(20) as f32 / 20.0, hp_frac, 0.0, 0.0, 0.0, 0.0],
                 payload: OptPayload::RestSmith,
             });
         }
         if self.has_relic(rel::GIRYA) && *self.relic_props.get(&rel::GIRYA).unwrap_or(&0) < 3 && (self.rest_taken & 4 == 0) {
-            self.options.push(MacroOption { kind: OPT_REST_SPECIAL, payload: OptPayload::RestSpecial(RestTag::Lift), ..MacroOption::skip() });
+            let gv = *self.relic_props.get(&rel::GIRYA).unwrap_or(&0) as f32 / 3.0;
+            self.options.push(MacroOption {
+                kind: OPT_REST_SPECIAL, relic_id: rel::GIRYA + 1, nums: [0.0, 1.0, gv, 0.0, 0.0, 0.0],
+                payload: OptPayload::RestSpecial(RestTag::Lift), ..MacroOption::skip()
+            });
         }
         if self.has_relic(rel::SHOVEL) && (self.rest_taken & 8 == 0) {
-            self.options.push(MacroOption { kind: OPT_REST_SPECIAL, payload: OptPayload::RestSpecial(RestTag::Dig), ..MacroOption::skip() });
+            self.options.push(MacroOption {
+                kind: OPT_REST_SPECIAL, relic_id: rel::SHOVEL + 1, nums: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                payload: OptPayload::RestSpecial(RestTag::Dig), ..MacroOption::skip()
+            });
         }
         if self.has_relic(rel::BYRDPIP) && *self.relic_props.get(&rel::BYRDPIP).unwrap_or(&0) >= 6 && (self.rest_taken & 16 == 0) {
-            self.options.push(MacroOption { kind: OPT_REST_SPECIAL, payload: OptPayload::RestSpecial(RestTag::Evolve), ..MacroOption::skip() });
+            self.options.push(MacroOption {
+                kind: OPT_REST_SPECIAL, relic_id: rel::BYRDPIP + 1, nums: [1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                payload: OptPayload::RestSpecial(RestTag::Evolve), ..MacroOption::skip()
+            });
         }
         if self.has_relic(rel::MEAT_CLEAVER) && self.removable_count() >= 2 && (self.rest_taken & 32 == 0) {
-            self.options.push(MacroOption { kind: OPT_REST_SPECIAL, payload: OptPayload::RestSpecial(RestTag::Cook), ..MacroOption::skip() });
+            self.options.push(MacroOption {
+                kind: OPT_REST_SPECIAL, relic_id: rel::MEAT_CLEAVER + 1, nums: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                payload: OptPayload::RestSpecial(RestTag::Cook), ..MacroOption::skip()
+            });
         }
         if self.options.is_empty() || !fresh_entry {
             self.options.push(MacroOption::skip());
@@ -1232,52 +1258,115 @@ impl MacroRunEnv {
     }
 
     fn build_event_options(&mut self, eid: u16, opts: Vec<Value>) {
+        let d = data();
         self.active_event_id = eid;
         self.active_event_opts = opts;
         self.screen = SCR_EVENT;
         self.stage = Stage::Decision;
         self.options.clear();
+        let ev_name = d.events.get(eid as usize).map(|e| e.id.as_str()).unwrap_or("");
         for (idx, opt) in self.active_event_opts.iter().enumerate() {
             if self.options.len() >= MAX_OPTIONS {
                 break;
             }
-            let mut hp_sig = 0.0f32;
-            let mut gold_sig = 0.0f32;
-            let mut risk_sig = 0.0f32;
+            let mut g_d = 0.0f32;
+            let mut hp_d = 0.0f32;
+            let mut mhp_d = 0.0f32;
             let mut rel_sig = 0.0f32;
             let mut card_sig = 0.0f32;
+            let mut risk_sig = 0.0f32;
+            let mut cid_tok = 0u16;
+            let mut rid_tok = 0u16;
+            let mut pid_tok = 0u16;
+            let mut enc_tok = 0u8;
             if let Some(effs) = opt["effects"].as_array() {
                 for ef in effs {
-                    if let Some(h) = ef["hp"].as_i64() {
-                        hp_sig += h as f32 / self.max_hp.max(1) as f32;
-                        if h < 0 && (-h as i32) >= self.hp { risk_sig = 1.0; }
+                    if let Some(g) = ef["gold"].as_f64() {
+                        g_d += g as f32;
+                    } else if let Some(arr) = ef["gold"].as_array() {
+                        let lo = arr.first().and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        let hi = arr.last().and_then(|x| x.as_f64()).unwrap_or(lo);
+                        g_d += ((lo + hi) * 0.5) as f32;
+                    }
+                    if let Some(gs) = ef["gold_set"].as_f64() {
+                        g_d += gs as f32 - self.gold as f32;
+                    }
+                    if let Some(h) = ef["hp"].as_f64() {
+                        hp_d += h as f32;
+                    } else if let Some(arr) = ef["hp"].as_array() {
+                        let lo = arr.first().and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        let hi = arr.last().and_then(|x| x.as_f64()).unwrap_or(lo);
+                        hp_d += ((lo + hi) * 0.5) as f32;
                     }
                     if let Some(hf) = ef["hp_frac"].as_f64() {
-                        hp_sig += hf as f32;
-                        if hf < 0.0 && ((-hf as f32 * self.max_hp as f32) as i32) >= self.hp { risk_sig = 1.0; }
+                        hp_d += hf as f32 * self.max_hp as f32;
                     }
-                    if let Some(g) = ef["gold"].as_i64() {
-                        gold_sig += g as f32 / 300.0;
-                    } else if let Some(arr) = ef["gold"].as_array() {
-                        let lo = arr.first().and_then(|x| x.as_i64()).unwrap_or(0);
-                        let hi = arr.last().and_then(|x| x.as_i64()).unwrap_or(lo);
-                        gold_sig += ((lo + hi) as f32 * 0.5) / 300.0;
+                    if let Some(mh) = ef["max_hp"].as_f64() {
+                        mhp_d += mh as f32;
                     }
-                    if ef.get("relic").is_some() || ef.get("relic_random").is_some() || ef.get("relic_one_of").is_some() {
-                        rel_sig = 1.0;
+                    if let Some(mhs) = ef["max_hp_set"].as_f64() {
+                        mhp_d += mhs as f32 - self.max_hp as f32;
                     }
-                    if ef.get("card_add").is_some() || ef.get("card_add_random").is_some() || ef.get("card_upgrade").is_some() {
-                        card_sig = 1.0;
+                    if let Some(rs) = ef["relic"].as_str() {
+                        rel_sig += 1.0;
+                        if rid_tok == 0 {
+                            if let Some(&r) = d.relic_by_name.get(rs) { rid_tok = r + 1; }
+                        }
                     }
-                    if ef.get("fight").is_some() {
-                        risk_sig = risk_sig.max(0.5);
+                    if ef.get("relic_random").is_some() || ef.get("relic_one_of").is_some() {
+                        rel_sig += 1.0;
                     }
+                    if ef.get("relic_remove").is_some() {
+                        rel_sig -= 1.0;
+                    }
+                    if let Some(pv) = ef.get("potion") {
+                        rel_sig += 0.5;
+                        let pnm = pv.as_str().or_else(|| pv["id"].as_str());
+                        if pid_tok == 0 {
+                            if let Some(s) = pnm {
+                                if let Some(&p) = d.potion_by_name.get(s) { pid_tok = p + 1; }
+                            }
+                        }
+                    }
+                    if ef.get("potion_random").is_some() { rel_sig += 0.5; }
+                    if ef.get("potion_remove").is_some() { rel_sig -= 0.5; }
+                    if let Some(cv) = ef.get("card_add") {
+                        let cnm = cv.as_str().or_else(|| cv["id"].as_str()).unwrap_or("");
+                        let is_c = d.card_by_name.get(cnm).is_some_and(|&ci| d.card_is_curse[ci as usize]);
+                        card_sig += if is_c { -1.2 } else { 1.0 };
+                        if cid_tok == 0 {
+                            if let Some(&ci) = d.card_by_name.get(cnm) { cid_tok = ci + 1; }
+                        }
+                    }
+                    if ef.get("card_add_random").is_some() || ef.get("card_add_one_of").is_some() { card_sig += 1.0; }
+                    if ef.get("card_upgrade").is_some() || ef.get("card_upgrade_random").is_some() { card_sig += 0.6; }
+                    if ef.get("card_downgrade_random").is_some() { card_sig -= 0.8; }
+                    if ef.get("card_remove").is_some() { card_sig -= 0.6; }
+                    if ef.get("card_transform").is_some() { card_sig -= 0.3; }
+                    if ef.get("card_duplicate_all").is_some() { card_sig += 1.5; }
+                    if let Some(ev) = ef.get("card_enchant") {
+                        card_sig += 0.8;
+                        if enc_tok == 0 {
+                            if let Some(es) = ev["id"].as_str() {
+                                if let Some(&e) = d.ench_by_name.get(es.to_uppercase().as_str()) { enc_tok = e; }
+                            }
+                        }
+                    }
+                    if ef.get("fight").is_some() { risk_sig += 1.0; }
                 }
             }
+            if hp_d < 0.0 && (-hp_d) >= self.hp as f32 {
+                risk_sig = risk_sig.max(1.0);
+            }
+            if ev_name == "Trial" && opt["key"].as_str() == Some("DOUBLE_DOWN") {
+                hp_d = -1000.0;
+                risk_sig = 2.0;
+            }
+            let slot_sig = risk_sig + 0.08 * (idx + 1) as f32;
             self.options.push(MacroOption {
-                kind: OPT_EVENT, card_id: 0, upgrade: 0, enchant_id: 0, relic_id: 0, potion_id: 0,
+                kind: OPT_EVENT, card_id: cid_tok, upgrade: 0, enchant_id: enc_tok, relic_id: rid_tok, potion_id: pid_tok,
                 event_id: eid + 1, price: 0,
-                nums: [idx as f32 / 4.0, hp_sig.clamp(-1.0, 1.0), gold_sig.clamp(-1.0, 1.0), rel_sig, card_sig, risk_sig],
+                nums: [g_d / 100.0, hp_d / 40.0, mhp_d / 15.0, rel_sig, card_sig, slot_sig],
                 payload: OptPayload::EventOpt { opt_idx: idx as u16 },
             });
         }
