@@ -528,8 +528,7 @@ class Net(nn.Module):
         return logits, (self._value(gctx, obs) if value else None)
 
     def outcome_logits(self, gctx):
-        with torch.autocast(gctx.device.type, enabled=False):
-            return self.outcome(gctx.float())
+        return self.outcome(gctx).float()
 
     def _value(self, gctx, obs):
         if not self.heads:
@@ -789,6 +788,21 @@ class EntityTransformer(nn.Module):
             relic_goals = goals["relic_goals"].to(device=dev, dtype=dt)
         return hp_knots, global_w, pot_keep, relic_goals
 
+    def sync_eval_caches(self):
+        """Refresh eval-only derived weight buffers in-place (CUDA-graph safe across optimizer steps)."""
+        w1, w2 = self.pile.emb.weight, self.pile_x.emb.weight
+        ver = (w1._version, w2._version)
+        fw = self._pile_fused_w
+        if fw is None or fw.device != w1.device or fw.dtype != w1.dtype or fw.shape != (w1.shape[0], w1.shape[1] + w2.shape[1]):
+            with torch.no_grad():
+                self._pile_fused_w = torch.cat([w1, w2], dim=-1).contiguous()
+            self._pile_fused_ver = ver
+        elif self._pile_fused_ver != ver:
+            with torch.no_grad():
+                torch.cat([w1, w2], dim=-1, out=fw)
+            self._pile_fused_ver = ver
+        return self._pile_fused_w
+
     def forward(self, obs, mask, policy=True, value=True, outcome=False, _heads=False, price=None, goals=None, resources=False,
                 E=None, L=None, has_dec=None, rows=None, rows_w=None):
         B = obs.shape[0]
@@ -944,13 +958,7 @@ class EntityTransformer(nn.Module):
         p_up = (pv_all[..., 1] > 0).to(obs.dtype)
         p_w = torch.stack([1.0 - p_up, p_up], -1) / 4.0
         if not self.training:
-            fw = self._pile_fused_w
-            ver = (self.pile.emb.weight._version, self.pile_x.emb.weight._version)
-            if fw is None or self._pile_fused_ver != ver or fw.device != self.pile.emb.weight.device or fw.dtype != self.pile.emb.weight.dtype:
-                with torch.no_grad():
-                    fw = torch.cat([self.pile.emb.weight, self.pile_x.emb.weight], dim=-1).contiguous()
-                self._pile_fused_w = fw
-                self._pile_fused_ver = ver
+            fw = self.sync_eval_caches()
             nz_b = p_ids > 0
             full_p = (p_ids.unsqueeze(-1) + self.pile.offs * nz_b.unsqueeze(-1)).reshape(-1, L_max * 2)
             psw_p = (p_w * nz_b.unsqueeze(-1)).reshape(-1, L_max * 2)
@@ -1113,22 +1121,18 @@ class EntityTransformer(nn.Module):
         return logits, (self._value(gctx, obs, price=price) if value else None)
 
     def _pot_keep_logits(self, pot_o, price_o, pot_keep):
-        with torch.autocast(pot_o.device.type, enabled=False):
-            ctx = torch.cat([pot_o.float(), price_o.float().unsqueeze(1).expand(-1, pot_o.shape[1], -1), (pot_keep.float() * 3.0).unsqueeze(-1)], -1)
-            return self.pot_keep_head(ctx).squeeze(-1)
+        ctx = torch.cat([pot_o, price_o.unsqueeze(1).expand(-1, pot_o.shape[1], -1), (pot_keep * 3.0).to(pot_o.dtype).unsqueeze(-1)], -1)
+        return self.pot_keep_head(ctx).squeeze(-1).float()
 
     def _relic_hit_logits(self, sr_o, price_o, sr_bonus):
-        with torch.autocast(sr_o.device.type, enabled=False):
-            ctx = torch.cat([sr_o.float(), price_o.float().unsqueeze(1).expand(-1, sr_o.shape[1], -1), (sr_bonus.float() / H.MAX_RELIC_BONUS).unsqueeze(-1)], -1)
-            return self.relic_hit_head(ctx).squeeze(-1)
+        ctx = torch.cat([sr_o, price_o.unsqueeze(1).expand(-1, sr_o.shape[1], -1), (sr_bonus / H.MAX_RELIC_BONUS).to(sr_o.dtype).unsqueeze(-1)], -1)
+        return self.relic_hit_head(ctx).squeeze(-1).float()
 
     def outcome_logits(self, gctx):
-        with torch.autocast(gctx.device.type, enabled=False):
-            return self.outcome(gctx.float())
+        return self.outcome(gctx).float()
 
     def res_logits(self, gctx):
-        with torch.autocast(gctx.device.type, enabled=False):
-            return self.res_head(gctx.float())
+        return self.res_head(gctx).float()
 
     def _value(self, gctx, obs, price=None):
         if not self.heads:

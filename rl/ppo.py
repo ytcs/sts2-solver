@@ -90,6 +90,99 @@ def _masked_log_probs(logits, mask):
     return F.log_softmax(lg, dim=-1)
 
 
+class _RolloutGraphRunner:
+    """CUDA-graph-captured rollout policy+value runner for fixed batch size `ng` (EntityTransformer on CUDA)."""
+
+    def __init__(self, net, ng: int, is_eg: bool, amp: bool, dev):
+        self.net = net
+        self.ng = ng
+        self.is_eg = is_eg
+        self.amp = amp
+        self.dev = dev
+        self.dec_cap = 16 if ng > 16 else 0
+        self.pool = torch.cuda.graph_pool_handle()
+        self.graphs = {}
+        self.s_obs = torch.empty((ng, sts2.OBS_SIZE), device=dev, dtype=torch.float32)
+        self.s_mask = torch.empty((ng, sts2.ACTIONS), device=dev, dtype=torch.uint8)
+        if is_eg:
+            self.s_goals = {
+                "hp_knots": torch.empty((ng, H.HP_KNOTS), device=dev, dtype=torch.float32),
+                "global_w": torch.empty((ng, H.N_GLOBAL_W), device=dev, dtype=torch.float32),
+                "pot_keep": torch.empty((ng, POT_K), device=dev, dtype=torch.float32),
+                "relic_goals": torch.empty((ng, N_SR, 2), device=dev, dtype=torch.float32),
+            }
+            self.s_price = None
+        else:
+            self.s_goals = None
+            self.s_price = torch.empty((ng, H.PRICE_DIM), device=dev, dtype=torch.float32)
+        if self.dec_cap > 0:
+            self.s_rows_h = torch.zeros(self.dec_cap, dtype=torch.int64, pin_memory=True)
+            self.s_rw_h = torch.zeros(self.dec_cap, dtype=torch.float32, pin_memory=True)
+            self.s_rows = torch.zeros(self.dec_cap, device=dev, dtype=torch.int64)
+            self.s_rw = torch.zeros(self.dec_cap, device=dev, dtype=torch.float32)
+
+    def _capture(self, E_s: int, L_s: int, dec_mode: int):
+        if dec_mode == 0:
+            shp = dict(E=E_s, L=L_s, has_dec=False)
+        elif dec_mode == -1:
+            shp = dict(E=E_s, L=L_s, has_dec=True)
+        else:
+            shp = dict(E=E_s, L=L_s, rows=self.s_rows, rows_w=self.s_rw)
+        self.net.sync_eval_caches()
+
+        def _fn():
+            with torch.autocast(self.dev.type, dtype=torch.bfloat16, enabled=self.amp):
+                if self.is_eg:
+                    lg, val = self.net(self.s_obs, self.s_mask, goals=self.s_goals, value=True, **shp)
+                else:
+                    lg, val, _ol, _rn = self.net(self.s_obs, self.s_mask, price=self.s_price, resources=True, **shp)
+            lp = _masked_log_probs(lg, self.s_mask)
+            return lp, lp.exp(), val.float()
+
+        s = torch.cuda.Stream(device=self.dev)
+        s.wait_stream(torch.cuda.current_stream(device=self.dev))
+        with torch.cuda.stream(s), torch.no_grad():
+            for _ in range(2):
+                _fn()
+        torch.cuda.current_stream(device=self.dev).wait_stream(s)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, pool=self.pool), torch.no_grad():
+            lp_out, probs_out, val_out = _fn()
+        entry = (g, lp_out, probs_out, val_out)
+        self.graphs[(E_s, L_s, dec_mode)] = entry
+        return entry
+
+    @torch.no_grad()
+    def run(self, ot, mt, gt_or_pt, E_s: int, L_s: int, d_rows):
+        self.s_obs.copy_(ot)
+        self.s_mask.copy_(mt)
+        if self.is_eg:
+            for k, v in gt_or_pt.items():
+                self.s_goals[k].copy_(v)
+        else:
+            self.s_price.copy_(gt_or_pt)
+        nd = len(d_rows)
+        if nd == 0:
+            dec_mode = 0
+        elif self.dec_cap > 0 and nd <= self.dec_cap:
+            dec_mode = self.dec_cap
+            self.s_rows_h.zero_()
+            self.s_rw_h.zero_()
+            self.s_rows_h[:nd] = torch.from_numpy(d_rows)
+            self.s_rw_h[:nd] = 1.0
+            self.s_rows.copy_(self.s_rows_h, non_blocking=True)
+            self.s_rw.copy_(self.s_rw_h, non_blocking=True)
+        else:
+            dec_mode = -1
+        key = (E_s, L_s, dec_mode)
+        entry = self.graphs.get(key)
+        if entry is None:
+            entry = self._capture(E_s, L_s, dec_mode)
+        g, lp_out, probs_out, val_out = entry
+        g.replay()
+        return lp_out, probs_out, val_out
+
+
 @torch.no_grad()
 def evaluate_policy(net, scenarios, n_eval=256, seed=9001, max_steps=300, price_vec=None, goals_mode="linear", batch=256):
     """Greedy blind evaluation on held-out scenarios using sts2.VecEnv (one attempt per scenario)."""
@@ -260,6 +353,7 @@ def train(a):
     opt = torch.optim.AdamW(net_params, lr=a.lr, weight_decay=a.wd, eps=1e-5, fused=(DEV.type == "cuda"))
     amp = a.amp and DEV.type == "cuda"
     use_compile = a.compile and DEV.type == "cuda"
+    use_cg = a.cuda_graph and is_tx and DEV.type == "cuda"
     if use_compile:
         torch._dynamo.config.recompile_limit = 32
     fwd_net = net
@@ -269,6 +363,7 @@ def train(a):
     N, T = a.envs, a.horizon
     n_groups = 2 if (N >= 64 and N % 2 == 0) else 1
     ng = N // n_groups
+    roll_runner = _RolloutGraphRunner(net, ng, is_eg, amp, DEV) if use_cg else None
     envs_g = [
         sts2.VecEnv(ng, scenarios, seed=a.seed + g * 1000003, max_steps=a.max_steps, win=H.WIN, loss=H.LOSS, hp_bonus=H.HP_BONUS, round_robin=False, turn_cap=H.TURN_CAP)
         for g in range(n_groups)
@@ -292,29 +387,30 @@ def train(a):
 
     if is_eg:
         cur_goals = H.sample_goals(rng, N, sts2.SETUP_RELICS, max_potions=POT_K, mode=a.price_mode)
-        cur_price = None
+        g_cur_goals = {k: torch.from_numpy(v).to(DEV) for k, v in cur_goals.items()}
+        cur_price = g_cur_price = None
     else:
         cur_price = H.sample_prices(rng, N, mode=a.price_mode)
-        cur_goals = None
+        g_cur_price = torch.from_numpy(cur_price).to(DEV)
+        cur_goals = g_cur_goals = None
 
-    # Pre-allocated GPU rollout obs/mask buffers (populated once during rollout -> zero duplicate 670 MB H2D copy!)
+    # Pre-allocated GPU rollout buffers (obs, mask, act, logp, choice, goals stay on GPU -> zero redundant H2D!)
+    B_tot = T * N
     g_obs_3d = torch.empty((T, N, sts2.OBS_SIZE), device=DEV, dtype=torch.float32)
     g_mask_3d = torch.empty((T, N, sts2.ACTIONS), device=DEV, dtype=torch.uint8)
+    g_act_3d = torch.empty((T, N), device=DEV, dtype=torch.int64)
+    g_logp_3d = torch.empty((T, N), device=DEV, dtype=torch.float32)
+    g_ch_3d = torch.empty((T, N), device=DEV, dtype=torch.float32)
+    pack_h = torch.empty((2, ng), dtype=torch.float32, pin_memory=(DEV.type == "cuda"))
     b_e_max = np.ones((T, N), np.int32)
     b_l_max = np.ones((T, N), np.int32)
     b_dec_row = np.zeros((T, N), np.bool_)
-    b_choice = np.zeros((T, N), np.float32)
-    b_act = np.empty((T, N), np.int64)
-    b_logp = np.empty((T, N), np.float32)
     b_val = np.empty((T, N), np.float32)
     b_rew = np.empty((T, N), np.float32)
     b_done = np.empty((T, N), np.float32)
     b_cls = np.empty((T, N), np.int16)
     if is_eg:
-        b_hp_knots = np.empty((T, N, H.HP_KNOTS), np.float32)
-        b_global_w = np.empty((T, N, H.N_GLOBAL_W), np.float32)
-        b_pot_keep = np.empty((T, N, POT_K), np.float32)
-        b_relic_goals = np.empty((T, N, N_SR, 2), np.float32)
+        g_goals_3d = {k: torch.empty((T, N, *v.shape[1:]), device=DEV, dtype=torch.float32) for k, v in cur_goals.items()}
         b_res = np.empty((T, N, H.N_GLOBAL_W), np.float32)
         b_pk_mask = np.empty((T, N, POT_K), np.float32)
         b_pk_tgt = np.empty((T, N, POT_K), np.float32)
@@ -322,12 +418,47 @@ def train(a):
         b_sr_tgt = np.empty((T, N, N_SR), np.float32)
         g_scale = H.GLOBAL_SCALE[None, :]
     else:
-        b_price = np.empty((T, N, H.PRICE_DIM), np.float32)
+        g_price_3d = torch.empty((T, N, H.PRICE_DIM), device=DEV, dtype=torch.float32)
         b_res = np.empty((T, N, H.N_RES), np.float32)
         res_scale = H.RES_SCALE[None, :]
 
-    print(f"PPO start: {len(scenarios)} train fights, {a.arch} (entity_goals={is_eg}, {n_params:,} params), dev={DEV}, amp={amp}, envs={N}(g={n_groups}), T={T}, "
-          f"updates={a.updates}, price_mode={a.price_mode}", flush=True)
+    # Pre-allocate epoch-shuffled contiguous GPU buffers when VRAM comfortably allows (eliminates scattered minibatch gathers)
+    use_ep_buf = (
+        DEV.type == "cuda"
+        and torch.cuda.get_device_properties(DEV).total_memory >= 16 * (1024 ** 3)
+        and (B_tot * sts2.OBS_SIZE * 4) < 3_000_000_000
+    )
+    if use_ep_buf:
+        ep_obs_buf = torch.empty((B_tot, sts2.OBS_SIZE), device=DEV, dtype=torch.float32)
+        ep_mask_buf = torch.empty((B_tot, sts2.ACTIONS), device=DEV, dtype=torch.uint8)
+        ep_act_buf = torch.empty(B_tot, device=DEV, dtype=torch.int64)
+        ep_logp_buf = torch.empty(B_tot, device=DEV, dtype=torch.float32)
+        ep_adv_buf = torch.empty(B_tot, device=DEV, dtype=torch.float32)
+        ep_ret_buf = torch.empty(B_tot, device=DEV, dtype=torch.float32)
+        ep_cls_buf = torch.empty(B_tot, device=DEV, dtype=torch.int64)
+        ep_res_buf = torch.empty((B_tot, b_res.shape[2]), device=DEV, dtype=torch.float32)
+        ep_ch_buf = torch.empty(B_tot, device=DEV, dtype=torch.float32)
+        if is_eg:
+            ep_goals_buf = {k: torch.empty((B_tot, *v.shape[1:]), device=DEV, dtype=torch.float32) for k, v in cur_goals.items()}
+            ep_pkm_buf = torch.empty((B_tot, POT_K), device=DEV, dtype=torch.float32)
+            ep_pkt_buf = torch.empty((B_tot, POT_K), device=DEV, dtype=torch.float32)
+            ep_srm_buf = torch.empty((B_tot, N_SR), device=DEV, dtype=torch.float32)
+            ep_srt_buf = torch.empty((B_tot, N_SR), device=DEV, dtype=torch.float32)
+        else:
+            ep_price_buf = torch.empty((B_tot, H.PRICE_DIM), device=DEV, dtype=torch.float32)
+
+    # Pre-allocated race-free pinned/GPU decision-row buffers for compiled PPO updates
+    n_mb_per_ep = (B_tot + a.mb - 1) // a.mb
+    cap1, cap2 = (64, 256) if a.mb >= 1024 else (32, 96)
+    if use_compile:
+        u_slots = max(1, a.epochs * n_mb_per_ep)
+        u_rows_h = torch.zeros((u_slots, cap2), dtype=torch.int64, pin_memory=True)
+        u_rw_h = torch.zeros((u_slots, cap2), dtype=torch.float32, pin_memory=True)
+        u_rows_g = torch.zeros(cap2, device=DEV, dtype=torch.int64)
+        u_rw_g = torch.zeros(cap2, device=DEV, dtype=torch.float32)
+
+    print(f"PPO start: {len(scenarios)} train fights, {a.arch} (entity_goals={is_eg}, {n_params:,} params), dev={DEV}, amp={amp}, compile={use_compile}, cg={use_cg}, "
+          f"envs={N}(g={n_groups}), T={T}, mb={a.mb}, ep_buf={use_ep_buf}, updates={a.updates}, price_mode={a.price_mode}", flush=True)
 
     if eval_scen and a.eval_every > 0:
         ev = evaluate_policy(net, eval_scen, n_eval=a.eval_n, seed=9001, max_steps=a.max_steps, goals_mode="linear", batch=a.eval_batch)
@@ -380,8 +511,10 @@ def train(a):
                     b_sr_mask[t_i, si_g] = own.astype(np.float32)
                     b_sr_tgt[t_i, si_g] = (own & (np.abs(re_ - cur_goals["relic_goals"][si_g, :, 0]) < 0.5)).astype(np.float32)
                 fresh = H.sample_goals(rng, len(idx), sts2.SETUP_RELICS, max_potions=POT_K, mode=a.price_mode)
+                gidx_t = torch.from_numpy(gidx).to(DEV, non_blocking=True)
                 for k in cur_goals:
                     cur_goals[k][gidx] = fresh[k]
+                    g_cur_goals[k].index_copy_(0, gidx_t, torch.from_numpy(fresh[k]).to(DEV, non_blocking=True))
             else:
                 tr = H.terminal_reward(oc_d, ei["hp_end_abs"][idx], ei["max_hp_end"][idx], er[idx], cur_price[gidx])
                 rew[idx] = tr
@@ -392,7 +525,10 @@ def train(a):
                     won = oc_d[wl] == 1
                     b_cls[t_i, wli_g] = H.end_class(won, ei["hp_end_abs"][wli_l]).astype(np.int16)
                     b_res[t_i, wli_g] = np.where(won[:, None], er[wli_l] / res_scale, 0.0)
-                cur_price[gidx] = H.sample_prices(rng, len(idx), mode=a.price_mode)
+                fresh_p = H.sample_prices(rng, len(idx), mode=a.price_mode)
+                cur_price[gidx] = fresh_p
+                gidx_t = torch.from_numpy(gidx).to(DEV, non_blocking=True)
+                g_cur_price.index_copy_(0, gidx_t, torch.from_numpy(fresh_p).to(DEV, non_blocking=True))
             for k_i, o_k in enumerate(oc_d):
                 if o_k in (1, -1, 5):
                     ep_wins.append(1.0 if o_k == 1 else 0.0)
@@ -414,6 +550,8 @@ def train(a):
 
         # 1. Collect T steps across N envs (groups=2 overlaps Rust VecEnv.step with GPU forward!)
         net.eval()
+        if is_tx:
+            net.sync_eval_caches()
         pending_fut = None
         pending_meta = None
         for t in range(T):
@@ -428,41 +566,46 @@ def train(a):
                 b_e_max[t, s0:s1] = e_r
                 b_l_max[t, s0:s1] = l_r
                 b_dec_row[t, s0:s1] = dec_r
-                b_choice[t, s0:s1] = (mk_g.sum(1) > 1).astype(np.float32)
-                if is_eg:
-                    b_hp_knots[t, s0:s1] = cur_goals["hp_knots"][s0:s1]
-                    b_global_w[t, s0:s1] = cur_goals["global_w"][s0:s1]
-                    b_pot_keep[t, s0:s1] = cur_goals["pot_keep"][s0:s1]
-                    b_relic_goals[t, s0:s1] = cur_goals["relic_goals"][s0:s1]
-                else:
-                    b_price[t, s0:s1] = cur_price[s0:s1]
 
                 d_rows = np.flatnonzero(dec_r)
-                E_s, L_s = _bucket_el(int(e_r.max()), int(l_r.max()), use_compile)
-                shp = dict(E=E_s, L=L_s,
-                           **(dict(has_dec=False) if len(d_rows) == 0 else dict(rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))))
+                E_s, L_s = _bucket_el(int(e_r.max()), int(l_r.max()), use_compile or use_cg)
                 with torch.no_grad():
                     g_obs_3d[t, s0:s1].copy_(torch.from_numpy(ob_g), non_blocking=True)
                     g_mask_3d[t, s0:s1].copy_(torch.from_numpy(mk_g), non_blocking=True)
                     ot = g_obs_3d[t, s0:s1]
                     mt = g_mask_3d[t, s0:s1]
-                    with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
-                        if is_eg:
-                            gt = {k: torch.from_numpy(v[s0:s1]).to(DEV, non_blocking=True) for k, v in cur_goals.items()}
-                            lg, val = fwd_net(ot, mt, goals=gt, value=True, **shp)
-                        elif is_tx:
-                            pt = torch.from_numpy(cur_price[s0:s1]).to(DEV, non_blocking=True)
-                            lg, val, _ol, _rn = fwd_net(ot, mt, price=pt, resources=True, **shp)
-                        else:
-                            lg, val = fwd_net(ot, mt, policy=True, value=True, **shp)
-                    lp = _masked_log_probs(lg, mt)
-                    act = torch.multinomial(lp.exp(), 1).squeeze(1)
+                    g_ch_3d[t, s0:s1].copy_((mt.sum(1) > 1).float())
+                    if is_eg:
+                        gt = {k: v[s0:s1] for k, v in g_cur_goals.items()}
+                        for k, v in gt.items():
+                            g_goals_3d[k][t, s0:s1].copy_(v)
+                    else:
+                        pt = g_cur_price[s0:s1]
+                        g_price_3d[t, s0:s1].copy_(pt)
+
+                    if roll_runner is not None:
+                        lp, probs, val_f = roll_runner.run(ot, mt, gt if is_eg else pt, E_s, L_s, d_rows)
+                    else:
+                        shp = dict(E=E_s, L=L_s,
+                                   **(dict(has_dec=False) if len(d_rows) == 0 else dict(rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))))
+                        with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
+                            if is_eg:
+                                lg, val = fwd_net(ot, mt, goals=gt, value=True, **shp)
+                            elif is_tx:
+                                lg, val, _ol, _rn = fwd_net(ot, mt, price=pt, resources=True, **shp)
+                            else:
+                                lg, val = fwd_net(ot, mt, policy=True, value=True, **shp)
+                        lp = _masked_log_probs(lg, mt)
+                        probs = lp.exp()
+                        val_f = val.float()
+                    act = torch.multinomial(probs, 1).squeeze(1)
                     logp = lp.gather(1, act.unsqueeze(1)).squeeze(1)
-                    pack_np = torch.stack([act.float(), logp, val.float()], dim=0).cpu().numpy()
-                act_np = pack_np[0].astype(np.int32)
-                b_act[t, s0:s1] = act_np
-                b_logp[t, s0:s1] = pack_np[1]
-                b_val[t, s0:s1] = pack_np[2]
+                    g_act_3d[t, s0:s1].copy_(act)
+                    g_logp_3d[t, s0:s1].copy_(logp)
+                    pack_h[0].copy_(act.float())
+                    pack_h[1].copy_(val_f)
+                act_np = pack_h[0].numpy().astype(np.int32)
+                b_val[t, s0:s1] = pack_h[1].numpy()
 
                 if step_pool is not None:
                     if pending_fut is not None:
@@ -485,13 +628,14 @@ def train(a):
                 shp = _host_shape_kwargs(ob_g, DEV, bucket=use_compile)
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
                     if is_eg:
-                        gt = {k: torch.from_numpy(v[s0:s1]).to(DEV, non_blocking=True) for k, v in cur_goals.items()}
+                        gt = {k: v[s0:s1] for k, v in g_cur_goals.items()}
                         last_val[s0:s1] = fwd_net(ot, None, policy=False, value=True, goals=gt, **shp)[1].float().cpu().numpy()
                     elif is_tx:
-                        pt = torch.from_numpy(cur_price[s0:s1]).to(DEV, non_blocking=True)
+                        pt = g_cur_price[s0:s1]
                         last_val[s0:s1] = fwd_net(ot, None, policy=False, value=True, price=pt, **shp)[1].float().cpu().numpy()
                     else:
                         last_val[s0:s1] = fwd_net(ot, None, policy=False, value=True, **shp)[1].float().cpu().numpy()
+        t_roll = time.time() - t0
 
         # 2. GAE advantages and backwards propagation of completed-episode targets
         adv = np.empty((T, N), np.float32)
@@ -529,94 +673,120 @@ def train(a):
                 ep_sr_m[t], ep_sr_t[t] = c_srm, c_srt
         ret = adv + b_val
 
-        # Flatten (T * N) — g_obs & g_mask are ALREADY resident on GPU from rollout (zero duplicate 670 MB copy!)
-        B_tot = T * N
+        # Flatten (T * N) — obs, mask, act, logp, choice, goals are ALREADY resident on GPU from rollout!
         g_obs = g_obs_3d.view(B_tot, sts2.OBS_SIZE)
         g_mask = g_mask_3d.view(B_tot, sts2.ACTIONS)
+        g_act = g_act_3d.view(B_tot)
+        g_logp = g_logp_3d.view(B_tot)
+        g_ch = g_ch_3d.view(B_tot)
         e_row_max = b_e_max.reshape(B_tot)
         l_row_max = b_l_max.reshape(B_tot)
         dec_row = b_dec_row.reshape(B_tot)
-        f_act = b_act.reshape(B_tot)
-        f_logp = b_logp.reshape(B_tot)
         f_adv = adv.reshape(B_tot)
         f_ret = ret.reshape(B_tot)
         f_cls = ep_cls.reshape(B_tot)
         f_res = ep_res.reshape(B_tot, -1)
-        f_choice = b_choice.reshape(B_tot)
-        if is_eg:
-            f_goals = dict(
-                hp_knots=b_hp_knots.reshape(B_tot, H.HP_KNOTS),
-                global_w=b_global_w.reshape(B_tot, H.N_GLOBAL_W),
-                pot_keep=b_pot_keep.reshape(B_tot, POT_K),
-                relic_goals=b_relic_goals.reshape(B_tot, N_SR, 2),
-            )
-            f_pkm, f_pkt = ep_pk_m.reshape(B_tot, POT_K), ep_pk_t.reshape(B_tot, POT_K)
-            f_srm, f_srt = ep_sr_m.reshape(B_tot, N_SR), ep_sr_t.reshape(B_tot, N_SR)
-        else:
-            f_price = b_price.reshape(B_tot, H.PRICE_DIM)
 
-        g_act = torch.from_numpy(f_act).to(DEV, non_blocking=True)
-        g_logp = torch.from_numpy(f_logp).to(DEV, non_blocking=True)
         g_adv = torch.from_numpy(f_adv).to(DEV, non_blocking=True)
         g_ret = torch.from_numpy(f_ret).to(DEV, non_blocking=True)
         g_cls = torch.from_numpy(f_cls.astype(np.int64)).to(DEV, non_blocking=True)
         g_res = torch.from_numpy(f_res).to(DEV, non_blocking=True)
-        g_ch = torch.from_numpy(f_choice).to(DEV, non_blocking=True)
         if is_eg:
-            g_goals = {k: torch.from_numpy(v).to(DEV, non_blocking=True) for k, v in f_goals.items()}
-            g_pkm = torch.from_numpy(f_pkm).to(DEV, non_blocking=True)
-            g_pkt = torch.from_numpy(f_pkt).to(DEV, non_blocking=True)
-            g_srm = torch.from_numpy(f_srm).to(DEV, non_blocking=True)
-            g_srt = torch.from_numpy(f_srt).to(DEV, non_blocking=True)
+            g_goals = {k: v.view(B_tot, *v.shape[2:]) for k, v in g_goals_3d.items()}
+            g_pkm = torch.from_numpy(ep_pk_m.reshape(B_tot, POT_K)).to(DEV, non_blocking=True)
+            g_pkt = torch.from_numpy(ep_pk_t.reshape(B_tot, POT_K)).to(DEV, non_blocking=True)
+            g_srm = torch.from_numpy(ep_sr_m.reshape(B_tot, N_SR)).to(DEV, non_blocking=True)
+            g_srt = torch.from_numpy(ep_sr_t.reshape(B_tot, N_SR)).to(DEV, non_blocking=True)
         else:
-            g_price = torch.from_numpy(f_price).to(DEV, non_blocking=True)
+            g_price = g_price_3d.view(B_tot, H.PRICE_DIM)
+        t_gae = time.time() - t0 - t_roll
 
         # 3. PPO update epochs
         net.train()
         st_gpu = torch.zeros(9, device=DEV, dtype=torch.float64)
         nb = 0
-        opt_step = (upd - 1) * a.epochs * ((B_tot + a.mb - 1) // a.mb)
+        opt_step = (upd - 1) * a.epochs * n_mb_per_ep
         for _ep in range(a.epochs):
             perm = rng.permutation(B_tot)
             perm_t = torch.from_numpy(perm).to(DEV, non_blocking=True)
+            if use_ep_buf:
+                torch.index_select(g_obs, 0, perm_t, out=ep_obs_buf)
+                torch.index_select(g_mask, 0, perm_t, out=ep_mask_buf)
+                torch.index_select(g_act, 0, perm_t, out=ep_act_buf)
+                torch.index_select(g_logp, 0, perm_t, out=ep_logp_buf)
+                torch.index_select(g_adv, 0, perm_t, out=ep_adv_buf)
+                torch.index_select(g_ret, 0, perm_t, out=ep_ret_buf)
+                torch.index_select(g_cls, 0, perm_t, out=ep_cls_buf)
+                torch.index_select(g_res, 0, perm_t, out=ep_res_buf)
+                torch.index_select(g_ch, 0, perm_t, out=ep_ch_buf)
+                if is_eg:
+                    for k in g_goals:
+                        torch.index_select(g_goals[k], 0, perm_t, out=ep_goals_buf[k])
+                    torch.index_select(g_pkm, 0, perm_t, out=ep_pkm_buf)
+                    torch.index_select(g_pkt, 0, perm_t, out=ep_pkt_buf)
+                    torch.index_select(g_srm, 0, perm_t, out=ep_srm_buf)
+                    torch.index_select(g_srt, 0, perm_t, out=ep_srt_buf)
+                else:
+                    torch.index_select(g_price, 0, perm_t, out=ep_price_buf)
+                ep_e_max = e_row_max[perm]
+                ep_l_max = l_row_max[perm]
+                ep_dec = dec_row[perm]
             for s0 in range(0, B_tot, a.mb):
                 s1 = min(s0 + a.mb, B_tot)
-                ib = perm[s0:s1]
-                ibt = perm_t[s0:s1]
-                E_mb, L_mb = _bucket_el(int(e_row_max[ib].max()), int(l_row_max[ib].max()), use_compile)
-                d_rows = np.flatnonzero(dec_row[ib])
-                if len(d_rows) == 0:
+                if use_ep_buf:
+                    E_mb, L_mb = _bucket_el(int(ep_e_max[s0:s1].max()), int(ep_l_max[s0:s1].max()), use_compile)
+                    d_rows = np.flatnonzero(ep_dec[s0:s1])
+                else:
+                    ib = perm[s0:s1]
+                    ibt = perm_t[s0:s1]
+                    E_mb, L_mb = _bucket_el(int(e_row_max[ib].max()), int(l_row_max[ib].max()), use_compile)
+                    d_rows = np.flatnonzero(dec_row[ib])
+                nd = len(d_rows)
+                if nd == 0:
                     shp = dict(E=E_mb, L=L_mb, has_dec=False)
                 elif use_compile and (s1 - s0) == a.mb:
-                    r_cap = 32 if len(d_rows) <= 32 else (96 if len(d_rows) <= 96 else a.mb)
+                    r_cap = cap1 if nd <= cap1 else (cap2 if nd <= cap2 else a.mb)
                     if r_cap == a.mb:
                         shp = dict(E=E_mb, L=L_mb, has_dec=True)
                     else:
-                        r_np = np.zeros(r_cap, np.int64)
-                        rw_np = np.zeros(r_cap, np.float32)
-                        r_np[:len(d_rows)] = d_rows
-                        rw_np[:len(d_rows)] = 1.0
-                        shp = dict(E=E_mb, L=L_mb, rows=torch.from_numpy(r_np).to(DEV, non_blocking=True), rows_w=torch.from_numpy(rw_np).to(DEV, non_blocking=True))
+                        u_rows_h[nb, :r_cap].zero_()
+                        u_rw_h[nb, :r_cap].zero_()
+                        u_rows_h[nb, :nd] = torch.from_numpy(d_rows)
+                        u_rw_h[nb, :nd] = 1.0
+                        u_rows_g[:r_cap].copy_(u_rows_h[nb, :r_cap], non_blocking=True)
+                        u_rw_g[:r_cap].copy_(u_rw_h[nb, :r_cap], non_blocking=True)
+                        shp = dict(E=E_mb, L=L_mb, rows=u_rows_g[:r_cap], rows_w=u_rw_g[:r_cap])
                 else:
                     shp = dict(E=E_mb, L=L_mb, rows=torch.from_numpy(d_rows).to(DEV, non_blocking=True))
-                ot = g_obs[ibt]
-                mt = g_mask[ibt]
-                at = g_act[ibt]
-                old_lp = g_logp[ibt]
-                adv_t = g_adv[ibt]
-                ret_t = g_ret[ibt]
-                cls_t = g_cls[ibt]
-                res_t = g_res[ibt]
-                ch_t = g_ch[ibt]
+                if use_ep_buf:
+                    ot = ep_obs_buf[s0:s1]
+                    mt = ep_mask_buf[s0:s1]
+                    at = ep_act_buf[s0:s1]
+                    old_lp = ep_logp_buf[s0:s1]
+                    adv_t = ep_adv_buf[s0:s1]
+                    ret_t = ep_ret_buf[s0:s1]
+                    cls_t = ep_cls_buf[s0:s1]
+                    res_t = ep_res_buf[s0:s1]
+                    ch_t = ep_ch_buf[s0:s1]
+                else:
+                    ot = g_obs[ibt]
+                    mt = g_mask[ibt]
+                    at = g_act[ibt]
+                    old_lp = g_logp[ibt]
+                    adv_t = g_adv[ibt]
+                    ret_t = g_ret[ibt]
+                    cls_t = g_cls[ibt]
+                    res_t = g_res[ibt]
+                    ch_t = g_ch[ibt]
                 adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
 
                 tfn = train_fwd if (use_compile and (s1 - s0) == a.mb) else net
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=amp):
                     if is_eg:
-                        gt = {k: v[ibt] for k, v in g_goals.items()}
+                        gt = {k: v[s0:s1] for k, v in ep_goals_buf.items()} if use_ep_buf else {k: v[ibt] for k, v in g_goals.items()}
                         lg, val, ol, rn, pk_l, sr_l = tfn(ot, mt, goals=gt, resources=True, **shp)
                     elif is_tx:
-                        pt = g_price[ibt]
+                        pt = ep_price_buf[s0:s1] if use_ep_buf else g_price[ibt]
                         lg, val, ol, rn = tfn(ot, mt, price=pt, resources=True, **shp)
                     else:
                         lg, val, ol = tfn(ot, mt, outcome=True, **shp)
@@ -650,11 +820,11 @@ def train(a):
                 if is_eg:
                     # Only supervise pot_keep on slots that are currently held in obs AND were root potions
                     cur_pot_p = (ot[:, POT_OFF:POT_OFF + POT_K * 2:2] > 0.5).float()
-                    pkm = g_pkm[ibt] * cur_pot_p
-                    pkt = g_pkt[ibt]
+                    pkm = (ep_pkm_buf[s0:s1] if use_ep_buf else g_pkm[ibt]) * cur_pot_p
+                    pkt = ep_pkt_buf[s0:s1] if use_ep_buf else g_pkt[ibt]
                     pk_loss = (F.binary_cross_entropy_with_logits(pk_l.float(), pkt, reduction="none") * pkm).sum() / pkm.sum().clamp(min=1.0)
-                    srm = g_srm[ibt]
-                    srt = g_srt[ibt]
+                    srm = ep_srm_buf[s0:s1] if use_ep_buf else g_srm[ibt]
+                    srt = ep_srt_buf[s0:s1] if use_ep_buf else g_srt[ibt]
                     sr_loss = (F.binary_cross_entropy_with_logits(sr_l.float(), srt, reduction="none") * srm).sum() / srm.sum().clamp(min=1.0)
 
                 loss = (pg_loss + a.vf_coef * vf_loss + a.dist_coef * dist_loss + a.res_coef * res_loss
@@ -689,6 +859,7 @@ def train(a):
 
         total_steps += B_tot
         dt = time.time() - t0
+        t_upd = dt - t_roll - t_gae
         sps = B_tot / max(dt, 1e-6)
         if upd == 1 or upd % a.log_every == 0 or upd == a.updates:
             w_mean = float(np.mean(ep_wins[-500:])) if ep_wins else 0.0
@@ -696,7 +867,7 @@ def train(a):
             l_mean = float(np.mean(ep_lens[-500:])) if ep_lens else 0.0
             st /= max(nb, 1)
             eg_str = f" pk={st[4]:.3f} sr={st[5]:.3f}" if is_eg else ""
-            print(f"upd {upd}/{a.updates} steps {total_steps:,} ({sps:,.0f}/s, {dt:.1f}s) | tr_win={w_mean:.3f} tr_val={v_mean:+.3f} len={l_mean:.1f} | "
+            print(f"upd {upd}/{a.updates} steps {total_steps:,} ({sps:,.0f}/s, {dt:.1f}s [r={t_roll:.1f} g={t_gae:.1f} u={t_upd:.1f}]) | tr_win={w_mean:.3f} tr_val={v_mean:+.3f} len={l_mean:.1f} | "
                   f"pg={st[0]:+.4f} vf={st[1]:.4f} dist={st[2]:.3f} res={st[3]:.4f}{eg_str} ent={st[6]:.3f} kl={st[7]:.4f} clip={st[8]:.2f} lr={lr_now:.2e}",
                   flush=True)
 
@@ -788,6 +959,8 @@ def main():
     ap.add_argument("--max-steps", type=int, default=300)
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=True,
+                    help="capture CUDA graphs for fixed-batch rollout forward passes on CUDA")
     ap.add_argument("--log-every", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--eval-n", type=int, default=256)
