@@ -34,6 +34,7 @@ from model import DEV, load as load_combat  # noqa: E402
 from rl.macro.bc import OBS_KEYS  # noqa: E402
 from rl.macro.model import MacroNet, batch_trim_lens, encode_run_batch, load_macro, to_device  # noqa: E402
 from rl.macro.ppo import _load_backplay_snaps, save_macro  # noqa: E402
+from rl.macro.shadow import shadow_goals  # noqa: E402
 from rl.macro.sim import CHARACTERS, MAX_OPTIONS, RealCombatBackend, VecMacroEnv  # noqa: E402
 
 
@@ -75,7 +76,7 @@ def _select_candidates(lg_row: np.ndarray, n_opts: int, k_max: int, rng: np.rand
 def collect_roots(net: MacroNet, backend: RealCombatBackend, n_runs: int, seed: int,
                   sample_rate: float = 0.25, temp: float = 0.35, character: str | None = None,
                   backplay_snaps: dict[str, list[dict]] | None = None, backplay_frac: float = 0.0,
-                  max_roots: int = 1024, dev=DEV, amp: bool = True):
+                  max_roots: int = 1024, use_shadow: bool = False, dev=DEV, amp: bool = True):
     """Roll `n_runs` episodes and harvest diverse non-trivial decision roots."""
     rng = np.random.default_rng(seed)
     vec = VecMacroEnv(n_runs, backend, seed=seed, character=character)
@@ -117,7 +118,8 @@ def collect_roots(net: MacroNet, backend: RealCombatBackend, n_runs: int, seed: 
                 combat_idx.append(i)
         while combat_idx:
             c_envs = [vec.envs[i] for i in combat_idx]
-            backend.resolve_batch(c_envs, rng=rng)
+            g = shadow_goals(net, c_envs, dev=dev) if use_shadow else None
+            backend.resolve_batch(c_envs, goals_list=g, rng=rng)
             nxt = []
             for i in combat_idx:
                 e = vec.envs[i]
@@ -138,7 +140,7 @@ def collect_roots(net: MacroNet, backend: RealCombatBackend, n_runs: int, seed: 
 def evaluate_crn_roots(net: MacroNet, backend: RealCombatBackend, roots: list[tuple[object, np.ndarray]],
                        k_max: int = 5, m_seeds: int = 2, horizon: int = 36, batch_roots: int = 96,
                        seed: int = 101, tau: float = 0.03, prior_alpha: float = 0.25,
-                       dev=DEV, amp: bool = True):
+                       use_shadow: bool = False, dev=DEV, amp: bool = True):
     """Run paired CRN branch rollouts over `roots` and return distilled `(obs, pi_tgt, srch_mask, v_tgt, weight)`."""
     rng = np.random.default_rng(seed)
     all_obs: list[dict[str, np.ndarray]] = []
@@ -174,7 +176,9 @@ def evaluate_crn_roots(net: MacroNet, backend: RealCombatBackend, roots: list[tu
         # First resolve any combats triggered immediately by the root action (e.g. MAP into combat or EVENT fight)
         c_idx = [j for j in range(n_br) if (not br_done[j]) and branches[j].stage == "combat"]
         while c_idx:
-            backend.resolve_batch([branches[j] for j in c_idx], rng=rng)
+            c_envs = [branches[j] for j in c_idx]
+            g = shadow_goals(net, c_envs, dev=dev) if use_shadow else None
+            backend.resolve_batch(c_envs, goals_list=g, rng=rng)
             nxt = []
             for j in c_idx:
                 if branches[j].done:
@@ -200,7 +204,9 @@ def evaluate_crn_roots(net: MacroNet, backend: RealCombatBackend, roots: list[tu
                 elif b.stage == "combat":
                     c_idx.append(j)
             while c_idx:
-                backend.resolve_batch([branches[j] for j in c_idx], rng=rng)
+                c_envs = [branches[j] for j in c_idx]
+                g = shadow_goals(net, c_envs, dev=dev) if use_shadow else None
+                backend.resolve_batch(c_envs, goals_list=g, rng=rng)
                 nxt = []
                 for j in c_idx:
                     if branches[j].done:
@@ -384,6 +390,11 @@ def main():
     ap.add_argument("--backplay-act", type=int, default=-1)
     ap.add_argument("--backplay-frac", type=float, default=0.0)
     ap.add_argument("--boss-search", action="store_true")
+    ap.add_argument("--all-search", action="store_true", help="eliminate greedy combat: run Adaptive Micro-Search on 100%% of fights (Hallways M=2/K=4/cs=0.80, Elites/Bosses M=3/K=4/cs=0.85)")
+    ap.add_argument("--hall-M", type=int, default=2)
+    ap.add_argument("--hall-K", type=int, default=4)
+    ap.add_argument("--hall-conf-skip", type=float, default=0.80)
+    ap.add_argument("--use-shadow", action="store_true", help="pass V_macro shadow prices into combat search")
     ap.add_argument("--boss-K", type=int, default=4)
     ap.add_argument("--boss-M", type=int, default=3)
     ap.add_argument("--boss-conf-skip", type=float, default=0.85)
@@ -407,6 +418,7 @@ def main():
         cnet, device=DEV, batch=2048,
         boss_search=a.boss_search, boss_K=a.boss_K, boss_M=a.boss_M,
         boss_conf_skip=a.boss_conf_skip, boss_min_act=a.boss_min_act,
+        all_search=a.all_search, hall_M=a.hall_M, hall_K=a.hall_K, hall_conf_skip=a.hall_conf_skip,
     )
     bp_snaps = _load_backplay_snaps(a.backplay_file, act=a.backplay_act, character=a.character) if a.backplay_frac > 0.0 else None
 
@@ -414,7 +426,7 @@ def main():
     roots, w_r, fl_r = collect_roots(
         net, backend, n_runs=a.n_runs, seed=a.seed, sample_rate=a.sample_rate, temp=a.rollout_temp,
         character=a.character, backplay_snaps=bp_snaps, backplay_frac=a.backplay_frac,
-        max_roots=a.max_roots, dev=DEV, amp=a.amp,
+        max_roots=a.max_roots, use_shadow=a.use_shadow, dev=DEV, amp=a.amp,
     )
     print(f"[CRN ExIt] harvested {len(roots)} roots from {a.n_runs} runs (win={w_r:.3f}, floor={fl_r:.1f}) in {time.time()-t1:.1f}s", flush=True)
 
@@ -422,7 +434,7 @@ def main():
     obs, pi_tgt, sm, v_tgt, sw, stats = evaluate_crn_roots(
         net, backend, roots, k_max=a.k_max, m_seeds=a.m_seeds, horizon=a.horizon,
         batch_roots=a.batch_roots, seed=a.seed + 1000, tau=a.tau, prior_alpha=a.prior_alpha,
-        dev=DEV, amp=a.amp,
+        use_shadow=a.use_shadow, dev=DEV, amp=a.amp,
     )
     print(f"[CRN ExIt] evaluated {stats['n_roots']} roots in {time.time()-t2:.1f}s | "
           f"mean_gap={stats['mean_gap']:.4f} flip_rate={stats['flip_rate']:.1%} mean_v={stats['mean_v']:.3f}", flush=True)

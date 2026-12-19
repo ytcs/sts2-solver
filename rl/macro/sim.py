@@ -2764,7 +2764,8 @@ class RealCombatBackend:
                  adaptive_search: bool = False, deep_K: int = 32, futures: int = 0,
                  roll_net=None, conf_skip: float = 1.0, pred_net=None, record_exit: bool = False, sh: bool = False,
                  boss_search: bool = False, boss_K: int = 4, boss_M: int = 3, boss_futures: int = 0,
-                 boss_conf_skip: float = 0.85, boss_min_act: int = 1, boss_cover: bool = False, boss_exact: bool = False):
+                 boss_conf_skip: float = 0.85, boss_min_act: int = 1, boss_cover: bool = False, boss_exact: bool = False,
+                 all_search: bool = False, hall_M: int = 2, hall_K: int = 4, hall_conf_skip: float = 0.80):
         from model import DEV, EntityTransformer
         self.net = net.eval()
         self.roll_net = roll_net.eval() if roll_net is not None else None
@@ -2784,7 +2785,12 @@ class RealCombatBackend:
         self.boss_min_act = int(boss_min_act)
         self.boss_cover = bool(boss_cover)
         self.boss_exact = bool(boss_exact)
+        self.all_search = bool(all_search)
+        self.hall_M = int(hall_M)
+        self.hall_K = int(hall_K)
+        self.hall_conf_skip = float(hall_conf_skip)
         self._boss_pending: list[tuple[int, Any, dict[str, np.ndarray] | None, int]] = []
+        self._hall_pending: list[tuple[int, Any, dict[str, np.ndarray] | None, int]] = []
         self.pred_backend = PredictorBackend(pred_net, device=self.device, shuffles=1) if pred_net is not None else None
         self.batch = batch
         self.record = record
@@ -2822,12 +2828,13 @@ class RealCombatBackend:
         fut = self.futures if futures is None else int(futures)
         cs = self.conf_skip if conf_skip is None else float(conf_skip)
         use_sh = self.sh if sh is None else bool(sh)
-        key = (no_w, M, K, cover, exact_turn, fut, round(cs, 4), bool(record), use_sh)
+        grp = max(1, int(groups))
+        key = (no_w, M, K, cover, exact_turn, fut, round(cs, 4), bool(record), use_sh, grp)
         fs = self._fs_cache.get(key)
         if fs is None:
             fs = FastSearch(
                 self.net, roll_net=self.roll_net, M=M, K=K, cover=cover, exact_turn=exact_turn, futures=fut, hp_cap=True,
-                roots=256, groups=2, amp=(self.device.type == "cuda"), conf_skip=cs, record=bool(record), sh=use_sh,
+                roots=512, groups=grp, amp=(self.device.type == "cuda"), conf_skip=cs, record=bool(record), sh=use_sh,
                 pot_cost=(0.06 if no_w else 0.0), stolen_cost=(0.1 if no_w else 0.0),
                 gold_cost=(0.0005 if no_w else 0.0), maxhp_cost=(0.008 if no_w else 0.0),
             )
@@ -3074,6 +3081,7 @@ class RealCombatBackend:
         self._sq_metas = [(0, 0, 1, 1, 0), (0, 0, 1, 1, 0)]
         self._stream_rr = 0
         self._boss_pending.clear()
+        self._hall_pending.clear()
         if self.is_eg and (self._stream_g is None or self._stream_n != n_envs):
             self._stream_n = int(n_envs)
             self._stream_g = {
@@ -3085,16 +3093,25 @@ class RealCombatBackend:
 
     def stream_active(self) -> int:
         base = int(self._sq_metas[0][0] + self._sq_metas[1][0]) if self._sq_metas is not None else 0
-        return base + len(self._boss_pending)
+        return base + len(self._boss_pending) + len(self._hall_pending)
 
     def stream_enqueue(self, job_ids: np.ndarray, scens: list, room_meta: list[tuple[str, int, int]],
                        sub_goals: dict[str, np.ndarray] | None, seeds: np.ndarray):
-        """Enqueue newly entered real combats into streaming queues (or shallow Boss FastSearch when `boss_search=True`)."""
+        """Enqueue newly entered real combats into streaming queues (or Adaptive Micro-Search when `all_search=True`)."""
         import torch
         n = len(scens)
         if n == 0:
             return
         g_np = (sub_goals if sub_goals is not None else self._default_room_goals_meta(room_meta)) if self.is_eg else None
+        if self.all_search:
+            for i, (kind, _act, _bp) in enumerate(room_meta):
+                gi = ({k: v[i] for k, v in g_np.items()} if g_np is not None else None)
+                item = (int(job_ids[i]), scens[i], gi, int(seeds[i]))
+                if kind in ("boss", "elite"):
+                    self._boss_pending.append(item)
+                else:
+                    self._hall_pending.append(item)
+            return
         if self.boss_search:
             boss_i = [i for i, (kind, act, _bp) in enumerate(room_meta) if kind == "boss" and act >= self.boss_min_act]
             if boss_i:
@@ -3135,10 +3152,8 @@ class RealCombatBackend:
             h = 0 if ac0 <= ac1 else 1
             self._sq_metas[h] = qs[h].enqueue(scens, job_ids, seeds)
 
-    def _flush_boss_search(self):
-        """Resolve all queued Boss fights in a single batched GPU shallow FastSearch call."""
-        pend = self._boss_pending
-        self._boss_pending = []
+    def _flush_search_queue(self, pend: list, M: int, K: int, conf_skip: float, cover: bool = False, exact_turn: bool = False, futures: int = 0):
+        """Resolve a batch of queued fights via Adaptive Micro-Search (`FastSearch`)."""
         m = len(pend)
         j_arr = np.array([p[0] for p in pend], dtype=np.int32)
         sc_list = [p[1] for p in pend]
@@ -3147,8 +3162,8 @@ class RealCombatBackend:
         if self.is_eg and pend[0][2] is not None:
             g_b = {k: np.stack([p[2][k] for p in pend], axis=0) for k in pend[0][2]}
         fs = self._get_fs(
-            no_w=True, M=self.boss_M, K=self.boss_K, cover=self.boss_cover, exact_turn=self.boss_exact,
-            futures=self.boss_futures, conf_skip=self.boss_conf_skip, groups=(1 if m < 32 else 2),
+            no_w=True, M=M, K=K, cover=cover, exact_turn=exact_turn,
+            futures=futures, conf_skip=conf_skip, groups=(1 if m < 64 else 2),
         )
         res = fs.run(sc_list, np.arange(m, dtype=np.uint32), sd_arr, goals=g_b)
         oc = np.rint(res[:, 1]).astype(np.int32)
@@ -3157,10 +3172,32 @@ class RealCombatBackend:
         det = fs.details.astype(np.float32)
         return j_arr, oc, hp, det
 
+    def _flush_boss_search(self):
+        """Resolve all queued Boss/Elite fights in a single batched GPU FastSearch call."""
+        pend = self._boss_pending
+        self._boss_pending = []
+        return self._flush_search_queue(
+            pend, M=self.boss_M, K=self.boss_K, conf_skip=self.boss_conf_skip,
+            cover=self.boss_cover, exact_turn=self.boss_exact, futures=self.boss_futures,
+        )
+
     def stream_step_until(self, min_done: int = 48, max_iters: int = 16):
         """Step persistent 2-half streaming queues with Rust/GPU overlap until >= `min_done` fights complete."""
         import torch
         from concurrent.futures import ThreadPoolExecutor
+        if self.all_search:
+            outs = []
+            if self._hall_pending:
+                hp_q = self._hall_pending
+                self._hall_pending = []
+                outs.append(self._flush_search_queue(hp_q, M=self.hall_M, K=self.hall_K, conf_skip=self.hall_conf_skip))
+            if self._boss_pending:
+                outs.append(self._flush_boss_search())
+            if not outs:
+                return (np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros((0, sts2.DETAILS_COLS), np.float32))
+            if len(outs) == 1:
+                return outs[0]
+            return tuple(np.concatenate([o[k] for o in outs], axis=0) for k in range(4))
         qs = self._ensure_sq()
         metas = self._sq_metas
         g_t = self._stream_g if self.is_eg else None
@@ -3483,37 +3520,65 @@ class RealCombatBackend:
             return
 
         g_np = sub_goals if sub_goals is not None else (self._default_room_goals(sub_envs) if self.is_eg else None)
-        boss_idx = ([i for i, e in enumerate(sub_envs)
-                     if e.pending_combat["kind"] == "boss" and e.act >= self.boss_min_act]
-                    if self.boss_search else [])
-        if boss_idx:
-            bset = set(boss_idx)
-            fast_idx = [i for i in range(n) if i not in bset]
+        if self.all_search:
+            from .shadow import goals_to_worth
+            worth = goals_to_worth(sub_goals, sub_envs) if sub_goals is not None else None
+            no_w = worth is None
             ocs = np.zeros(n, np.int32)
             hps = np.zeros(n, np.int32)
             det = np.zeros((n, sts2.DETAILS_COLS), np.float32)
-            if fast_idx:
-                f_sc = [scens[i] for i in fast_idx]
-                f_g = ({k: v[fast_idx] for k, v in g_np.items()} if g_np is not None else None)
-                f_oc, f_hp, f_det, _, _ = self._run_vec_policy(f_sc, int(sub_envs[fast_idx[0]].pending_combat["seed"]), f_g, track_ehp=False)
-                for pos, i in enumerate(fast_idx):
-                    ocs[i], hps[i], det[i] = f_oc[pos], f_hp[pos], f_det[pos]
-            b_sc = [scens[i] for i in boss_idx]
-            b_sd = np.array([sub_envs[i].pending_combat["seed"] for i in boss_idx], np.uint64)
-            b_g = ({k: v[boss_idx] for k, v in g_np.items()} if g_np is not None else None)
-            fs = self._get_fs(
-                no_w=True, M=self.boss_M, K=self.boss_K, cover=self.boss_cover, exact_turn=self.boss_exact,
-                futures=self.boss_futures, conf_skip=self.boss_conf_skip, groups=(1 if len(boss_idx) < 32 else 2),
-            )
-            res = fs.run(b_sc, np.arange(len(boss_idx), dtype=np.uint32), b_sd, goals=b_g)
-            b_oc = np.rint(res[:, 1]).astype(np.int32)
-            b_won = (b_oc == 1) | (b_oc == 5)
-            b_hp = np.where(b_won, np.rint(res[:, 6]).astype(np.int32), 0)
-            b_det = fs.details.astype(np.float32)
-            for pos, i in enumerate(boss_idx):
-                ocs[i], hps[i], det[i] = b_oc[pos], b_hp[pos], b_det[pos]
+            hard_idx = [i for i, e in enumerate(sub_envs) if e.pending_combat["kind"] in ("boss", "elite")]
+            hall_idx = [i for i, e in enumerate(sub_envs) if e.pending_combat["kind"] not in ("boss", "elite")]
+            for idxs, M_s, K_s, cs_s, cov_s, ex_s, fut_s in (
+                (hall_idx, self.hall_M, self.hall_K, self.hall_conf_skip, False, False, 0),
+                (hard_idx, self.boss_M, self.boss_K, self.boss_conf_skip, self.boss_cover, self.boss_exact, self.boss_futures),
+            ):
+                if not idxs:
+                    continue
+                p_sc = [scens[i] for i in idxs]
+                p_sd = np.array([sub_envs[i].pending_combat["seed"] for i in idxs], np.uint64)
+                p_g = ({k: v[idxs] for k, v in g_np.items()} if g_np is not None else None)
+                p_w = [worth[i] for i in idxs] if worth is not None else None
+                fs = self._get_fs(no_w=no_w, M=M_s, K=K_s, cover=cov_s, exact_turn=ex_s, futures=fut_s, conf_skip=cs_s, groups=(1 if len(idxs) < 64 else 2))
+                res = fs.run(p_sc, np.arange(len(idxs), dtype=np.uint32), p_sd, worth=p_w, goals=p_g)
+                p_oc = np.rint(res[:, 1]).astype(np.int32)
+                p_won = (p_oc == 1) | (p_oc == 5)
+                p_hp = np.where(p_won, np.rint(res[:, 6]).astype(np.int32), 0)
+                p_det = fs.details.astype(np.float32)
+                for pos, i in enumerate(idxs):
+                    ocs[i], hps[i], det[i] = p_oc[pos], p_hp[pos], p_det[pos]
         else:
-            ocs, hps, det, _, _ = self._run_vec_policy(scens, int(sub_envs[0].pending_combat["seed"]), g_np, track_ehp=False)
+            boss_idx = ([i for i, e in enumerate(sub_envs)
+                         if e.pending_combat["kind"] == "boss" and e.act >= self.boss_min_act]
+                        if self.boss_search else [])
+            if boss_idx:
+                bset = set(boss_idx)
+                fast_idx = [i for i in range(n) if i not in bset]
+                ocs = np.zeros(n, np.int32)
+                hps = np.zeros(n, np.int32)
+                det = np.zeros((n, sts2.DETAILS_COLS), np.float32)
+                if fast_idx:
+                    f_sc = [scens[i] for i in fast_idx]
+                    f_g = ({k: v[fast_idx] for k, v in g_np.items()} if g_np is not None else None)
+                    f_oc, f_hp, f_det, _, _ = self._run_vec_policy(f_sc, int(sub_envs[fast_idx[0]].pending_combat["seed"]), f_g, track_ehp=False)
+                    for pos, i in enumerate(fast_idx):
+                        ocs[i], hps[i], det[i] = f_oc[pos], f_hp[pos], f_det[pos]
+                b_sc = [scens[i] for i in boss_idx]
+                b_sd = np.array([sub_envs[i].pending_combat["seed"] for i in boss_idx], np.uint64)
+                b_g = ({k: v[boss_idx] for k, v in g_np.items()} if g_np is not None else None)
+                fs = self._get_fs(
+                    no_w=True, M=self.boss_M, K=self.boss_K, cover=self.boss_cover, exact_turn=self.boss_exact,
+                    futures=self.boss_futures, conf_skip=self.boss_conf_skip, groups=(1 if len(boss_idx) < 32 else 2),
+                )
+                res = fs.run(b_sc, np.arange(len(boss_idx), dtype=np.uint32), b_sd, goals=b_g)
+                b_oc = np.rint(res[:, 1]).astype(np.int32)
+                b_won = (b_oc == 1) | (b_oc == 5)
+                b_hp = np.where(b_won, np.rint(res[:, 6]).astype(np.int32), 0)
+                b_det = fs.details.astype(np.float32)
+                for pos, i in enumerate(boss_idx):
+                    ocs[i], hps[i], det[i] = b_oc[pos], b_hp[pos], b_det[pos]
+            else:
+                ocs, hps, det, _, _ = self._run_vec_policy(scens, int(sub_envs[0].pending_combat["seed"]), g_np, track_ehp=False)
         n_sr = len(SETUP_RELICS)
         off_pot = 16 + n_sr
         off_lost = off_pot + MAX_POTIONS

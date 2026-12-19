@@ -218,6 +218,7 @@ def train(a):
                 boss_search=a.boss_search, boss_K=a.boss_K, boss_M=a.boss_M,
                 boss_futures=a.boss_futures, boss_conf_skip=a.boss_conf_skip, boss_min_act=a.boss_min_act,
                 boss_cover=a.boss_cover, boss_exact=a.boss_exact,
+                all_search=a.all_search, hall_M=a.hall_M, hall_K=a.hall_K, hall_conf_skip=a.hall_conf_skip,
             )
         )
 
@@ -1348,6 +1349,10 @@ def main():
     ap.add_argument("--boss-min-act", type=int, default=1, help="0-indexed minimum act for --boss-search (0 = Act 1/2/3 Bosses, 1 = Act 2/3 Bosses)")
     ap.add_argument("--boss-cover", action="store_true")
     ap.add_argument("--boss-exact", action="store_true")
+    ap.add_argument("--all-search", action="store_true", help="eliminate greedy combat completely: run Adaptive Micro-Search on 100%% of fights (Hallways M=2/K=4/cs=0.80, Elites/Bosses M=3/K=4/cs=0.85)")
+    ap.add_argument("--hall-M", type=int, default=2)
+    ap.add_argument("--hall-K", type=int, default=4)
+    ap.add_argument("--hall-conf-skip", type=float, default=0.80)
     ap.add_argument("--real-boss-probe", action="store_true", help="for --backend real: evaluate every dead run's final deck in a real sts2sim Act 1/2 Boss fight for dense, un-Goodhartable terminal credit")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--no-compile", action="store_true", help="disable static-bucket torch.compile on CUDA")
