@@ -9,6 +9,7 @@ pub mod engine;
 pub mod env;
 pub mod hooks;
 pub mod ids;
+pub mod macro_run;
 pub mod observe;
 pub mod relic_mask;
 pub mod rng;

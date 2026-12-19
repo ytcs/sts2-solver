@@ -1,7 +1,7 @@
 import json
 import numpy as np
 
-from ._sts2 import Sim, replay as _replay, replay_rows as _replay_rows, SearchEnginePy as _SearchEngine, BatchEnv as _BatchEnv, CombatQueue as _CombatQueue, StreamingCombatQueue as _StreamingCombatQueue, FightStartsPy as _FightStarts, obs_size, action_space, layout, names  # noqa: F401
+from ._sts2 import Sim, replay as _replay, replay_rows as _replay_rows, SearchEnginePy as _SearchEngine, BatchEnv as _BatchEnv, CombatQueue as _CombatQueue, StreamingCombatQueue as _StreamingCombatQueue, FightStartsPy as _FightStarts, BatchMacroEnv, ProbeMetaBatch, macro_consts, obs_size, action_space, layout, names  # noqa: F401
 
 OBS_SIZE = obs_size()
 ACTIONS = action_space()

@@ -1,6 +1,7 @@
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray1, PyReadwriteArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+mod macro_py;
 mod sim;
 use sts2::env::{BatchEnv, CombatQueue, PoolScenario, RewardConfig, RoundRobinScenario, StepOut, StreamingCombatQueue};
 
@@ -260,6 +261,96 @@ impl SearchEnginePy {
                     x.u.copy_from_slice(&r[1..1 + HEAD_NC]);
                     for k in 0..POT {
                         x.pot[k].copy_from_slice(&r[1 + HEAD_NC * (1 + k)..1 + HEAD_NC * (2 + k)]);
+                    }
+                    x.has_pot = x.pot.iter().flatten().any(|&v| v != 0.0);
+                    if has_ext_cols {
+                        let off = width_base;
+                        x.global_w.copy_from_slice(&r[off..off + EXTRA_GLOBAL_W]);
+                        let nr = sts2::env::N_SETUP_RELICS;
+                        x.relic_tgt.copy_from_slice(&r[off + EXTRA_GLOBAL_W..off + EXTRA_GLOBAL_W + nr]);
+                        x.relic_bonus.copy_from_slice(&r[off + EXTRA_GLOBAL_W + nr..off + EXTRA_GLOBAL_W + 2 * nr]);
+                        x.has_extra = x.global_w.iter().any(|&v| v != 0.0) || x.relic_bonus.iter().any(|&v| v != 0.0);
+                    }
+                    x
+                })
+                .collect();
+            eng.set_worth(ws).map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
+        }
+        Ok(SearchEnginePy { eng })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (macro_env, idxs, n_roots, m, k, roll_cap, max_steps, win, loss, hp_bonus, threads, record=false, leaf_turns=1, turn_cap=0, val_w=1, worth=None, cover=false, futures=0, exact=false, ex_loss=-0.9, ex_tie=0.0, ex_dets=8, ex_cap=5000, hp_cap=false, pot_cost=0.0, greedy_from=u32::MAX, stolen_cost=0.0, gold_cost=0.0, maxhp_cost=0.0, conf_skip=1.0, sh=false, force_potions=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_macro(
+        py: Python<'_>,
+        macro_env: &macro_py::BatchMacroEnvPy,
+        idxs: Vec<usize>,
+        n_roots: usize,
+        m: usize,
+        k: usize,
+        roll_cap: u32,
+        max_steps: u32,
+        win: f32,
+        loss: f32,
+        hp_bonus: f32,
+        threads: usize,
+        record: bool,
+        leaf_turns: u32,
+        turn_cap: u32,
+        val_w: usize,
+        worth: Option<PyReadonlyArray2<f32>>,
+        cover: bool,
+        futures: usize,
+        exact: bool,
+        ex_loss: f32,
+        ex_tie: f32,
+        ex_dets: usize,
+        ex_cap: usize,
+        hp_cap: bool,
+        pot_cost: f32,
+        greedy_from: u32,
+        stolen_cost: f32,
+        gold_cost: f32,
+        maxhp_cost: f32,
+        conf_skip: f32,
+        sh: bool,
+        force_potions: bool,
+    ) -> PyResult<Self> {
+        let built = py.detach(|| macro_env.inner.build_combats(&idxs));
+        let n_scen = built.len();
+        let mut scs = Vec::with_capacity(n_scen);
+        let mut jobs = Vec::with_capacity(n_scen);
+        for (pos, (_ei, _k, _a, _bp, seed, sc, ex)) in built.into_iter().enumerate() {
+            scs.push((sc, ex));
+            jobs.push((pos as u32, seed));
+        }
+        let cfg = sts2::env::search::SearchCfg {
+            m, k, roll_cap, leaf_turns, max_steps, win, loss, hp_bonus, turn_cap, val_w,
+            cover, futures, clairvoyant: false,
+            exact: sts2::env::search::ExactCfg { on: exact, loss: ex_loss, tie: ex_tie, dets: ex_dets, cap: ex_cap },
+            hp_cap, pot_cost, stolen_cost, gold_cost, maxhp_cost, greedy_from, conf_skip, sh, force_potions,
+        };
+        let mut eng = sts2::env::search::SearchEngine::new_with_starts(scs, Vec::new(), jobs, n_roots, cfg, threads, record)
+            .map_err(|e| PyValueError::new_err(format!("cannot create search engine from macro: {e:?}")))?;
+        if let Some(wa) = worth {
+            use sts2::env::search::{Worth, EXTRA_GLOBAL_W, HEAD_NC, POT, WORTH_EXTRA};
+            let w = wa.as_slice().map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let width_base = 1 + HEAD_NC * (1 + POT);
+            let width_ext = width_base + WORTH_EXTRA;
+            let width = wa.as_array().ncols();
+            if (width != width_base && width != width_ext) || w.len() != n_scen * width {
+                return Err(PyValueError::new_err(format!("worth must be [n_scenarios, {width_base}] or [n_scenarios, {width_ext}]")));
+            }
+            let has_ext_cols = width == width_ext;
+            let ws = (0..n_scen)
+                .map(|i| {
+                    let r = &w[i * width..(i + 1) * width];
+                    let mut x = Worth::linear();
+                    x.table = r[0] != 0.0;
+                    x.u.copy_from_slice(&r[1..1 + HEAD_NC]);
+                    for kp in 0..POT {
+                        x.pot[kp].copy_from_slice(&r[1 + HEAD_NC * (1 + kp)..1 + HEAD_NC * (2 + kp)]);
                     }
                     x.has_pot = x.pot.iter().flatten().any(|&v| v != 0.0);
                     if has_ext_cols {
@@ -679,6 +770,27 @@ impl StreamingCombatQueuePy {
         Ok((meta[0], meta[1], meta[2], meta[3], meta[4]))
     }
 
+    fn enqueue_from_macro(
+        &mut self,
+        py: Python<'_>,
+        macro_env: &macro_py::BatchMacroEnvPy,
+        idxs: Vec<usize>,
+        mut obs: PyReadwriteArray2<f32>,
+        mut mask: PyReadwriteArray2<u8>,
+        mut slot_job: PyReadwriteArray1<i32>,
+        mut dec_rows: PyReadwriteArray1<i32>,
+    ) -> PyResult<(i32, i32, i32, i32, i32)> {
+        let built = py.detach(|| macro_env.inner.build_combats(&idxs));
+        let items: Vec<_> = built.into_iter().map(|(ei, _k, _a, _bp, sd, sc, ex)| (ei as i32, sd, sc, ex)).collect();
+        let o = obs.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let m = mask.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let sj = slot_job.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let dr = dec_rows.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let q = &mut self.q;
+        let meta = py.detach(|| q.enqueue(items, o, m, sj, dr)).map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
+        Ok((meta[0], meta[1], meta[2], meta[3], meta[4]))
+    }
+
     fn step(
         &mut self,
         py: Python<'_>,
@@ -746,6 +858,8 @@ fn _sts2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<StreamingCombatQueuePy>()?;
     m.add_class::<SearchEnginePy>()?;
     m.add_class::<FightStartsPy>()?;
+    m.add_class::<macro_py::BatchMacroEnvPy>()?;
+    m.add_class::<macro_py::ProbeMetaBatchPy>()?;
     m.add_class::<sim::Sim>()?;
     m.add("BatchEnv", m.getattr("BatchEnvPy")?)?;
     m.add("CombatQueue", m.getattr("CombatQueuePy")?)?;
@@ -756,5 +870,6 @@ fn _sts2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(action_space, m)?)?;
     m.add_function(wrap_pyfunction!(layout, m)?)?;
     m.add_function(wrap_pyfunction!(names, m)?)?;
+    m.add_function(wrap_pyfunction!(macro_py::macro_consts, m)?)?;
     Ok(())
 }
