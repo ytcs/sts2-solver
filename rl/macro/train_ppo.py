@@ -54,7 +54,12 @@ def train(a) -> None:
         backend = OracleCombatBackend(oracle, seed=a.seed)
     else:
         cnet = load_combat(a.combat, DEV)
-        backend = RealCombatBackend(cnet, mode=a.combat_mode, M=a.M, K=a.K, roots=a.roots, force_potions=True, dev=DEV)
+        rnet = load_combat(a.roll_ckpt, DEV) if a.roll_ckpt else None
+        backend = RealCombatBackend(
+            cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
+            cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, sh=a.sh,
+            force_potions=True, dev=DEV,
+        )
 
     snaps = json.load(open(a.backplay)) if a.backplay else None
     if snaps is not None and a.act is not None:
@@ -96,18 +101,10 @@ def train(a) -> None:
         ep_wins = ep_tot = 0
 
         for t in range(T):
-            # Drain any pending combats & reset finished envs before taking one macro decision step
+            # Ensure all envs are at a macro decision before stepping
             for _ in range(8):
                 mac, com, done = menv.stages()
                 if done:
-                    s = menv.summary()
-                    for ei in done:
-                        ep_tot += 1
-                        w = bool(s["won"][ei])
-                        ep_wins += int(w)
-                        if t > 0:
-                            step_rew[t - 1, ei] += 1.0 if w else 0.0
-                            step_done[t - 1, ei] = 1.0
                     _reset_envs(done)
                 if com:
                     goals = compute_shadow_goals(menv, com, net if a.use_shadow else None, fast=True, dev=DEV, amp=use_amp)
@@ -137,6 +134,26 @@ def train(a) -> None:
             mac, _, _ = menv.stages()
             if mac:
                 menv.step_indices(mac, step_act[t, mac].astype(np.int32))
+
+            # Immediately drain any combats & terminal states triggered by action `t` (zero boundary drops!)
+            for _ in range(8):
+                _, com, done = menv.stages()
+                if com:
+                    goals = compute_shadow_goals(menv, com, net if a.use_shadow else None, fast=True, dev=DEV, amp=use_amp)
+                    backend.resolve(menv, com, goals=goals)
+                _, com, done = menv.stages()
+                if done:
+                    s = menv.summary()
+                    for ei in done:
+                        ep_tot += 1
+                        w = bool(s["won"][ei])
+                        ep_wins += int(w)
+                        step_rew[t, ei] += 1.0 if w else 0.0
+                        step_done[t, ei] = 1.0
+                    _reset_envs(done)
+                _, com, done = menv.stages()
+                if not com and not done:
+                    break
 
         # Bootstrap final value & compute GAE on GPU
         with torch.no_grad():
@@ -215,7 +232,11 @@ def train(a) -> None:
 
         if upd % a.eval_every == 0 or upd == a.updates:
             ev_net = ema.module if ema is not None else net
-            ev = eval_macro(ev_net, backend, oracle=oracle, n_runs=a.eval_runs, seed=a.seed + 55555, backplay_snaps=snaps, dev=DEV, amp=use_amp)
+            ev = eval_macro(
+                ev_net, backend, oracle=oracle, n_runs=a.eval_runs, seed=a.seed + 55555,
+                backplay_snaps=snaps, decision_mode=("afterstate" if a.eval_afterstate else "policy"),
+                use_shadow=a.use_shadow, dev=DEV, amp=use_amp,
+            )
             print("  EVAL " + format_macro_report(ev), flush=True)
             if ev["win"] >= best_win:
                 best_win = ev["win"]
@@ -226,6 +247,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--init", required=True)
     ap.add_argument("--combat", default=None)
+    ap.add_argument("--roll-ckpt", default=None)
     ap.add_argument("--oracle", default=None)
     ap.add_argument("--backplay", default=None)
     ap.add_argument("--act", type=int, default=None)
@@ -250,6 +272,11 @@ def main():
     ap.add_argument("--M", type=int, default=3)
     ap.add_argument("--K", type=int, default=8)
     ap.add_argument("--roots", type=int, default=256)
+    ap.add_argument("--cover", action="store_true")
+    ap.add_argument("--futures", type=int, default=32)
+    ap.add_argument("--exact-turn", action="store_true")
+    ap.add_argument("--sh", action="store_true")
+    ap.add_argument("--eval-afterstate", action="store_true")
     ap.add_argument("--use-shadow", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--amp", action="store_true")

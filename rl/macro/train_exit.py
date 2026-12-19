@@ -50,11 +50,13 @@ def _collect_round(
     seed: int,
     snaps: list[dict] | None,
     use_afterstate: bool,
+    collect_temp: float,
     crn: CRNSearch | None,
     crn_frac: float,
     use_shadow: bool,
     dev: torch.device,
     amp: bool,
+    runner: CompiledMacroRunner | None = None,
 ) -> dict:
     rng = np.random.default_rng(seed)
     if snaps:
@@ -64,7 +66,7 @@ def _collect_round(
     else:
         menv = sts2.BatchMacroEnv(n_runs, seed=seed)
 
-    af = AfterstateScorer(macro_net, oracle=oracle, prior_weight=0.08, dev=dev, amp=amp) if use_afterstate else None
+    af = AfterstateScorer(macro_net, oracle=oracle, prior_weight=0.08, dev=dev, amp=amp, runner=runner) if use_afterstate else None
     per_env_obs: list[list[dict[str, np.ndarray]]] = [[] for _ in range(n_runs)]
     per_env_act: list[list[int]] = [[] for _ in range(n_runs)]
     per_env_q: list[list[np.ndarray | None]] = [[] for _ in range(n_runs)]
@@ -93,7 +95,7 @@ def _collect_round(
                         if oi >= 0 and np.isfinite(c_q[row_i, ci]):
                             q_mat[row_i, oi] = c_q[row_i, ci]
             elif af is not None:
-                acts, _ = af.select(menv, mac, obs_cur=obs)
+                acts, _ = af.select(menv, mac, obs_cur=obs, temp=collect_temp, rng=rng)
             else:
                 with amp_ctx(amp, dev):
                     lg = macro_net(to_device(obs, dev), policy=True)[0].float().cpu().numpy()
@@ -158,24 +160,34 @@ def train(a) -> None:
         backend = OracleCombatBackend(oracle, seed=a.seed)
     else:
         cnet = load_combat(a.combat, DEV)
-        backend = RealCombatBackend(cnet, mode=a.combat_mode, M=a.M, K=a.K, roots=a.roots, force_potions=True, dev=DEV)
+        rnet = load_combat(a.roll_ckpt, DEV) if a.roll_ckpt else None
+        backend = RealCombatBackend(
+            cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
+            cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, sh=a.sh,
+            force_potions=True, dev=DEV,
+        )
     crn = CRNSearch(net, backend=backend, oracle=oracle, M=a.crn_m, K=a.crn_k, horizon=a.crn_horizon, dev=DEV, amp=use_amp) if a.crn_frac > 0 else None
 
     all_snaps = json.load(open(a.backplay)) if a.backplay else []
     act_sched = [int(x) for x in a.acts.split(",")]
     best_win = -1.0
+    prev_act: int | None = None
 
     for rnd in range(1, a.rounds + 1):
         t0 = time.time()
         stage_act = act_sched[min(len(act_sched) - 1, (rnd - 1) * len(act_sched) // max(1, a.rounds))]
+        if prev_act is not None and stage_act != prev_act:
+            best_win = -1.0
+        prev_act = stage_act
         snaps = [s for s in all_snaps if int(s.get("act", -1)) == stage_act] if (stage_act > 0 and all_snaps) else None
 
         ev_net = ema.module if ema is not None else net
         ev_net.eval()
+        ev_runner = CompiledMacroRunner(ev_net, dev=DEV, amp=use_amp, enable_compile=False)
         data = _collect_round(
             ev_net, backend, oracle, n_runs=a.runs_per_round, seed=a.seed + rnd * 1009,
-            snaps=snaps, use_afterstate=a.afterstate, crn=crn, crn_frac=a.crn_frac,
-            use_shadow=a.use_shadow, dev=DEV, amp=use_amp,
+            snaps=snaps, use_afterstate=a.afterstate, collect_temp=a.collect_temp, crn=crn, crn_frac=a.crn_frac,
+            use_shadow=a.use_shadow, dev=DEV, amp=use_amp, runner=ev_runner,
         )
         n_rows = len(data["act"])
         if n_rows == 0:
@@ -240,21 +252,25 @@ def train(a) -> None:
         )
         if rnd % a.eval_every == 0 or rnd == a.rounds:
             ev_net = ema.module if ema is not None else net
+            ev_runner = CompiledMacroRunner(ev_net, dev=DEV, amp=use_amp, enable_compile=False)
             ev = eval_macro(
                 ev_net, backend, oracle=oracle, n_runs=a.eval_runs, seed=a.seed + 77777,
                 backplay_snaps=snaps, decision_mode=("afterstate" if a.afterstate else "policy"),
-                use_shadow=a.use_shadow, dev=DEV, amp=use_amp,
+                use_shadow=a.use_shadow, dev=DEV, amp=use_amp, runner=ev_runner,
             )
             print("  EVAL " + format_macro_report(ev), flush=True)
             if ev["win"] >= best_win:
                 best_win = ev["win"]
-                save_ckpt(a.out, ev_net, args=m_args, extra={"round": rnd, "eval": ev})
+                save_ckpt(a.out, ev_net, args=m_args, extra={"round": rnd, "act": stage_act, "eval": ev})
+                if len(set(act_sched)) > 1:
+                    save_ckpt(a.out.replace(".pt", f"_act{stage_act + 1}.pt"), ev_net, args=m_args, extra={"round": rnd, "act": stage_act, "eval": ev})
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--init", required=True)
     ap.add_argument("--combat", default=None)
+    ap.add_argument("--roll-ckpt", default=None)
     ap.add_argument("--oracle", default=None)
     ap.add_argument("--backplay", default=None)
     ap.add_argument("--acts", default="2,1,0", help="Reverse-Act curriculum (0-indexed: 2=Act3, 1=Act2, 0=Floor1)")
@@ -271,6 +287,7 @@ def main():
     ap.add_argument("--q-temp", type=float, default=0.08)
     ap.add_argument("--ema", type=float, default=0.995)
     ap.add_argument("--afterstate", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--collect-temp", type=float, default=0.04, help="Afterstate Boltzmann exploration temp during collection (0=greedy)")
     ap.add_argument("--crn-frac", type=float, default=0.0)
     ap.add_argument("--crn-m", type=int, default=4)
     ap.add_argument("--crn-k", type=int, default=4)
@@ -279,6 +296,10 @@ def main():
     ap.add_argument("--M", type=int, default=3)
     ap.add_argument("--K", type=int, default=8)
     ap.add_argument("--roots", type=int, default=256)
+    ap.add_argument("--cover", action="store_true")
+    ap.add_argument("--futures", type=int, default=32)
+    ap.add_argument("--exact-turn", action="store_true")
+    ap.add_argument("--sh", action="store_true")
     ap.add_argument("--use-shadow", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--amp", action="store_true")

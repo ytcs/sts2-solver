@@ -41,7 +41,14 @@ class AfterstateScorer:
         return self.runner.eval_state(obs_dict, batch=self.batch)
 
     @torch.no_grad()
-    def select(self, menv: sts2.BatchMacroEnv, idxs: list[int], obs_cur: dict[str, np.ndarray] | None = None) -> tuple[np.ndarray, np.ndarray]:
+    def select(
+        self,
+        menv: sts2.BatchMacroEnv,
+        idxs: list[int],
+        obs_cur: dict[str, np.ndarray] | None = None,
+        temp: float = 0.0,
+        rng: np.random.Generator | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Return `(actions, scores_matrix)` for `idxs` using Rust `fork_afterstates` + `CombatOracle`."""
         n = len(idxs)
         if n == 0:
@@ -79,8 +86,22 @@ class AfterstateScorer:
                 scores[p_i, a_i] = float(v_af[k]) + (float(scores[p_i, a_i]) if scores[p_i, a_i] > -1e8 else 0.0)
 
         # Mask illegal options strictly
-        scores = np.where(obs_cur["opt_mask"].astype(bool), scores, -1e9)
-        acts = scores.argmax(axis=1).astype(np.int32)
+        mask_b = obs_cur["opt_mask"].astype(bool)
+        scores = np.where(mask_b, scores, -1e9)
+        if temp > 0.0 and rng is not None:
+            acts = np.zeros(n, np.int32)
+            for i in range(n):
+                leg = np.flatnonzero(mask_b[i])
+                if len(leg) <= 1:
+                    acts[i] = int(leg[0]) if len(leg) else 0
+                    continue
+                sub = (scores[i, leg].astype(np.float64)) / float(temp)
+                sub -= sub.max()
+                p = np.exp(sub)
+                p /= max(float(p.sum()), 1e-12)
+                acts[i] = int(leg[int(rng.choice(len(leg), p=p))])
+        else:
+            acts = scores.argmax(axis=1).astype(np.int32)
         return acts, scores
 
 
