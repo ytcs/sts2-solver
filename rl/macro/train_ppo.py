@@ -46,6 +46,7 @@ def train(a) -> None:
     ema = EMA(net, decay=a.ema) if a.ema > 0 else None
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-3, fused=(DEV.type == "cuda"))
     tr_runner = CompiledMacroRunner(net, dev=DEV, amp=use_amp, enable_compile=bool(a.compile))
+    ref_fn = (torch.compile(lambda b_: ref(b_, policy=True, k_pack=128)[0], dynamic=False) if (ref is not None and a.compile and DEV.type == "cuda") else None)
 
     oracle = CombatOracle(load_pred_lite(a.oracle, DEV), DEV) if a.oracle else None
     if a.combat_mode == "oracle":
@@ -195,7 +196,7 @@ def train(a) -> None:
                 loss = p_loss + a.vf_coef * v_loss - a.ent_coef * ent + 1e-3 * z_loss(lg, bt["opt_mask"])
                 if ref is not None:
                     with torch.no_grad(), amp_ctx(use_amp, DEV):
-                        ref_lg = ref(bt, policy=True)[0]
+                        ref_lg = ref_fn(bt) if (ref_fn is not None and int(bt["glob"].shape[0]) == a.mb) else ref(bt, policy=True)[0]
                     kl_r = kl_anchor_loss(lp, masked_logp(ref_lg, bt["opt_mask"]), bt["opt_mask"], mode="forward", weight=vm)
                     loss = loss + a.kl_coef * kl_r
                     kl_acc += float(kl_r.item())

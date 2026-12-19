@@ -698,7 +698,7 @@ class CompiledMacroRunner:
             s1 = min(s0 + batch, n)
             m = s1 - s0
             bt = {k: torch.from_numpy(v[s0:s1]).to(self.dev, non_blocking=True) for k, v in obs_np.items()}
-            if self.enabled and m <= self._STATE_BUCKETS[-1]:
+            if self.enabled and 128 <= m <= self._STATE_BUCKETS[-1]:
                 bk = next(b for b in self._STATE_BUCKETS if b >= m)
                 fn = self._st_fns.get(bk)
                 if fn is None:
@@ -723,7 +723,7 @@ class CompiledMacroRunner:
             s1 = min(s0 + batch, n)
             m = s1 - s0
             bt = {k: torch.from_numpy(v[s0:s1]).to(self.dev, non_blocking=True) for k, v in obs_np.items()}
-            if self.enabled and m <= self._POL_BUCKETS[-1]:
+            if self.enabled and 128 <= m <= self._POL_BUCKETS[-1]:
                 bk = next(b for b in self._POL_BUCKETS if b >= m)
                 fn = self._pol_fns.get(bk)
                 if fn is None:

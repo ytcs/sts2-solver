@@ -101,6 +101,7 @@ def train(a) -> None:
 
     # Static-shape compiled training forward (1.5-1.8x faster on Blackwell, zero SymPy stall!)
     train_fns: dict[tuple[int, int, bool], object] = {}
+    ref_fns: dict[tuple[int, int, bool], object] = {}
     use_compile = bool(a.compile and DEV.type == "cuda")
 
     def _train_fwd(ob, mk, gb, E_b: int, L_b: int, has_dec: bool):
@@ -111,6 +112,16 @@ def train(a) -> None:
         if fn is None:
             fn = torch.compile(lambda o, m, g, _e=E_b, _l=L_b, _hd=has_dec: net(o, m, goals=g, resources=True, E=_e, L=_l, has_dec=_hd), dynamic=False)
             train_fns[key] = fn
+        return fn(ob, mk, gb)
+
+    def _ref_fwd(ob, mk, gb, E_b: int, L_b: int, has_dec: bool):
+        if not use_compile or ob.shape[0] != a.mb:
+            return ref(ob, mk, value=False, goals=gb, E=E_b, L=L_b, has_dec=has_dec)[0]
+        key = (E_b, L_b, has_dec)
+        fn = ref_fns.get(key)
+        if fn is None:
+            fn = torch.compile(lambda o, m, g, _e=E_b, _l=L_b, _hd=has_dec: ref(o, m, value=False, goals=g, E=_e, L=_l, has_dec=_hd)[0], dynamic=False)
+            ref_fns[key] = fn
         return fn(ob, mk, gb)
 
     # Pre-allocated GPU rollout buffers (on CUDA ~473 MB -> eliminates 0.41s/upd unpinned PCIe H2D!)
@@ -329,7 +340,7 @@ def train(a) -> None:
                 loss = p_loss + a.vf_coef * v_loss - a.ent_coef * ent
                 if ref is not None:
                     with torch.no_grad(), amp_ctx(use_amp, DEV):
-                        ref_lg = ref(ob, mk, value=False, goals=gb, E=8, L=64, has_dec=has_dec_mb)[0]
+                        ref_lg = _ref_fwd(ob, mk, gb, E_b=8, L_b=64, has_dec=has_dec_mb)
                     kl_ref = kl_anchor_loss(lp, masked_logp(ref_lg, mk), mk, mode="forward")
                     loss = loss + a.kl_coef * kl_ref
                     kl_acc += float(kl_ref.item())

@@ -15,6 +15,7 @@ def configure_cuda() -> None:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.set_float32_matmul_precision("high")
+        torch._dynamo.config.cache_size_limit = 32
 
 
 def amp_ctx(enabled: bool = True, dev: torch.device = DEV):
