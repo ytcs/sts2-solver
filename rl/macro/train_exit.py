@@ -151,7 +151,17 @@ def train(a) -> None:
         opt_enc_feat=net.opt_enc_feat, n_events=net.n_events,
     )
     ema = EMA(net, decay=a.ema) if a.ema > 0 else None
-    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-3, fused=(DEV.type == "cuda"))
+    val_params, base_params = [], []
+    for nm, p in net.named_parameters():
+        if "val_head" in nm:
+            val_params.append(p)
+        else:
+            base_params.append(p)
+    opt = torch.optim.AdamW(
+        [{"params": base_params, "lr": a.lr}, {"params": val_params, "lr": a.lr * 5.0}],
+        weight_decay=1e-3,
+        fused=(DEV.type == "cuda"),
+    )
     tr_runner = CompiledMacroRunner(net, dev=DEV, amp=use_amp, enable_compile=bool(a.compile))
 
     oracle = CombatOracle(load_pred_lite(a.oracle, DEV), DEV) if a.oracle else None
@@ -169,47 +179,61 @@ def train(a) -> None:
     crn = CRNSearch(net, backend=backend, oracle=oracle, M=a.crn_m, K=a.crn_k, horizon=a.crn_horizon, dev=DEV, amp=use_amp) if a.crn_frac > 0 else None
 
     all_snaps = json.load(open(a.backplay)) if a.backplay else []
+    val_all_snaps = json.load(open(a.val_backplay)) if a.val_backplay else all_snaps
     act_sched = [int(x) for x in a.acts.split(",")]
     best_win = -1.0
     prev_act: int | None = None
+    replay: list[dict] = []
 
     for rnd in range(1, a.rounds + 1):
         t0 = time.time()
         stage_act = act_sched[min(len(act_sched) - 1, (rnd - 1) * len(act_sched) // max(1, a.rounds))]
         if prev_act is not None and stage_act != prev_act:
             best_win = -1.0
+            replay.clear()
         prev_act = stage_act
         snaps = [s for s in all_snaps if int(s.get("act", -1)) == stage_act] if (stage_act > 0 and all_snaps) else None
+        val_snaps = [s for s in val_all_snaps if int(s.get("act", -1)) == stage_act] if (stage_act > 0 and val_all_snaps) else None
 
         ev_net = ema.module if ema is not None else net
         ev_net.eval()
         ev_runner = CompiledMacroRunner(ev_net, dev=DEV, amp=use_amp, enable_compile=False)
         data = _collect_round(
             ev_net, backend, oracle, n_runs=a.runs_per_round, seed=a.seed + rnd * 1009,
-            snaps=snaps, use_afterstate=a.afterstate, collect_temp=a.collect_temp, crn=crn, crn_frac=a.crn_frac,
-            use_shadow=a.use_shadow, dev=DEV, amp=use_amp, runner=ev_runner,
+            snaps=snaps, use_afterstate=(a.afterstate and (rnd > 1 or a.afterstate_rnd1)), collect_temp=a.collect_temp,
+            crn=crn, crn_frac=a.crn_frac, use_shadow=(a.use_shadow and rnd > 1), dev=DEV, amp=use_amp, runner=ev_runner,
         )
-        n_rows = len(data["act"])
-        if n_rows == 0:
+        if len(data["act"]) == 0:
             continue
+        replay.append(data)
+        if len(replay) > max(1, a.replay_rounds):
+            replay.pop(0)
+        buf = dict(
+            obs=_concat_dicts([r["obs"] for r in replay]),
+            act=np.concatenate([r["act"] for r in replay], axis=0),
+            y_win=np.concatenate([r["y_win"] for r in replay], axis=0),
+            q_mat=np.concatenate([r["q_mat"] for r in replay], axis=0),
+            has_q=np.concatenate([r["has_q"] for r in replay], axis=0),
+        )
+        n_rows = len(buf["act"])
 
         net.train()
         total_steps = a.epochs * ((n_rows + a.mb - 1) // a.mb)
         step = 0
-        vl_acc = pl_acc = 0.0
+        vl_acc = pl_acc = brier_acc = vstd_acc = 0.0
         nb = 0
         for _ in range(a.epochs):
             sh = rng.permutation(n_rows)
             for b0 in range(0, n_rows, a.mb):
                 ib = sh[b0:b0 + a.mb]
                 lr = cosine_lr(step, total_steps, a.lr, 0.1)
-                for g in opt.param_groups:
-                    g["lr"] = lr
-                bt = to_device({k: v[ib] for k, v in data["obs"].items()}, DEV)
-                at = torch.from_numpy(data["act"][ib]).to(DEV, non_blocking=True)
-                yt = torch.from_numpy(data["y_win"][ib]).to(DEV, non_blocking=True)
-                hq = torch.from_numpy(data["has_q"][ib]).to(DEV, non_blocking=True)
-                qm = torch.from_numpy(data["q_mat"][ib]).to(DEV, non_blocking=True)
+                opt.param_groups[0]["lr"] = lr
+                opt.param_groups[1]["lr"] = lr * 5.0
+                bt = to_device({k: v[ib] for k, v in buf["obs"].items()}, DEV)
+                at = torch.from_numpy(buf["act"][ib]).to(DEV, non_blocking=True)
+                yt = torch.from_numpy(buf["y_win"][ib]).to(DEV, non_blocking=True)
+                hq = torch.from_numpy(buf["has_q"][ib]).to(DEV, non_blocking=True)
+                qm = torch.from_numpy(buf["q_mat"][ib]).to(DEV, non_blocking=True)
 
                 with amp_ctx(use_amp, DEV):
                     lg, vl_opt, vl_st = tr_runner.train_both(bt, mb=a.mb)
@@ -240,14 +264,18 @@ def train(a) -> None:
                 opt.step()
                 if ema is not None:
                     ema.update(net)
+                with torch.no_grad():
+                    vp = torch.sigmoid(vl_st.float())
+                    brier_acc += float(((vp - yt) ** 2).mean().item())
+                    vstd_acc += float(vp.std().item())
                 vl_acc += float(v_loss.item())
                 pl_acc += float(p_loss.item())
                 nb += 1
                 step += 1
 
         print(
-            f"round {rnd}/{a.rounds} act={stage_act + 1} rows={n_rows:,} collect_win={data['win_rate'] * 100:.1f}% "
-            f"fl={data['mean_floor']:.1f} vl={vl_acc / max(1, nb):.4f} pl={pl_acc / max(1, nb):.4f} ({time.time() - t0:.1f}s)",
+            f"round {rnd}/{a.rounds} act={stage_act + 1} rows={n_rows:,} (new={len(data['act']):,}) collect_win={data['win_rate'] * 100:.1f}% "
+            f"fl={data['mean_floor']:.1f} vl={vl_acc / max(1, nb):.4f} brier={brier_acc / max(1, nb):.4f} vstd={vstd_acc / max(1, nb):.3f} pl={pl_acc / max(1, nb):.4f} ({time.time() - t0:.1f}s)",
             flush=True,
         )
         if rnd % a.eval_every == 0 or rnd == a.rounds:
@@ -255,7 +283,7 @@ def train(a) -> None:
             ev_runner = CompiledMacroRunner(ev_net, dev=DEV, amp=use_amp, enable_compile=False)
             ev = eval_macro(
                 ev_net, backend, oracle=oracle, n_runs=a.eval_runs, seed=a.seed + 77777,
-                backplay_snaps=snaps, decision_mode=("afterstate" if a.afterstate else "policy"),
+                backplay_snaps=val_snaps, decision_mode=("afterstate" if a.afterstate else "policy"),
                 use_shadow=a.use_shadow, dev=DEV, amp=use_amp, runner=ev_runner,
             )
             print("  EVAL " + format_macro_report(ev), flush=True)
@@ -273,20 +301,23 @@ def main():
     ap.add_argument("--roll-ckpt", default=None)
     ap.add_argument("--oracle", default=None)
     ap.add_argument("--backplay", default=None)
+    ap.add_argument("--val-backplay", default=None, help="Optional held-out validation backplay JSON")
     ap.add_argument("--acts", default="2,1,0", help="Reverse-Act curriculum (0-indexed: 2=Act3, 1=Act2, 0=Floor1)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--rounds", type=int, default=12)
     ap.add_argument("--runs-per-round", type=int, default=64)
+    ap.add_argument("--replay-rounds", type=int, default=3, help="Sliding replay window in rounds for V_macro calibration")
     ap.add_argument("--eval-runs", type=int, default=30)
     ap.add_argument("--eval-every", type=int, default=2)
-    ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--mb", type=int, default=256)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--pol-coef", type=float, default=0.5)
     ap.add_argument("--kl-coef", type=float, default=0.05)
     ap.add_argument("--q-temp", type=float, default=0.08)
-    ap.add_argument("--ema", type=float, default=0.995)
+    ap.add_argument("--ema", type=float, default=0.0)
     ap.add_argument("--afterstate", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--afterstate-rnd1", action="store_true", help="Enable Afterstate on round 1 too (when init V_macro is already trained)")
     ap.add_argument("--collect-temp", type=float, default=0.04, help="Afterstate Boltzmann exploration temp during collection (0=greedy)")
     ap.add_argument("--crn-frac", type=float, default=0.0)
     ap.add_argument("--crn-m", type=int, default=4)
