@@ -33,7 +33,9 @@ def _kind(enc: str) -> str:
 
 
 def _summarize(scenarios: list[dict], oc: np.ndarray, hp_end: np.ndarray, det: np.ndarray, p0: np.ndarray | None = None) -> dict:
-    won = oc == 1
+    killed = oc == 1
+    timed_out = oc == 5
+    won = killed | timed_out  # Battleworn Dummy timeout (oc==5) is a non-lethal survival
     lost = oc == -1
     max_hp = np.array([max(1, int(s.get("max_hp", 80))) for s in scenarios], np.float32)
     pots_init = np.array([sum(1 for p in (s.get("potions") or []) if p) for s in scenarios], np.int32)
@@ -55,6 +57,8 @@ def _summarize(scenarios: list[dict], oc: np.ndarray, hp_end: np.ndarray, det: n
     out = {
         "n": int(len(oc)),
         "win": float(won.mean()) if len(oc) else 0.0,
+        "kill": float(killed.mean()) if len(oc) else 0.0,
+        "dummy_to": int(timed_out.sum()),
         "hp_frac_win": float((hp_end[won] / max_hp[won]).mean()) if won.any() else 0.0,
         "pots_spent": float(pots_spent.mean()) if len(oc) else 0.0,
         "lost": int(lost.sum()),
@@ -188,6 +192,7 @@ def eval_search(
     conf_skip: float = 1.0,
     sh: bool = False,
     force_potions: bool = True,
+    leaf_turns: int = 2,
     roll_net=None,
     goals_mode: str = "linear",
     amp: bool = True,
@@ -198,7 +203,7 @@ def eval_search(
     fs = FastSearch(
         net, roll_net=roll_net, M=M, K=K, roots=min(roots, max(1, n)), amp=amp,
         cover=cover, futures=futures, exact_turn=exact_turn, conf_skip=conf_skip,
-        sh=sh, force_potions=force_potions,
+        sh=sh, force_potions=force_potions, leaf_turns=leaf_turns,
     )
     js = np.arange(n, dtype=np.uint32)
     jd = np.array([np.uint64(seed) * np.uint64(1_000_003) + np.uint64(i) for i in range(n)], dtype=np.uint64)
@@ -237,6 +242,7 @@ def main():
     ap.add_argument("--exact-turn", action="store_true")
     ap.add_argument("--conf-skip", type=float, default=1.0)
     ap.add_argument("--sh", action="store_true")
+    ap.add_argument("--leaf-turns", type=int, default=2)
     ap.add_argument("--force-potions", action=argparse.BooleanOptionalAction, default=True)
     a = ap.parse_args()
 
@@ -253,7 +259,7 @@ def main():
         res = eval_search(
             net, scen, seed=a.seed, M=a.M, K=a.K, roots=a.roots, cover=a.cover,
             futures=a.futures, exact_turn=a.exact_turn, conf_skip=a.conf_skip,
-            sh=a.sh, force_potions=a.force_potions, roll_net=roll_net, goals_mode=a.goals_mode,
+            sh=a.sh, force_potions=a.force_potions, leaf_turns=a.leaf_turns, roll_net=roll_net, goals_mode=a.goals_mode,
         )
     print(format_report(res, time.time() - t0), flush=True)
 

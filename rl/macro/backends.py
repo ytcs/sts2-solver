@@ -45,6 +45,8 @@ class RealCombatBackend:
         conf_skip: float = 1.0,
         sh: bool = False,
         force_potions: bool = True,
+        boss_leaf_turns: int = 4,
+        boss_futures: int = 128,
         compile_net: bool = False,
         amp: bool = True,
         dev: torch.device = DEV,
@@ -69,6 +71,17 @@ class RealCombatBackend:
                 conf_skip=conf_skip, sh=sh, force_potions=force_potions, compile_net=compile_net,
             )
             if mode in ("adaptive", "search")
+            else None
+        )
+        # Dedicated deeper-horizon boss search (leaf_turns=4 flips ~40% of multi-phase Act 2/3 Boss deaths!)
+        self.boss_fs = (
+            FastSearch(
+                self.net, roll_net=None, M=M, K=max(K, 8), max_steps=max_steps, roots=min(roots, 128),
+                amp=self.amp, cover=True, futures=max(futures, boss_futures), exact_turn=True,
+                conf_skip=1.0, sh=False, force_potions=force_potions, leaf_turns=boss_leaf_turns,
+                compile_net=compile_net,
+            )
+            if mode in ("adaptive", "search") and boss_leaf_turns > 2
             else None
         )
         self.n_greedy = 0
@@ -147,18 +160,18 @@ class RealCombatBackend:
         if done_ids:
             menv.apply_combat_rows(done_ids, np.concatenate(done_ocs), np.concatenate(done_hps), np.concatenate(done_det, axis=0))
 
-    def _resolve_search(self, menv: sts2.BatchMacroEnv, idxs: list[int], goals: dict[str, np.ndarray] | None) -> None:
+    def _resolve_search(self, menv: sts2.BatchMacroEnv, idxs: list[int], goals: dict[str, np.ndarray] | None, use_boss_fs: bool = False) -> None:
         if not idxs:
             return
-        assert self.fs is not None
+        eng = self.boss_fs if (use_boss_fs and self.boss_fs is not None) else self.fs
+        assert eng is not None
         self.n_search += len(idxs)
         if goals is None and self.is_eg:
             goals = H.sample_goals(np.random.default_rng(0), len(idxs), sts2.SETUP_RELICS, mode="macro")
-        # `FastSearch.run_from_macro` automatically wires `worth = H.goals_to_worth(goals, max_hps)`!
-        res = self.fs.run_from_macro(menv, idxs, goals=goals)
+        res = eng.run_from_macro(menv, idxs, goals=goals)
         ocs = np.rint(res[:, 1]).astype(np.int8)
         hps = np.rint(res[:, 6]).astype(np.int32)
-        menv.apply_combat_rows(idxs, ocs, hps, self.fs.details)
+        menv.apply_combat_rows(idxs, ocs, hps, eng.details)
 
     def resolve(self, menv: sts2.BatchMacroEnv, combat_idxs: list[int], goals: dict[str, np.ndarray] | None = None) -> None:
         if not combat_idxs:
@@ -166,28 +179,33 @@ class RealCombatBackend:
         if self.mode == "greedy":
             self._resolve_greedy(menv, combat_idxs, goals)
             return
+        meta = {ei: (k, act, bp) for ei, k, act, bp in menv.pending_combat_meta(combat_idxs)}
         if self.mode == "search":
-            self._resolve_search(menv, combat_idxs, goals)
+            b_pos = [p for p, ei in enumerate(combat_idxs) if meta.get(ei, (0, 0, 0))[0] == 2] if self.boss_fs is not None else []
+            o_pos = [p for p in range(len(combat_idxs)) if p not in set(b_pos)]
+            if o_pos:
+                self._resolve_search(menv, [combat_idxs[p] for p in o_pos], {k: v[o_pos] for k, v in goals.items()} if goals is not None else None, use_boss_fs=False)
+            if b_pos:
+                self._resolve_search(menv, [combat_idxs[p] for p in b_pos], {k: v[b_pos] for k, v in goals.items()} if goals is not None else None, use_boss_fs=True)
             return
-        # Adaptive: Bosses (kind==2), Elites (kind==1), or low-HP hallways (<55% HP) use FastSearch; safe hallways use greedy
+        # Adaptive: Bosses -> deep boss_fs (leaf_turns=4); Elites & low-HP hallways -> FastSearch; safe hallways -> greedy
         summ = menv.summary()
         hp_arr, mhp_arr = summ["hp"], np.maximum(summ["max_hp"], 1)
-        meta = {ei: (k, act, bp) for ei, k, act, bp in menv.pending_combat_meta(combat_idxs)}
-        s_pos, g_pos = [], []
+        b_pos, s_pos, g_pos = [], [], []
         for pos, ei in enumerate(combat_idxs):
             k, _, _ = meta.get(ei, (0, 0, 0))
-            if k >= 1 or (float(hp_arr[ei]) / float(mhp_arr[ei]) < 0.55):
+            if k == 2 and self.boss_fs is not None:
+                b_pos.append(pos)
+            elif k >= 1 or (float(hp_arr[ei]) / float(mhp_arr[ei]) < 0.55):
                 s_pos.append(pos)
             else:
                 g_pos.append(pos)
         if g_pos:
-            g_idxs = [combat_idxs[p] for p in g_pos]
-            g_sub = {k: v[g_pos] for k, v in goals.items()} if goals is not None else None
-            self._resolve_greedy(menv, g_idxs, g_sub)
+            self._resolve_greedy(menv, [combat_idxs[p] for p in g_pos], {k: v[g_pos] for k, v in goals.items()} if goals is not None else None)
         if s_pos:
-            s_idxs = [combat_idxs[p] for p in s_pos]
-            s_sub = {k: v[s_pos] for k, v in goals.items()} if goals is not None else None
-            self._resolve_search(menv, s_idxs, s_sub)
+            self._resolve_search(menv, [combat_idxs[p] for p in s_pos], {k: v[s_pos] for k, v in goals.items()} if goals is not None else None, use_boss_fs=False)
+        if b_pos:
+            self._resolve_search(menv, [combat_idxs[p] for p in b_pos], {k: v[b_pos] for k, v in goals.items()} if goals is not None else None, use_boss_fs=True)
 
 
 class OracleCombatBackend:

@@ -63,7 +63,7 @@ def collect(a) -> None:
     fs = FastSearch(
         net, roll_net=roll_net, M=a.M, K=a.K, record=True, roots=a.roots, amp=True,
         cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, conf_skip=a.conf_skip,
-        sh=a.sh, force_potions=a.force_potions,
+        sh=a.sh, force_potions=a.force_potions, leaf_turns=a.leaf_turns,
     )
     W = fs.M
     fs.warm()
@@ -444,6 +444,7 @@ def main():
     c.add_argument("--save-cal-meta", action="store_true")
     c.add_argument("--conf-skip", type=float, default=1.0)
     c.add_argument("--sh", action="store_true")
+    c.add_argument("--leaf-turns", type=int, default=2)
     c.add_argument("--force-potions", action=argparse.BooleanOptionalAction, default=True)
 
     t = sub.add_parser("train")
