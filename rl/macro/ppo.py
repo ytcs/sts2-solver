@@ -1144,19 +1144,22 @@ def train(a):
                       f"h/s={ev['heals']}/{ev['smiths']} rem={ev['shop_rems']} sk={ev['card_skips']}/{ev['card_takes']+ev['card_skips']} | {bc_t}", flush=True)
                 _refresh_pred_lite(rec_sc, seed_tag=7000 + upd)
             else:
-                ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100 + upd, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss)
+                ev = evaluate_runs(ev_net, backend, n_runs=a.eval_runs, seed=9100, character=a.character, use_shadow=a.use_shadow, dev=DEV, single_boss=a.single_boss)
                 bc = " ".join(f"{k[:3]}={v:.2f}(f{ev['by_char_floor'][k]:.0f})" for k, v in ev["by_char"].items())
                 print(f"  eval({a.backend}, n={ev['n']}, {ev['dt']:.1f}s): win={ev['win']:.3f} act={ev['act']:.2f} floor={ev['floor']:.1f} "
                       f"a2={ev['a2_clear']:.2f} a3b1={ev['a3b1_clear']:.2f} deck={ev['deck']:.1f}(b{ev['basics']:.1f}/u{ev['upgs']:.1f}) "
                       f"h/s={ev['heals']}/{ev['smiths']} rem={ev['shop_rems']} sk={ev['card_skips']}/{ev['card_takes']+ev['card_skips']} | {bc}", flush=True)
-            ev_s = float(ev["win"]) + 0.15 * float(ev["a3b1_clear"]) + 0.05 * (float(ev["floor"]) / 52.0)
-            if ev_s > best_eval_s + 0.008:
+            ev_s = float(ev["win"]) + 0.15 * float(ev["a3b1_clear"]) + 0.05 * float(ev["a2_clear"]) + 0.05 * (float(ev["floor"]) / 52.0)
+            if ev_s > best_eval_s:
+                imp = ev_s - best_eval_s
+                first_eval = best_eval_s < 0.0
                 best_eval_s = ev_s
                 best_eval_win = max(best_eval_win, float(ev["win"]))
-                no_imp_evals = 0
+                no_imp_evals = 0 if (first_eval or imp > 0.002) else (no_imp_evals + 1)
                 collapse_evals = 0
                 stem, ext = os.path.splitext(a.out)
                 save_macro(f"{stem}_best_ema{ext}", ev_net, net_args, total_steps)
+                print(f"  [best_ema] saved {stem}_best_ema{ext} (S={ev_s:.4f})", flush=True)
             else:
                 no_imp_evals += 1
                 if best_eval_win >= 0.15 and float(ev["win"]) < best_eval_win - 0.10:
