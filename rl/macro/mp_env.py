@@ -123,7 +123,7 @@ def _worker_loop(conn, wid: int, offset_w: int, lg_off: int, n_local: int, seed:
                 pf = min(1.0, max(0.0, e.floor / 50.0))
                 ps = 0.15 * (pf ** 1.5) + (0.15 if e.act >= 1 else 0.0) + (0.25 if e.act >= 2 else 0.0) + (0.45 if (e.act >= 2 and e.boss_phase >= 1) else 0.0)
             elif progress_mode == "boss_only":
-                ps = (0.12 if e.act >= 2 else 0.0) + (0.88 if (e.act >= 2 and e.boss_phase >= 1) else 0.0)
+                ps = (0.25 if e.act >= 2 else 0.0) + (0.75 if (e.act >= 2 and e.boss_phase >= 1) else 0.0)
             else:
                 ps = min(1.0, (e.floor / 52.0 + 0.15 * e.act) / 1.30)
             return prog_w * ps

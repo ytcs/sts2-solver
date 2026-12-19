@@ -3326,7 +3326,37 @@ class RealCombatBackend:
             return
 
         g_np = sub_goals if sub_goals is not None else (self._default_room_goals(sub_envs) if self.is_eg else None)
-        ocs, hps, det, _, _ = self._run_vec_policy(scens, int(sub_envs[0].pending_combat["seed"]), g_np, track_ehp=False)
+        boss_idx = ([i for i, e in enumerate(sub_envs)
+                     if e.pending_combat["kind"] == "boss" and e.act >= self.boss_min_act]
+                    if self.boss_search else [])
+        if boss_idx:
+            bset = set(boss_idx)
+            fast_idx = [i for i in range(n) if i not in bset]
+            ocs = np.zeros(n, np.int32)
+            hps = np.zeros(n, np.int32)
+            det = np.zeros((n, sts2.DETAILS_COLS), np.float32)
+            if fast_idx:
+                f_sc = [scens[i] for i in fast_idx]
+                f_g = ({k: v[fast_idx] for k, v in g_np.items()} if g_np is not None else None)
+                f_oc, f_hp, f_det, _, _ = self._run_vec_policy(f_sc, int(sub_envs[fast_idx[0]].pending_combat["seed"]), f_g, track_ehp=False)
+                for pos, i in enumerate(fast_idx):
+                    ocs[i], hps[i], det[i] = f_oc[pos], f_hp[pos], f_det[pos]
+            b_sc = [scens[i] for i in boss_idx]
+            b_sd = np.array([sub_envs[i].pending_combat["seed"] for i in boss_idx], np.uint64)
+            b_g = ({k: v[boss_idx] for k, v in g_np.items()} if g_np is not None else None)
+            fs = self._get_fs(
+                no_w=True, M=self.boss_M, K=self.boss_K, cover=self.boss_cover, exact_turn=self.boss_exact,
+                futures=self.boss_futures, conf_skip=self.boss_conf_skip, groups=(1 if len(boss_idx) < 32 else 2),
+            )
+            res = fs.run(b_sc, np.arange(len(boss_idx), dtype=np.uint32), b_sd, goals=b_g)
+            b_oc = np.rint(res[:, 1]).astype(np.int32)
+            b_won = (b_oc == 1) | (b_oc == 5)
+            b_hp = np.where(b_won, np.rint(res[:, 6]).astype(np.int32), 0)
+            b_det = fs.details.astype(np.float32)
+            for pos, i in enumerate(boss_idx):
+                ocs[i], hps[i], det[i] = b_oc[pos], b_hp[pos], b_det[pos]
+        else:
+            ocs, hps, det, _, _ = self._run_vec_policy(scens, int(sub_envs[0].pending_combat["seed"]), g_np, track_ehp=False)
         n_sr = len(SETUP_RELICS)
         off_pot = 16 + n_sr
         off_lost = off_pot + MAX_POTIONS
