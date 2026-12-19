@@ -3,10 +3,11 @@ In: deck, relics, potions, HP, encounter (A10). Out: play maximising the fight o
 
 | file | role |
 |---|---|
-| `rl/model.py` | policy/value nets: legacy `Net` and CUDA-graph-safe `EntityTransformer` (SDPA entity transformer over `obs_v4` with entity-attached macro goals, zero-init `doom_v4`, and zero-init `1/N` draw-density `pile_mean_enc`, pointer head) |
+| `rl/model.py` | policy/value nets: legacy `Net` and CUDA-graph-safe `EntityTransformer` (SDPA entity transformer over `obs_v4`, `S % 8 == 0` bf16 additive SDPA, entity-attached macro goals, zero-init `doom_v4`, `1/N` draw-density `pile_mean_enc`, sparse `rows`/`rows_w` decision cross-attention, pointer head) |
 | `rl/heads.py` | outcome head (`NC`, `BIN` must match Rust: asserted), concave HP utility, macro goal/reward pricing, and resource scales |
-| `rl/ppo.py` | blind combat PPO trainer in `sts2.VecEnv` with entity-attached macro goal sampling, HL-Gauss distributional loss, resource/potion/relic auxiliary heads, and EMA |
-| `rl/fastsearch.py` | `FastSearch`: networks for the Rust state machine; pure CUDA graphs per padded batch (`2.8s` warmup, `zero_dec` + compact `(E=4,L=32)` buckets; optional `STS2_FS_COMPILE=1`), bf16, copy-stream uploads |
+| `rl/ppo.py` | blind combat PPO trainer in pinned `sts2.VecEnv` with static-bucket `torch.compile`, precomputed `HL_GAUSS_LUT`, entity-attached macro goal sampling, resource/potion/relic auxiliary heads, zero-regression `_best_ema.pt` early stopping, and EMA |
+| `rl/fastsearch.py` | `FastSearch`: networks for the Rust state machine; pure CUDA graphs per padded batch (`2.8s` warmup, `zero_dec` + compact `(E=4,L=32)` + sparse `cap=16` buckets, shared `graph_pool_handle`, Sequential Halving `--sh`, `--futures` cap, `--conf-skip`), bf16, copy-stream uploads |
+| `rl/macro/` | full A10 run simulator (`sim.py`, `relics.py`, `minigame.py`), `MacroNet` + `MapDAGEncoder` + `StaticMacroRunner` (`model.py`), annealed room-aware `shadow_goals` (`shadow.py`), pinned shared-memory `ParallelMacroPool` (`mp_env.py`), streaming real-combat `Macro PPO` (`ppo.py`), and Real A10 FastSearch evaluator + ExIt harvester (`dyna.py`) |
 | `rl/solver.py` | `Solver`: batch solver |
 | `rl/predictor.py` | fight-start outcome distribution for macro pricing |
 | `rl/exit.py` | training (expert iteration) |
