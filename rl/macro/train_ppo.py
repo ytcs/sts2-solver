@@ -44,7 +44,17 @@ def train(a) -> None:
         opt_enc_feat=net.opt_enc_feat, n_events=net.n_events,
     )
     ema = EMA(net, decay=a.ema) if a.ema > 0 else None
-    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-3, fused=(DEV.type == "cuda"))
+    val_params, base_params = [], []
+    for nm, p in net.named_parameters():
+        if "val_head" in nm:
+            val_params.append(p)
+        else:
+            base_params.append(p)
+    opt = torch.optim.AdamW(
+        [{"params": base_params, "lr": a.lr}, {"params": val_params, "lr": a.lr * 5.0}],
+        weight_decay=1e-3,
+        fused=(DEV.type == "cuda"),
+    )
     tr_runner = CompiledMacroRunner(net, dev=DEV, amp=use_amp, enable_compile=bool(a.compile))
     ref_fn = (torch.compile(lambda b_: ref(b_, policy=True, k_pack=128)[0], dynamic=False) if (ref is not None and a.compile and DEV.type == "cuda") else None)
 
@@ -64,6 +74,9 @@ def train(a) -> None:
     snaps = json.load(open(a.backplay)) if a.backplay else None
     if snaps is not None and a.act is not None:
         snaps = [s for s in snaps if int(s.get("act", -1)) == a.act]
+    val_snaps = json.load(open(a.val_backplay)) if a.val_backplay else snaps
+    if val_snaps is not None and a.act is not None and a.val_backplay:
+        val_snaps = [s for s in val_snaps if int(s.get("act", -1)) == a.act]
 
     N, T = a.envs, a.horizon
     menv = sts2.BatchMacroEnv(N, seed=a.seed, single_boss=a.single_boss)
@@ -191,10 +204,10 @@ def train(a) -> None:
 
         net.train()
         lr = cosine_lr(upd - 1, a.updates, a.lr, 0.1)
-        for g in opt.param_groups:
-            g["lr"] = lr
+        opt.param_groups[0]["lr"] = lr
+        opt.param_groups[1]["lr"] = lr * 5.0
 
-        pl_acc = vl_acc = kl_acc = 0.0
+        pl_acc = vl_acc = kl_acc = vstd_acc = 0.0
         nb = 0
         for _ in range(a.epochs):
             perm = rng.permutation(M)
@@ -223,24 +236,27 @@ def train(a) -> None:
                 opt.step()
                 if ema is not None:
                     ema.update(net)
+                with torch.no_grad():
+                    vstd_acc += float(torch.sigmoid(vl_st.float()).std().item())
                 pl_acc += float(p_loss.item())
                 vl_acc += float(v_loss.item())
                 nb += 1
 
         wr = ep_wins / max(1, ep_tot)
-        print(f"upd {upd}/{a.updates} eps={ep_tot} win={wr * 100:.1f}% pl={pl_acc / nb:.4f} vl={vl_acc / nb:.4f} kl={kl_acc / max(1, nb):.4f} lr={lr:.2e} ({time.time() - t0:.2f}s)", flush=True)
+        print(f"upd {upd}/{a.updates} eps={ep_tot} win={wr * 100:.1f}% pl={pl_acc / nb:.4f} vl={vl_acc / nb:.4f} vstd={vstd_acc / nb:.3f} kl={kl_acc / max(1, nb):.4f} lr={lr:.2e} ({time.time() - t0:.2f}s)", flush=True)
 
         if upd % a.eval_every == 0 or upd == a.updates:
             ev_net = ema.module if ema is not None else net
             ev = eval_macro(
                 ev_net, backend, oracle=oracle, n_runs=a.eval_runs, seed=a.seed + 55555,
-                backplay_snaps=snaps, decision_mode=("afterstate" if a.eval_afterstate else "policy"),
+                backplay_snaps=val_snaps, decision_mode=("afterstate" if a.eval_afterstate else "policy"),
                 use_shadow=a.use_shadow, dev=DEV, amp=use_amp,
             )
             print("  EVAL " + format_macro_report(ev), flush=True)
             if ev["win"] >= best_win:
                 best_win = ev["win"]
                 save_ckpt(a.out, ev_net, args=m_args, extra={"upd": upd, "eval": ev})
+            save_ckpt(a.out.replace(".pt", "_last.pt"), ev_net, args=m_args, extra={"upd": upd, "eval": ev})
 
 
 def main():
@@ -250,6 +266,7 @@ def main():
     ap.add_argument("--roll-ckpt", default=None)
     ap.add_argument("--oracle", default=None)
     ap.add_argument("--backplay", default=None)
+    ap.add_argument("--val-backplay", default=None)
     ap.add_argument("--act", type=int, default=None)
     ap.add_argument("--single-boss", action="store_true")
     ap.add_argument("--out", required=True)
