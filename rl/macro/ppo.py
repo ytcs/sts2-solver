@@ -465,7 +465,7 @@ def train(a):
                 mp_pool.begin_rollout_send(ws, T, need_phi=False)
                 for w, st_w in mp_pool.recv_ws(ws).items():
                     w_state[w] = st_w
-                dec_thresh = max(32, int(0.10 * N))
+                dec_thresh = max(128, int(0.35 * N))
                 while True:
                     n_wait = sum(w_state[w][3] for w in ws)
                     if n_wait > 0:
@@ -561,8 +561,8 @@ def train(a):
                                 _record_eps(ep_stats)
                             w_state[w] = (next_dec, next_t, next_phi, next_nc, next_trim)
                     else:
-                        min_d = max(32, int(0.12 * n_inf)) if (n_dec + n_inf) >= 64 else 1
-                        j_done, oc_done, hp_done, det_done = backend.stream_step_until(min_done=min_d, max_iters=16)
+                        min_d = max(128, int(0.35 * n_inf)) if (n_dec + n_inf) >= 160 else 1
+                        j_done, oc_done, hp_done, det_done = backend.stream_step_until(min_done=min_d, max_iters=24)
                         if len(j_done) == 0:
                             continue
                         by_w: dict[int, list[int]] = {}

@@ -39,7 +39,7 @@ def build_shadow_queries(envs: list[MacroRunEnv], fast: bool = False) -> tuple[d
     q_owners: list[int] = []
     q_ovs: list[dict] = []
     meta: list[tuple[int, str, int]] = []
-    is_final_flags: list[int] = []  # 0=full, 1=final_boss, 2=fast_default_hallway
+    is_final_flags: list[int] = []  # 0=hallway, 1=final_boss, 2=fast_default_hallway, 3=elite, 4=act_boss
     n_pots: list[int] = []
 
     def add(i: int, tag: str, aux: int, ov: dict):
@@ -59,7 +59,7 @@ def build_shadow_queries(envs: list[MacroRunEnv], fast: bool = False) -> tuple[d
         if fast and kind == "hallway" and (e.hp >= 0.70 * max(1, e.max_hp)):
             is_final_flags.append(2)
             continue
-        is_final_flags.append(0)
+        is_final_flags.append(3 if kind == "elite" else (4 if kind == "boss" else 0))
         is_act_boss = (kind == "boss" and e.act < 2)
         add(i, "base", 0, {})
         for ki in hp_idxs:
@@ -151,7 +151,7 @@ def unpack_shadow_goals(v_win: np.ndarray, meta: list[tuple[int, str, int]],
         if fl == 2:
             hp_knots[i] = H.DEFAULT_HP_KNOTS
             global_w[i] = H.DEFAULT_MACRO_GLOBAL_W
-            pot_keep[i, :n_pots[i]] = 0.06
+            pot_keep[i, :n_pots[i]] = 0.25
             continue
         row_hp = v_hp[i]
         if np.isnan(row_hp).any():
@@ -163,8 +163,14 @@ def unpack_shadow_goals(v_win: np.ndarray, meta: list[tuple[int, str, int]],
         scale = 2.0 / max(float(row_hp[0]), 0.15)
         dhp = np.maximum(0.0, row_hp - row_hp[0]) * scale
         hp_knots[i] = np.clip(np.maximum.accumulate(dhp), 0.0, 1.5)
+        # Annealed room-aware potion floor: prevents uncalibrated low-win V_macro (v_base < 0.20) from
+        # underpricing potions in hallways (0.013 vs 0.25); anneals smoothly to pure V_macro at v_base >= 0.50!
+        cal = min(1.0, max(0.0, (float(v_base[i]) - 0.15) / 0.35))
+        prior_pot = 0.25 if fl == 0 else (0.12 if fl == 3 else (0.06 if fl == 4 else 0.0))
+        min_pot = (1.0 - cal) * prior_pot
         for k in range(n_pots[i]):
-            pot_keep[i, k] = float(np.clip((v_base[i] - v_pot[i, k]) * scale, 0.0, 0.45))
+            pot_raw = float(np.clip((v_base[i] - v_pot[i, k]) * scale, 0.0, 0.45))
+            pot_keep[i, k] = max(pot_raw, min_pot)
         for r_i in range(R):
             if has_r[i, r_i]:
                 relic_goals[i, r_i, 1] = float(np.clip((v_ron[i, r_i] - v_roff[i, r_i]) * scale, 0.0, H.MAX_RELIC_BONUS))
