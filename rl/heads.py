@@ -13,8 +13,18 @@ def end_class(won, hp_end):
     return np.where(np.asarray(won, bool), b, 0)
 
 
+_DEV_CENTERS = {}
+_DEV_RES_SCALE = {}
+_DEV_GLOBAL_SCALE = {}
+
+
 def centers(device=None):
-    return (torch.arange(1, NB + 1, dtype=torch.float32, device=device) * BIN - (BIN - 1) / 2.0)
+    dev = torch.device(device) if device is not None else torch.device("cpu")
+    t = _DEV_CENTERS.get(dev)
+    if t is None:
+        t = (torch.arange(1, NB + 1, dtype=torch.float32, device=dev) * BIN - (BIN - 1) / 2.0)
+        _DEV_CENTERS[dev] = t
+    return t
 
 
 def utility(max_hp, win=WIN, loss=LOSS, hp_bonus=HP_BONUS):
@@ -60,7 +70,11 @@ def priced_value(outcome_logits, max_hp, price=None, res_norm=None):
     else:
         v = (p * utility_priced(max_hp, price[:, 0])).sum(1)
         if res_norm is not None:
-            sc = _RES_SCALE_T.to(device=res_norm.device, dtype=torch.float32)
+            dev = res_norm.device
+            sc = _DEV_RES_SCALE.get(dev)
+            if sc is None:
+                sc = _RES_SCALE_T.to(device=dev, dtype=torch.float32)
+                _DEV_RES_SCALE[dev] = sc
             v = v + (res_norm.float() * sc * price[:, 1:].float()).sum(1)
     return v
 
@@ -163,7 +177,11 @@ def goals_value(outcome_logits, max_hp, hp_knots, global_w, res_global_norm, pot
     p = torch.softmax(outcome_logits.float(), 1)
     p_surv = 1.0 - p[:, 0]
     v = (p * utility_knots(max_hp, hp_knots)).sum(1)
-    sc = _GLOBAL_SCALE_T.to(device=outcome_logits.device, dtype=torch.float32)
+    dev = outcome_logits.device
+    sc = _DEV_GLOBAL_SCALE.get(dev)
+    if sc is None:
+        sc = _GLOBAL_SCALE_T.to(device=dev, dtype=torch.float32)
+        _DEV_GLOBAL_SCALE[dev] = sc
     v = v + (res_global_norm.float() * sc * global_w.float()).sum(1)
     # Markovian expected bonus for keeping currently held root potions to survival:
     # drinking/discarding a potion flips pot_p 1->0, giving immediate exact negative TD advantage!

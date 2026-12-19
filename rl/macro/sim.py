@@ -2822,8 +2822,8 @@ class RealCombatBackend:
         if self._sq is None:
             pin = (self.device.type == "cuda")
             self._sq = [
-                sts2.StreamingCombatQueue(n_slots=256, max_steps=300, turn_cap=H.TURN_CAP, pin_cuda=pin),
-                sts2.StreamingCombatQueue(n_slots=256, max_steps=300, turn_cap=H.TURN_CAP, pin_cuda=pin),
+                sts2.StreamingCombatQueue(n_slots=256, max_steps=600, turn_cap=H.TURN_CAP, pin_cuda=pin),
+                sts2.StreamingCombatQueue(n_slots=256, max_steps=600, turn_cap=H.TURN_CAP, pin_cuda=pin),
             ]
             self._sq_metas = [(0, 0, 1, 1, 0), (0, 0, 1, 1, 0)]
         return self._sq

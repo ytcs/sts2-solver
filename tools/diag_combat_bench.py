@@ -120,9 +120,9 @@ def run_greedy(net, scens, goals, seed=42000, max_steps=600, batch=256):
     return dict(oc=oc_all, hp_end=hp_end, steps=steps_all, pots_used=pots_used, pots_left=pots_left, p0=p0)
 
 
-def run_fastsearch(net, scens, goals, seed=42000, K=32, M=3, futures=128, conf_skip=0.96, sh=False):
+def run_fastsearch(net, scens, goals, seed=42000, K=32, M=3, futures=128, conf_skip=0.96, sh=False, max_steps=600):
     n = len(scens)
-    fs = FastSearch(net, M=M, K=K, cover=True, exact_turn=True, futures=futures,
+    fs = FastSearch(net, M=M, K=K, max_steps=max_steps, cover=True, exact_turn=True, futures=futures,
                     roots=512, conf_skip=conf_skip, sh=sh, amp=(DEV.type == "cuda"), groups=2)
     seeds = np.arange(seed, seed + n, dtype=np.uint64)
     res = fs.run(scens, np.arange(n, dtype=np.uint32), seeds, goals=goals)
@@ -239,7 +239,7 @@ def main():
     fs_res = None
     if not a.no_fs:
         t1 = time.time()
-        fs_res = run_fastsearch(net, scens, goals, seed=a.seed, K=a.K, M=a.M, futures=a.futures)
+        fs_res = run_fastsearch(net, scens, goals, seed=a.seed, K=a.K, M=a.M, futures=a.futures, max_steps=a.max_steps)
         print(f"FastSearch (K={a.K}, M={a.M}, fut={a.futures}) done in {time.time() - t1:.1f}s", flush=True)
 
     summarize(f"{os.path.basename(a.ckpt)} [{a.pot_mode}]", scens, g_res, fs_res)

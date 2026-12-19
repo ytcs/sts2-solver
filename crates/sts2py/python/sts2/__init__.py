@@ -61,7 +61,7 @@ class VecEnv:
 class CombatQueue:
     """Queue-draining batched combat runner with in-Rust forced-single-action auto-skip."""
 
-    def __init__(self, scenarios, n_slots=256, seed=0, max_steps=300, turn_cap=0):
+    def __init__(self, scenarios, n_slots=256, seed=0, max_steps=600, turn_cap=0):
         if isinstance(scenarios, dict):
             scenarios = [scenarios]
         self._q = _CombatQueue([s if isinstance(s, str) else _ENC.encode(s) for s in scenarios], int(n_slots), int(seed), int(max_steps), int(turn_cap))
@@ -94,7 +94,7 @@ class CombatQueue:
 class StreamingCombatQueue:
     """Zero-copy pinned, Rust-compacted streaming combat queue (enqueue / step / drain_done)."""
 
-    def __init__(self, n_slots=256, max_steps=300, turn_cap=0, pin_cuda=False):
+    def __init__(self, n_slots=256, max_steps=600, turn_cap=0, pin_cuda=False):
         self._q = _StreamingCombatQueue(int(n_slots), int(max_steps), int(turn_cap))
         self.n_slots = self._q.n_slots()
         self._pinned = False

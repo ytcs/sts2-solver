@@ -289,7 +289,7 @@ class HostBuffers:
 
 
 class FastSearch:
-    def __init__(self, net, M=3, K=8, max_steps=300, roots=512, groups=2, threads=None, roll_net=None, amp=False, record=False,
+    def __init__(self, net, M=3, K=8, max_steps=600, roots=512, groups=2, threads=None, roll_net=None, amp=False, record=False,
                  leaf_turns=None, clairvoyant=False, cover=False, futures=0, exact_turn=None, hp_cap=False, pot_cost=0.0, greedy_from=None, stolen_cost=0.0, gold_cost=0.0, maxhp_cost=0.0, conf_skip=1.0, sh=False):
         self.net = net
         self.roll_net = roll_net if roll_net is not None else net
