@@ -233,7 +233,8 @@ class Net(nn.Module):
         self._pile_fused_ver = None
 
     def train(self, mode: bool = True):
-        self._pile_fused_w = None
+        # Keep `_pile_fused_w` allocated at a stable address so eval CUDA graphs never dangle after train();
+        # only invalidate `_pile_fused_ver` so `sync_eval_caches()` refreshes it in-place on next eval().
         self._pile_fused_ver = None
         return super().train(mode)
 
@@ -698,7 +699,8 @@ class EntityTransformer(nn.Module):
         self._pile_fused_ver = None
 
     def train(self, mode: bool = True):
-        self._pile_fused_w = None
+        # Keep `_pile_fused_w` allocated at a stable address so eval CUDA graphs never dangle after train();
+        # only invalidate `_pile_fused_ver` so `sync_eval_caches()` refreshes it in-place on next eval().
         self._pile_fused_ver = None
         return super().train(mode)
 
