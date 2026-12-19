@@ -853,21 +853,11 @@ def pad_batch_np(b_np: dict[str, np.ndarray], target_b: int) -> dict[str, np.nda
 
 
 def snap_k_pack(max_ent: int) -> int:
-    if max_ent <= 63:
-        return 63
-    if max_ent <= 79:
-        return 79
-    if max_ent <= 95:
-        return 95
-    return 119
+    return 95 if max_ent <= 95 else 119
 
 
 def snap_max_opt(max_opt: int) -> int:
-    if max_opt <= 8:
-        return 8
-    if max_opt <= 16:
-        return 16
-    return MAX_OPTIONS
+    return 16 if max_opt <= 16 else MAX_OPTIONS
 
 
 def pick_greedy_action(lg_row: np.ndarray, env: MacroRunEnv) -> int:
@@ -944,15 +934,13 @@ class StaticMacroRunner:
         self._gpool = torch.cuda.graph_pool_handle() if self.enabled else None
 
     def train_both(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119, max_opt: int = MAX_OPTIONS):
-        kp = snap_k_pack(max_ent)
-        mo = snap_max_opt(max_opt)
         if not self.enabled or bt["glob"].shape[0] != self.train_b:
-            return self.net(bt, policy=True, both=True, trim=trim, k_pack=kp, max_opt=mo)
-        bk = snap_trim_bucket(trim)
-        key = (bk, kp, mo)
+            return self.net(bt, policy=True, both=True, trim=trim, k_pack=snap_k_pack(max_ent), max_opt=snap_max_opt(max_opt))
+        # Single static bucket for auxiliary V_state pass (only 4 mbs/upd -> avoids extra Inductor compiles!)
+        key = (119, MAX_OPTIONS)
         fn = self._train_fns.get(key)
         if fn is None:
-            fn = torch.compile(lambda b, _bk=bk, _kp=kp, _mo=mo: self.net(b, policy=True, both=True, trim=_bk, k_pack=_kp, max_opt=_mo), dynamic=False)
+            fn = torch.compile(lambda b: self.net(b, policy=True, both=True, trim=None, k_pack=119, max_opt=MAX_OPTIONS), dynamic=False)
             self._train_fns[key] = fn
         return fn(bt)
 
@@ -961,25 +949,23 @@ class StaticMacroRunner:
         mo = snap_max_opt(max_opt)
         if not self.enabled or bt["glob"].shape[0] != self.train_b:
             return self.net(bt, policy=True, both=False, trim=trim, k_pack=kp, max_opt=mo)
-        bk = snap_trim_bucket(trim)
-        key = (bk, kp, mo)
+        # Fixed full embedding slice + (kp, mo) sequence bucket -> at most 2-3 compiles total across entire run!
+        key = (kp, mo)
         fn = self._train_pol_fns.get(key)
         if fn is None:
-            fn = torch.compile(lambda b, _bk=bk, _kp=kp, _mo=mo: self.net(b, policy=True, both=False, trim=_bk, k_pack=_kp, max_opt=_mo), dynamic=False)
+            fn = torch.compile(lambda b, _kp=kp, _mo=mo: self.net(b, policy=True, both=False, trim=None, k_pack=_kp, max_opt=_mo), dynamic=False)
             self._train_pol_fns[key] = fn
         return fn(bt)
 
     def eval_policy_gpu(self, bt: dict[str, torch.Tensor], trim: tuple[int, int, int], max_ent: int = 119, max_opt: int = MAX_OPTIONS):
-        kp = snap_k_pack(max_ent)
-        mo = snap_max_opt(max_opt)
         n = bt["glob"].shape[0]
         if not self.enabled or n != self.pol_b:
-            return self.net(bt, policy=True, trim=trim, k_pack=kp, max_opt=mo)
-        bk = snap_trim_bucket(trim)
-        key = (n, bk, kp, mo)
+            return self.net(bt, policy=True, trim=trim, k_pack=snap_k_pack(max_ent), max_opt=snap_max_opt(max_opt))
+        # Single static bucket for frozen ref_net forward-only pass
+        key = (n, 119, MAX_OPTIONS)
         fn = self._pol_fns.get(key)
         if fn is None:
-            fn = torch.compile(lambda b, _bk=bk, _kp=kp, _mo=mo: self.net(b, policy=True, trim=_bk, k_pack=_kp, max_opt=_mo), dynamic=False)
+            fn = torch.compile(lambda b: self.net(b, policy=True, trim=None, k_pack=119, max_opt=MAX_OPTIONS), dynamic=False)
             self._pol_fns[key] = fn
         return fn(bt)
 
