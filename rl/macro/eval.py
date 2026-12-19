@@ -73,10 +73,6 @@ def eval_macro(
         mac, com, done = menv.stages()
         if len(done) == n:
             break
-        if com:
-            goals = compute_shadow_goals(menv, com, macro_net if use_shadow else None, fast=False, dev=dev, amp=use_amp, runner=runner if use_shadow else None)
-            backend.resolve(menv, com, goals=goals)
-        mac, _, done = menv.stages()
         if mac:
             if oracle is not None:
                 oracle.attach(menv, mac)
@@ -90,6 +86,9 @@ def eval_macro(
                 lg = runner.eval_policy(obs)
                 acts = pick_actions(lg, obs["opt_mask"], obs["opt_kind"], summ["screen"][mac], greedy=True)
             menv.step_indices(mac, acts)
+        elif com:
+            goals = compute_shadow_goals(menv, com, macro_net if use_shadow else None, fast=False, dev=dev, amp=use_amp, runner=runner if use_shadow else None)
+            backend.resolve(menv, com, goals=goals)
         step += 1
 
     dt = time.time() - t0

@@ -76,10 +76,6 @@ def _collect_round(
         mac, com, done = menv.stages()
         if len(done) == n_runs:
             break
-        if com:
-            goals = compute_shadow_goals(menv, com, macro_net if use_shadow else None, fast=True, dev=dev, amp=amp)
-            backend.resolve(menv, com, goals=goals)
-        mac, _, done = menv.stages()
         if mac:
             if oracle is not None:
                 oracle.attach(menv, mac)
@@ -108,6 +104,9 @@ def _collect_round(
                     per_env_act[ei].append(int(acts[row_i]))
                     per_env_q[ei].append(None if q_mat is None else q_mat[row_i])
             menv.step_indices(mac, acts)
+        elif com:
+            goals = compute_shadow_goals(menv, com, macro_net if use_shadow else None, fast=True, dev=dev, amp=amp)
+            backend.resolve(menv, com, goals=goals)
         step += 1
 
     s = menv.summary()
