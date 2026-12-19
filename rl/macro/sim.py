@@ -2606,8 +2606,8 @@ class RealCombatBackend:
                  exact_turn: bool = False, batch: int = 256, record: bool = False,
                  adaptive_search: bool = False, deep_K: int = 32, futures: int = 0,
                  roll_net=None, conf_skip: float = 1.0, pred_net=None, record_exit: bool = False, sh: bool = False,
-                 boss_search: bool = False, boss_K: int = 8, boss_M: int = 2, boss_futures: int = 24,
-                 boss_conf_skip: float = 0.92, boss_min_act: int = 0):
+                 boss_search: bool = False, boss_K: int = 4, boss_M: int = 3, boss_futures: int = 0,
+                 boss_conf_skip: float = 0.85, boss_min_act: int = 1, boss_cover: bool = False, boss_exact: bool = False):
         from model import DEV, EntityTransformer
         self.net = net.eval()
         self.roll_net = roll_net.eval() if roll_net is not None else None
@@ -2625,6 +2625,8 @@ class RealCombatBackend:
         self.boss_futures = int(boss_futures)
         self.boss_conf_skip = float(boss_conf_skip)
         self.boss_min_act = int(boss_min_act)
+        self.boss_cover = bool(boss_cover)
+        self.boss_exact = bool(boss_exact)
         self._boss_pending: list[tuple[int, Any, dict[str, np.ndarray] | None, int]] = []
         self.pred_backend = PredictorBackend(pred_net, device=self.device, shuffles=1) if pred_net is not None else None
         self.batch = batch
@@ -2988,7 +2990,7 @@ class RealCombatBackend:
         if self.is_eg and pend[0][2] is not None:
             g_b = {k: np.stack([p[2][k] for p in pend], axis=0) for k in pend[0][2]}
         fs = self._get_fs(
-            no_w=True, M=self.boss_M, K=self.boss_K, cover=True, exact_turn=True,
+            no_w=True, M=self.boss_M, K=self.boss_K, cover=self.boss_cover, exact_turn=self.boss_exact,
             futures=self.boss_futures, conf_skip=self.boss_conf_skip, groups=(1 if m < 32 else 2),
         )
         res = fs.run(sc_list, np.arange(m, dtype=np.uint32), sd_arr, goals=g_b)
@@ -3006,7 +3008,7 @@ class RealCombatBackend:
         metas = self._sq_metas
         g_t = self._stream_g if self.is_eg else None
         tot_ac = metas[0][0] + metas[1][0]
-        if self._boss_pending and (len(self._boss_pending) >= 24 or tot_ac == 0):
+        if self._boss_pending and (len(self._boss_pending) >= 64 or tot_ac == 0):
             return self._flush_boss_search()
         tot_done = metas[0][1] + metas[1][1]
         if tot_ac > 0 and tot_done < min_done:

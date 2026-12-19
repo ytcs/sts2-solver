@@ -190,6 +190,7 @@ def train(a):
                 cnet, device=DEV, batch=1024,
                 boss_search=a.boss_search, boss_K=a.boss_K, boss_M=a.boss_M,
                 boss_futures=a.boss_futures, boss_conf_skip=a.boss_conf_skip, boss_min_act=a.boss_min_act,
+                boss_cover=a.boss_cover, boss_exact=a.boss_exact,
             )
         )
 
@@ -1238,11 +1239,13 @@ def main():
     ap.add_argument("--pbrs-probes", type=int, choices=[1, 2, 3, 4], default=2, help="number of boss probes per unique deck mutation (2 = Act1+Act2, 3 = +TEST_SUBJECT, 4 = +Act0)")
     ap.add_argument("--single-boss", action="store_true", help="Option B curriculum bridge: win on Act 3 Boss #1 before flipping to full A10 double-boss")
     ap.add_argument("--boss-search", action="store_true", help="for --backend real: run shallow batched FastSearch on Boss fights during Macro PPO rollouts to break greedy-combat scaling bias")
-    ap.add_argument("--boss-K", type=int, default=8)
-    ap.add_argument("--boss-M", type=int, default=2)
-    ap.add_argument("--boss-futures", type=int, default=24)
-    ap.add_argument("--boss-conf-skip", type=float, default=0.92)
-    ap.add_argument("--boss-min-act", type=int, default=0, help="0-indexed minimum act for --boss-search (0 = Act 1/2/3 Bosses, 1 = Act 2/3 Bosses)")
+    ap.add_argument("--boss-K", type=int, default=4)
+    ap.add_argument("--boss-M", type=int, default=3)
+    ap.add_argument("--boss-futures", type=int, default=0)
+    ap.add_argument("--boss-conf-skip", type=float, default=0.85)
+    ap.add_argument("--boss-min-act", type=int, default=1, help="0-indexed minimum act for --boss-search (0 = Act 1/2/3 Bosses, 1 = Act 2/3 Bosses)")
+    ap.add_argument("--boss-cover", action="store_true")
+    ap.add_argument("--boss-exact", action="store_true")
     ap.add_argument("--real-boss-probe", action="store_true", help="for --backend real: evaluate every dead run's final deck in a real sts2sim Act 1/2 Boss fight for dense, un-Goodhartable terminal credit")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--no-compile", action="store_true", help="disable static-bucket torch.compile on CUDA")
