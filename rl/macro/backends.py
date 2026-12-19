@@ -45,7 +45,7 @@ class RealCombatBackend:
         conf_skip: float = 1.0,
         sh: bool = False,
         force_potions: bool = True,
-        boss_leaf_turns: int = 4,
+        boss_leaf_turns: int = 2,
         boss_futures: int = 128,
         compile_net: bool = False,
         amp: bool = True,
@@ -73,7 +73,7 @@ class RealCombatBackend:
             if mode in ("adaptive", "search")
             else None
         )
-        # Dedicated deeper-horizon boss search (leaf_turns=4 flips ~40% of multi-phase Act 2/3 Boss deaths!)
+        # Dedicated full-cover boss search (leaf_turns=2, futures=128, exact_turn=True, conf_skip=1.0, NO roll_net)
         self.boss_fs = (
             FastSearch(
                 self.net, roll_net=None, M=M, K=max(K, 8), max_steps=max_steps, roots=min(roots, 128),
@@ -81,7 +81,7 @@ class RealCombatBackend:
                 conf_skip=1.0, sh=False, force_potions=force_potions, leaf_turns=boss_leaf_turns,
                 compile_net=compile_net,
             )
-            if mode in ("adaptive", "search") and boss_leaf_turns > 2
+            if mode in ("adaptive", "search") and boss_futures > 0
             else None
         )
         self.n_greedy = 0

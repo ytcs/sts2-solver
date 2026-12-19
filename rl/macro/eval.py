@@ -151,6 +151,7 @@ def main():
     ap.add_argument("--K", type=int, default=8)
     ap.add_argument("--roots", type=int, default=256)
     ap.add_argument("--cover", action="store_true")
+    ap.add_argument("--futures", type=int, default=64)
     ap.add_argument("--exact-turn", action="store_true")
     ap.add_argument("--conf-skip", type=float, default=1.0)
     ap.add_argument("--sh", action="store_true")
@@ -169,7 +170,7 @@ def main():
         rnet = load_combat(a.roll_ckpt, DEV) if a.roll_ckpt else None
         backend = RealCombatBackend(
             cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
-            cover=a.cover, exact_turn=a.exact_turn, conf_skip=a.conf_skip, sh=a.sh,
+            cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, conf_skip=a.conf_skip, sh=a.sh,
             force_potions=True, dev=DEV,
         )
 
