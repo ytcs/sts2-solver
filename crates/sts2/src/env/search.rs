@@ -219,6 +219,8 @@ pub struct SearchCfg {
     pub conf_skip: f32,
     // 2-stage Sequential Halving (CRN paired-world racing + Round-1 leaf_turns=1) + exact_turn safe-win guard
     pub sh: bool,
+    // Guard conf_skip against lethal/low-HP potion holding and inject playable potions when cover=false
+    pub force_potions: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -261,6 +263,7 @@ impl Default for SearchCfg {
             greedy_from: u32::MAX,
             conf_skip: 1.0,
             sh: false,
+            force_potions: false,
         }
     }
 }
@@ -926,10 +929,40 @@ impl Block {
                 self.ok[j] = p > 0.0;
                 n += self.ok[j] as usize;
             }
+            if cfg.force_potions && n > 1 && n < MAX_M && self.main.player.potions.iter().any(|p| p.is_some()) {
+                let p_cr = self.main.cr(0);
+                if self.probs[0] < 0.95 || p_cr.hp * 2 <= p_cr.max_hp || p_cr.hp <= 25 {
+                    let mut lbuf = ActionBuf::new();
+                    self.main.legal_actions(&mut lbuf);
+                    let mut added = 0;
+                    for &a in lbuf.iter() {
+                        if matches!(a, Action::UsePotion { .. }) {
+                            let idx = a.index() as i32;
+                            if !self.opts[..n].contains(&idx) && n < MAX_M {
+                                self.opts[n] = idx;
+                                self.probs[n] = 1e-4;
+                                self.ok[n] = true;
+                                n += 1;
+                                added += 1;
+                                if added >= 2 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             n
         };
         self.stats.root_decisions += 1;
-        let conf_skip = n_legal > 1 && cfg.conf_skip < 1.0 && self.ok[0] && self.probs[0] >= cfg.conf_skip;
+        let mut conf_skip = n_legal > 1 && cfg.conf_skip < 1.0 && self.ok[0] && self.probs[0] >= cfg.conf_skip;
+        if conf_skip && cfg.force_potions && self.main.player.potions.iter().any(|p| p.is_some()) {
+            let p_cr = self.main.cr(0);
+            let is_end = Action::from_index(self.opts[0] as usize) == Some(Action::EndTurn);
+            if p_cr.hp * 3 <= p_cr.max_hp || p_cr.hp <= 20 || (is_end && p_cr.hp * 2 <= p_cr.max_hp) {
+                conf_skip = false;
+            }
+        }
         if n_legal <= 1 || conf_skip {
             if conf_skip {
                 self.stats.conf_skipped += 1;
@@ -2020,7 +2053,8 @@ impl Exact {
             self.pool.push(cx);
             return Some(id);
         }
-        if self.index.len() >= cfg.exact.cap || self.stack.len() >= MAX_DEPTH {
+        let cap = if self.roll { cfg.exact.cap.min(256) } else { cfg.exact.cap };
+        if self.index.len() >= cap || self.stack.len() >= MAX_DEPTH {
             self.pool.push(cx);
             return None;
         }
@@ -2165,7 +2199,7 @@ impl Block {
         } else {
             (cfg.loss, 1.0)
         };
-        let tie_ok = if cfg.sh {
+        let tie_ok = if cfg.sh || cfg.conf_skip < 1.0 {
             let safe_win = lo + (cfg.win + 0.35 * cfg.hp_bonus - cfg.loss) * scale;
             b < safe_win && (b - second <= cfg.exact.tie * scale)
         } else {
@@ -2222,7 +2256,7 @@ impl Block {
         let mut r = ex.run(cfg, w, out, &mut self.stats, slots(cfg));
         if ex.redo && r == Some(true) {
             ex.rolled();
-            if cfg.sh && ex.ks.len() > 4 {
+            if ex.ks.len() > 4 {
                 ex.ks.truncate(4);
             }
             let root = Exact::copy_of(&mut ex.pool, &self.main);

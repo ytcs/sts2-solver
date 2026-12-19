@@ -75,6 +75,12 @@ impl BatchEnvPy {
         py.detach(|| env.step(a, StepOut { obs: o, mask: m, reward: r, done: d, outcome: oc, illegal: il })).map_err(|e| PyValueError::new_err(format!("{e:?}")))
     }
 
+    fn shape_meta(&self, mut dec_rows: PyReadwriteArray1<i32>) -> PyResult<(i32, i32, i32)> {
+        let dr = dec_rows.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let [me, ml, nd] = self.env.shape_meta(dr);
+        Ok((me, ml, nd))
+    }
+
     fn episode_info(&self, mut out: PyReadwriteArray2<f32>) -> PyResult<()> {
         let o = out.as_slice_mut().map_err(|e| PyValueError::new_err(e.to_string()))?;
         let n = self.env.len();
@@ -188,7 +194,7 @@ struct SearchEnginePy {
 #[pymethods]
 impl SearchEnginePy {
     #[new]
-    #[pyo3(signature = (scenarios_json, job_scen, job_seed, n_roots, m, k, roll_cap, max_steps, win, loss, hp_bonus, threads, record=false, starts=None, leaf_turns=1, turn_cap=0, val_w=1, worth=None, clairvoyant=false, cover=false, futures=0, exact=false, ex_loss=-0.9, ex_tie=0.0, ex_dets=8, ex_cap=5000, hp_cap=false, pot_cost=0.0, greedy_from=u32::MAX, stolen_cost=0.0, gold_cost=0.0, maxhp_cost=0.0, conf_skip=1.0, sh=false))]
+    #[pyo3(signature = (scenarios_json, job_scen, job_seed, n_roots, m, k, roll_cap, max_steps, win, loss, hp_bonus, threads, record=false, starts=None, leaf_turns=1, turn_cap=0, val_w=1, worth=None, clairvoyant=false, cover=false, futures=0, exact=false, ex_loss=-0.9, ex_tie=0.0, ex_dets=8, ex_cap=5000, hp_cap=false, pot_cost=0.0, greedy_from=u32::MAX, stolen_cost=0.0, gold_cost=0.0, maxhp_cost=0.0, conf_skip=1.0, sh=false, force_potions=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -227,11 +233,12 @@ impl SearchEnginePy {
         maxhp_cost: f32,
         conf_skip: f32,
         sh: bool,
+        force_potions: bool,
     ) -> PyResult<Self> {
         let scs = parse_scenarios(py, &scenarios_json, true)?;
         let e = |x: numpy::NotContiguousError| PyValueError::new_err(x.to_string());
         let jobs: Vec<(u32, u64)> = job_scen.as_slice().map_err(e)?.iter().copied().zip(job_seed.as_slice().map_err(e)?.iter().copied()).collect();
-        let cfg = sts2::env::search::SearchCfg { m, k, roll_cap, leaf_turns, max_steps, win, loss, hp_bonus, turn_cap, val_w, cover, futures, clairvoyant, exact: sts2::env::search::ExactCfg { on: exact, loss: ex_loss, tie: ex_tie, dets: ex_dets, cap: ex_cap }, hp_cap, pot_cost, stolen_cost, gold_cost, maxhp_cost, greedy_from, conf_skip, sh };
+        let cfg = sts2::env::search::SearchCfg { m, k, roll_cap, leaf_turns, max_steps, win, loss, hp_bonus, turn_cap, val_w, cover, futures, clairvoyant, exact: sts2::env::search::ExactCfg { on: exact, loss: ex_loss, tie: ex_tie, dets: ex_dets, cap: ex_cap }, hp_cap, pot_cost, stolen_cost, gold_cost, maxhp_cost, greedy_from, conf_skip, sh, force_potions };
         let starts: Vec<Option<sts2::Combat>> = starts.unwrap_or_default().into_iter().map(|o| o.map(|s| s.cx.clone())).collect();
         let n_scen = scs.len();
         let mut eng = sts2::env::search::SearchEngine::new_with_starts(scs, starts, jobs, n_roots, cfg, threads, record).map_err(|e| PyValueError::new_err(format!("cannot create the search engine: {e:?}")))?;

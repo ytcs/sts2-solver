@@ -187,6 +187,7 @@ pub struct EpisodeDetails {
     pub relic_val: [i32; N_SETUP_RELICS],
     pub pots_end: [i32; crate::state::MAX_POTIONS],
     pub lost_chunks: [u32; 4],
+    pub byrdpip_swoops: i32,
 }
 
 impl Default for EpisodeDetails {
@@ -198,6 +199,7 @@ impl Default for EpisodeDetails {
             relic_val: [-1; N_SETUP_RELICS],
             pots_end: [-1; crate::state::MAX_POTIONS],
             lost_chunks: [0; 4],
+            byrdpip_swoops: -1,
         }
     }
 }
@@ -216,7 +218,11 @@ impl EpisodeDetails {
             .count() as i32;
         let gold_delta = eo.gold_delta + eo.royalties + eo.heist;
         let mut relic_val = [-1i32; N_SETUP_RELICS];
+        let mut byrdpip_swoops = -1i32;
         for r in cx.player.relics.iter() {
+            if r.id == crate::ids::relic::BYRDPIP {
+                byrdpip_swoops = r.counter;
+            }
             for (k, &(rid, period)) in SETUP_RELICS.iter().enumerate() {
                 if r.id == rid {
                     relic_val[k] = if period > 1 { r.counter.rem_euclid(period) } else { i32::from(r.flag(0)) };
@@ -255,6 +261,7 @@ impl EpisodeDetails {
             relic_val,
             pots_end,
             lost_chunks,
+            byrdpip_swoops,
         };
         let res = EpisodeResources {
             pots_spent: det.pots_spent,
@@ -604,6 +611,30 @@ impl BatchEnv {
                 });
         });
         Ok(())
+    }
+
+    pub fn shape_meta(&self, dec_rows: &mut [i32]) -> [i32; 3] {
+        let mut max_e: usize = 1;
+        let mut max_l: usize = 1;
+        let mut n_dec: usize = 0;
+        let dcap = dec_rows.len();
+        for (k, s) in self.slots.iter().enumerate() {
+            let ne = s.cx.enemies.len();
+            if ne > max_e {
+                max_e = ne;
+            }
+            let nl = s.cx.player.draw.len().max(s.cx.player.discard.len()).max(s.cx.player.exhaust.len());
+            if nl > max_l {
+                max_l = nl;
+            }
+            if s.cx.decision.is_some() {
+                if n_dec < dcap {
+                    dec_rows[n_dec] = k as i32;
+                }
+                n_dec += 1;
+            }
+        }
+        [max_e as i32, max_l as i32, n_dec as i32]
     }
 }
 
