@@ -43,6 +43,7 @@ def eval_macro(
     use_shadow: bool = False,
     dev: torch.device = DEV,
     amp: bool = True,
+    runner: CompiledMacroRunner | None = None,
 ) -> dict:
     """Run `n_runs` full A10 (or backplay) runs inside Rust `BatchMacroEnv` and return full telemetry."""
     macro_net.eval()
@@ -61,7 +62,8 @@ def eval_macro(
         n = n_runs
         menv = sts2.BatchMacroEnv(n, seed=seed, char_idx=char_idx, single_boss=single_boss)
 
-    runner = CompiledMacroRunner(macro_net, dev=dev, amp=use_amp, enable_compile=True)
+    if runner is None:
+        runner = CompiledMacroRunner(macro_net, dev=dev, amp=use_amp, enable_compile=False)
     af = AfterstateScorer(macro_net, oracle=oracle, prior_weight=afterstate_prior, dev=dev, amp=use_amp, runner=runner) if decision_mode == "afterstate" else None
     crn = CRNSearch(macro_net, backend=backend, oracle=oracle, M=crn_m, K=crn_k, horizon=crn_horizon, dev=dev, amp=use_amp) if decision_mode == "crn" else None
 

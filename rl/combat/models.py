@@ -551,7 +551,7 @@ class EntityTransformer(nn.Module):
         p_ids = pv_all[..., 0].long().clamp(0, C["N_CARDS"])
         p_up = (pv_all[..., 1] > 0).to(obs.dtype)
         p_w = torch.stack([1.0 - p_up, p_up], -1) / 4.0
-        if not self.training:
+        if not self.training and not torch.compiler.is_compiling():
             fw = self.sync_eval_caches()
             nz_b = p_ids > 0
             full_p = (p_ids.unsqueeze(-1) + self.pile.offs * nz_b.unsqueeze(-1)).reshape(-1, L_max * 2)

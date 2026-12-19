@@ -666,17 +666,18 @@ def snap_k_pack(obs_np: dict[str, np.ndarray]) -> int:
 
 
 class CompiledMacroRunner:
-    """Static-bucket `torch.compile(dynamic=False)` wrapper for `MacroNet` (1.6x-2.3x faster on GPU)."""
+    """Static-bucket `torch.compile(dynamic=False)` wrapper for `MacroNet` (2 static buckets -> <=15s warm!)."""
 
-    _EVAL_BUCKETS = (64, 128, 256, 512, 1024)
+    _STATE_BUCKETS = (256, 1024)
+    _POL_BUCKETS = (256,)
 
     def __init__(self, net: MacroNet, dev: torch.device = DEV, amp: bool = True, enable_compile: bool = True):
         self.net = net
         self.dev = dev
         self.amp = bool(amp and dev.type == "cuda")
         self.enabled = bool(enable_compile and dev.type == "cuda")
-        self._st_fns: dict[tuple[int, int], object] = {}
-        self._pol_fns: dict[tuple[int, int], object] = {}
+        self._st_fns: dict[int, object] = {}
+        self._pol_fns: dict[int, object] = {}
         self._tr_fns: dict[tuple[int, int], object] = {}
 
     @staticmethod
@@ -692,46 +693,46 @@ class CompiledMacroRunner:
         n = int(obs_np["glob"].shape[0])
         if n == 0:
             return np.zeros(0, np.float32)
-        kp = snap_k_pack(obs_np)
         out = np.empty(n, np.float32)
         for s0 in range(0, n, batch):
             s1 = min(s0 + batch, n)
             m = s1 - s0
             bt = {k: torch.from_numpy(v[s0:s1]).to(self.dev, non_blocking=True) for k, v in obs_np.items()}
-            if self.enabled and m <= self._EVAL_BUCKETS[-1]:
-                bk = next(b for b in self._EVAL_BUCKETS if b >= m)
-                fn = self._st_fns.get((bk, kp))
+            if self.enabled and m <= self._STATE_BUCKETS[-1]:
+                bk = next(b for b in self._STATE_BUCKETS if b >= m)
+                fn = self._st_fns.get(bk)
                 if fn is None:
-                    fn = torch.compile(lambda b_, _kp=kp: torch.sigmoid(self.net(b_, policy=False, state_only=True, k_pack=_kp)[1].float()), dynamic=False)
-                    self._st_fns[(bk, kp)] = fn
+                    fn = torch.compile(lambda b_: torch.sigmoid(self.net(b_, policy=False, state_only=True, k_pack=128)[1].float()), dynamic=False)
+                    self._st_fns[bk] = fn
                 with amp_ctx(self.amp, self.dev):
                     out[s0:s1] = fn(self._pad_bt(bt, bk))[:m].cpu().numpy()
             else:
+                kp = snap_k_pack(obs_np)
                 with amp_ctx(self.amp, self.dev):
                     _, vl = self.net(bt, policy=False, state_only=True, k_pack=kp)
                 out[s0:s1] = torch.sigmoid(vl.float()).cpu().numpy()
         return out
 
     @torch.no_grad()
-    def eval_policy(self, obs_np: dict[str, np.ndarray], batch: int = 512) -> np.ndarray:
+    def eval_policy(self, obs_np: dict[str, np.ndarray], batch: int = 256) -> np.ndarray:
         n = int(obs_np["glob"].shape[0])
         if n == 0:
             return np.zeros((0, MAX_OPTIONS), np.float32)
-        kp = snap_k_pack(obs_np)
         out = np.empty((n, MAX_OPTIONS), np.float32)
         for s0 in range(0, n, batch):
             s1 = min(s0 + batch, n)
             m = s1 - s0
             bt = {k: torch.from_numpy(v[s0:s1]).to(self.dev, non_blocking=True) for k, v in obs_np.items()}
-            if self.enabled and m <= self._EVAL_BUCKETS[-1]:
-                bk = next(b for b in self._EVAL_BUCKETS if b >= m)
-                fn = self._pol_fns.get((bk, kp))
+            if self.enabled and m <= self._POL_BUCKETS[-1]:
+                bk = next(b for b in self._POL_BUCKETS if b >= m)
+                fn = self._pol_fns.get(bk)
                 if fn is None:
-                    fn = torch.compile(lambda b_, _kp=kp: self.net(b_, policy=True, k_pack=_kp)[0].float(), dynamic=False)
-                    self._pol_fns[(bk, kp)] = fn
+                    fn = torch.compile(lambda b_: self.net(b_, policy=True, k_pack=128)[0].float(), dynamic=False)
+                    self._pol_fns[bk] = fn
                 with amp_ctx(self.amp, self.dev):
                     out[s0:s1] = fn(self._pad_bt(bt, bk))[:m].cpu().numpy()
             else:
+                kp = snap_k_pack(obs_np)
                 with amp_ctx(self.amp, self.dev):
                     lg = self.net(bt, policy=True, k_pack=kp)[0]
                 out[s0:s1] = lg.float().cpu().numpy()

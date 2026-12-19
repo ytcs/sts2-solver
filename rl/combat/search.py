@@ -90,7 +90,7 @@ def _unpack_goals(g_flat: torch.Tensor, n_sr: int) -> dict[str, torch.Tensor]:
 class _SearchGraphFn:
     """Bucketed CUDA graph wrapper with zero_dec / sparse_dec / full_dec fast paths for FastSearch."""
 
-    def __init__(self, fn, with_mask: bool, pool, with_u: bool = False, full=None, zero_dec=None, g_dim: int = 0):
+    def __init__(self, fn, with_mask: bool, pool, with_u: bool = False, full=None, zero_dec=None, g_dim: int = 0, compile_min_b: int = 0):
         self.fn = fn
         self.buckets = BUCKETS
         self.with_mask = with_mask
@@ -99,6 +99,7 @@ class _SearchGraphFn:
         self.g_dim = g_dim
         self.full = full
         self.zero_dec = zero_dec
+        self.compile_min_b = int(compile_min_b)
         self.graphs: dict[int, tuple] = {}
 
     @staticmethod
@@ -114,15 +115,16 @@ class _SearchGraphFn:
         sg = torch.zeros(B, self.g_dim, device=DEV) if self.g_dim > 0 else None
         srows = torch.full((self.cap(B),), -1, dtype=torch.long, device=DEV) if self.full is not None else None
         args = (sobs, smask) + ((su,) if self.with_u else ()) + ((sg,) if sg is not None else ()) + ((srows,) if srows is not None else ())
+        fn_b = torch.compile(self.fn, dynamic=False) if (self.compile_min_b > 0 and B >= self.compile_min_b) else self.fn
         st = torch.cuda.Stream()
         st.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(st), torch.no_grad():
             for _ in range(2):
-                self.fn(*args)
+                fn_b(*args)
         torch.cuda.current_stream().wait_stream(st)
         g = torch.cuda.CUDAGraph()
         with torch.no_grad(), torch.cuda.graph(g, pool=self.pool):
-            out = self.fn(*args)
+            out = fn_b(*args)
         self.graphs[B] = (g, sobs, smask, su, sg, srows, out)
 
     def plan(self, n: int) -> list[tuple[int, int]]:
@@ -357,12 +359,11 @@ class FastSearch:
                     tp, ti = pr.topk(M, 1)
                     return torch.cat([ti.float(), tp, act.float().unsqueeze(1)], 1)
 
-                if self.compile_net:
-                    fn_nodec = torch.compile(fn_nodec, dynamic=False)
+                c_min = 512 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, True, self._pool, with_u=True, g_dim=g_dim,
                     full=_SearchGraphFn(fn_dec, True, self._pool, with_u=True, g_dim=g_dim),
-                    zero_dec=_SearchGraphFn(fn_nodec, True, self._pool, with_u=True, g_dim=g_dim),
+                    zero_dec=_SearchGraphFn(fn_nodec, True, self._pool, with_u=True, g_dim=g_dim, compile_min_b=c_min),
                 )
             else:
                 def fn_dec(o, m, u, rows=None):
@@ -382,12 +383,11 @@ class FastSearch:
                     tp, ti = pr.topk(M, 1)
                     return torch.cat([ti.float(), tp, act.float().unsqueeze(1)], 1)
 
-                if self.compile_net:
-                    fn_nodec = torch.compile(fn_nodec, dynamic=False)
+                c_min = 512 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, True, self._pool, with_u=True,
                     full=_SearchGraphFn(fn_dec, True, self._pool, with_u=True),
-                    zero_dec=_SearchGraphFn(fn_nodec, True, self._pool, with_u=True),
+                    zero_dec=_SearchGraphFn(fn_nodec, True, self._pool, with_u=True, compile_min_b=c_min),
                 )
         return self._graphs[key]
 
@@ -422,12 +422,11 @@ class FastSearch:
                             v = net(o, None, policy=False, goals=gs, E=E_cap, L=L_cap, has_dec=False)[1].float()
                     return v.float() if (self.dist or le) else v.unsqueeze(1)
 
-                if self.compile_net:
-                    fn_nodec = torch.compile(fn_nodec, dynamic=False)
+                c_min = 512 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, False, self._pool, g_dim=g_dim,
                     full=_SearchGraphFn(fn_dec, False, self._pool, g_dim=g_dim),
-                    zero_dec=_SearchGraphFn(fn_nodec, False, self._pool, g_dim=g_dim),
+                    zero_dec=_SearchGraphFn(fn_nodec, False, self._pool, g_dim=g_dim, compile_min_b=c_min),
                 )
             else:
                 def fn_dec(o, m, rows=None):
@@ -441,12 +440,11 @@ class FastSearch:
                         v = torch.softmax(net.heads_out(o, E=E_cap, L=L_cap, has_dec=False), 1) if self.dist else net(o, None, policy=False, E=E_cap, L=L_cap, has_dec=False)[1].float()
                     return v.float() if self.dist else v.unsqueeze(1)
 
-                if self.compile_net:
-                    fn_nodec = torch.compile(fn_nodec, dynamic=False)
+                c_min = 512 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, False, self._pool,
                     full=_SearchGraphFn(fn_dec, False, self._pool),
-                    zero_dec=_SearchGraphFn(fn_nodec, False, self._pool),
+                    zero_dec=_SearchGraphFn(fn_nodec, False, self._pool, compile_min_b=c_min),
                 )
         return self._graphs[key]
 
