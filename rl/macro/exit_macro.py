@@ -150,7 +150,9 @@ def evaluate_crn_roots(net: MacroNet, backend: RealCombatBackend, roots: list[tu
     top1_flips = 0
     n_total = 0
 
-    for r0 in range(0, len(roots), batch_roots):
+    n_chunks = (len(roots) + batch_roots - 1) // max(1, batch_roots)
+    t_eval0 = time.time()
+    for ch_i, r0 in enumerate(range(0, len(roots), batch_roots), 1):
         chunk = roots[r0:r0 + batch_roots]
         B = len(chunk)
         cands_per_root: list[list[int]] = []
@@ -261,6 +263,8 @@ def evaluate_crn_roots(net: MacroNet, backend: RealCombatBackend, roots: list[tu
         all_sm.append(sm_arr)
         all_v.append(v_arr)
         all_w.append(w_arr)
+        if ch_i == 1 or ch_i % 3 == 0 or ch_i == n_chunks:
+            print(f"  [CRN ExIt] chunk {ch_i}/{n_chunks} ({n_total}/{len(roots)} roots, gap={float(np.mean(gaps)):.4f}, flip={top1_flips/max(1,n_total):.1%}, {time.time()-t_eval0:.1f}s)", flush=True)
 
     obs_cat = {k: np.concatenate([o[k] for o in all_obs], axis=0) for k in OBS_KEYS}
     pi_cat = np.concatenate(all_pi, axis=0)
@@ -279,15 +283,28 @@ def evaluate_crn_roots(net: MacroNet, backend: RealCombatBackend, roots: list[tu
 
 def distill_macro(net: MacroNet, net_args: dict, obs: dict[str, np.ndarray], pi_tgt: np.ndarray,
                   sm: np.ndarray, v_tgt: np.ndarray, sw: np.ndarray,
-                  out: str, epochs: int = 8, mb: int = 256, lr: float = 1e-4, wd: float = 1e-4,
+                  out: str, epochs: int = 5, mb: int = 256, lr: float = 6e-5, wd: float = 1e-4,
                   vf_coef: float = 0.5, z_loss: float = 2e-4, ema_decay: float = 0.99,
+                  ref_net: MacroNet | None = None, ref_kl_coef: float = 0.0,
                   amp: bool = True, seed: int = 42):
-    """Distill CRN Macro ExIt `(pi_tgt, v_tgt)` into `MacroNet`."""
+    """Distill CRN Macro ExIt `(pi_tgt, v_tgt)` into `MacroNet` with optional KL trust-region anchor."""
     rng = np.random.default_rng(seed)
     N = len(v_tgt)
     ema_net = copy.deepcopy(net).eval()
     for p in ema_net.parameters():
         p.requires_grad_(False)
+    ref_lp_all = None
+    if ref_net is not None and ref_kl_coef > 0.0:
+        ref_net.eval()
+        parts = []
+        with torch.no_grad():
+            for s0 in range(0, N, 512):
+                sub_np = {k: v[s0:s0 + 512] for k, v in obs.items()}
+                bt_r = {k: torch.from_numpy(v).to(DEV, non_blocking=True) for k, v in sub_np.items()}
+                with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=(amp and DEV.type == "cuda")):
+                    rlg, _ = ref_net(bt_r, policy=True)
+                parts.append(F.log_softmax(rlg.float(), dim=-1).cpu().numpy().astype(np.float16))
+        ref_lp_all = np.concatenate(parts, axis=0)
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=wd, eps=1e-5)
     use_amp = amp and DEV.type == "cuda"
     step = 0
@@ -316,6 +333,13 @@ def distill_macro(net: MacroNet, net_args: dict, obs: dict[str, np.ndarray], pi_
             ce_loss = (ce_i * wt).mean()
             vf_loss = 0.5 * F.binary_cross_entropy_with_logits(vl.float(), vt) + 0.5 * F.binary_cross_entropy_with_logits(vl_s.float(), vt)
             loss = ce_loss + vf_coef * vf_loss
+            if ref_lp_all is not None and ref_kl_coef > 0.0:
+                om_f = bt["opt_mask"].float()
+                lp_full = F.log_softmax(lg.float(), dim=-1)
+                rlp = torch.from_numpy(ref_lp_all[ib]).to(DEV, non_blocking=True).float()
+                # Trust-region KL(ref || pi) prevents small-batch CRN overfitting!
+                kl_ref = ((rlp.exp() * om_f) * (rlp - lp_full).clamp(-20.0, 20.0)).sum(1).mean()
+                loss = loss + ref_kl_coef * kl_ref
             if z_loss > 0.0:
                 om_f = bt["opt_mask"].float()
                 lg_m = lg.float().masked_fill(~bt["opt_mask"], 0.0)
@@ -364,9 +388,12 @@ def main():
     ap.add_argument("--boss-M", type=int, default=3)
     ap.add_argument("--boss-conf-skip", type=float, default=0.85)
     ap.add_argument("--boss-min-act", type=int, default=1)
-    ap.add_argument("--epochs", type=int, default=8)
+    ap.add_argument("--extra-data", nargs="*", default=[], help="optional prior CRN .npz replay datasets to merge before distillation")
+    ap.add_argument("--ref-ckpt", default=None, help="optional frozen KL anchor (defaults to --macro-ckpt when --ref-kl-coef > 0)")
+    ap.add_argument("--ref-kl-coef", type=float, default=0.10, help="trust-region KL(ref||pi) weight to prevent small-batch overfitting")
+    ap.add_argument("--epochs", type=int, default=5)
     ap.add_argument("--mb", type=int, default=256)
-    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--lr", type=float, default=6e-5)
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     a = ap.parse_args()
@@ -405,9 +432,34 @@ def main():
         np.savez_compressed(a.save_data, **obs, pi_tgt=pi_tgt, srch_mask=sm, v_tgt=v_tgt, sw=sw)
         print(f"Saved CRN dataset -> {a.save_data}", flush=True)
 
+    if a.extra_data:
+        obs_list = [obs]
+        pi_list, sm_list, v_list, sw_list = [pi_tgt], [sm], [v_tgt], [sw]
+        for ep_p in a.extra_data:
+            z = np.load(ep_p)
+            obs_list.append({k: z[k] for k in OBS_KEYS})
+            pi_list.append(z["pi_tgt"])
+            sm_list.append(z["srch_mask"])
+            v_list.append(z["v_tgt"])
+            sw_list.append(z["sw"])
+        obs = {k: np.concatenate([o[k] for o in obs_list], axis=0) for k in OBS_KEYS}
+        pi_tgt = np.concatenate(pi_list, axis=0)
+        sm = np.concatenate(sm_list, axis=0)
+        v_tgt = np.concatenate(v_list, axis=0)
+        sw = np.concatenate(sw_list, axis=0)
+        sw /= max(float(sw.mean()), 1e-6)
+        print(f"[CRN ExIt] merged replay datasets -> {len(v_tgt):,} total roots", flush=True)
+
+    ref_net = None
+    if a.ref_kl_coef > 0.0:
+        ref_net = load_macro(a.ref_ckpt or a.macro_ckpt, dev=DEV).eval()
+        for p in ref_net.parameters():
+            p.requires_grad_(False)
+
     distill_macro(
         net, net_args, obs, pi_tgt, sm, v_tgt, sw, out=a.out,
-        epochs=a.epochs, mb=a.mb, lr=a.lr, amp=a.amp, seed=a.seed,
+        epochs=a.epochs, mb=a.mb, lr=a.lr, ref_net=ref_net, ref_kl_coef=a.ref_kl_coef,
+        amp=a.amp, seed=a.seed,
     )
     print(f"[CRN ExIt] total time: {(time.time()-t0)/60:.1f} min", flush=True)
 
