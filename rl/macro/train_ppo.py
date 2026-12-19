@@ -25,7 +25,7 @@ from rl.common.ema import EMA
 from rl.common.losses import branchless_group_norm, cosine_lr, kl_anchor_loss, masked_logp, ppo_clip_loss, z_loss
 from .backends import OracleCombatBackend, RealCombatBackend
 from .eval import eval_macro, format_macro_report
-from .models import CHARACTERS, load_macro, load_pred_lite
+from .models import CHARACTERS, CompiledMacroRunner, load_macro, load_pred_lite
 from .oracle import CombatOracle
 from .shadow import compute_shadow_goals
 
@@ -45,6 +45,7 @@ def train(a) -> None:
     )
     ema = EMA(net, decay=a.ema) if a.ema > 0 else None
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-3, fused=(DEV.type == "cuda"))
+    tr_runner = CompiledMacroRunner(net, dev=DEV, amp=use_amp, enable_compile=bool(a.compile))
 
     oracle = CombatOracle(load_pred_lite(a.oracle, DEV), DEV) if a.oracle else None
     if a.combat_mode == "oracle":
@@ -185,7 +186,7 @@ def train(a) -> None:
                 bt = to_device({k: v[ib] for k, v in flat_obs.items()}, DEV)
                 vm = valid_f[ibt]
                 with amp_ctx(use_amp, DEV):
-                    lg, vl_opt, vl_st = net(bt, policy=True, both=True)
+                    lg, vl_opt, vl_st = tr_runner.train_both(bt, mb=a.mb)
                 lp = masked_logp(lg, bt["opt_mask"])
                 new_lp = lp.gather(1, act_f[ibt].unsqueeze(1)).squeeze(1)
                 p_loss, _, _ = ppo_clip_loss(adv_norm[ibt], new_lp, old_lp_f[ibt], a.clip, weight=vm)
@@ -251,6 +252,7 @@ def main():
     ap.add_argument("--use-shadow", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--amp", action="store_true")
+    ap.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     train(ap.parse_args())
 
 

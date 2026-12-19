@@ -13,7 +13,7 @@ import torch
 import sts2
 from rl.combat import heads as H
 from rl.common.device import DEV, amp_ctx, to_device
-from .models import MAX_POTIONS, MacroNet
+from .models import MAX_POTIONS, CompiledMacroRunner, MacroNet
 
 # Rust `build_shadow_specs` tags:
 # 0=base, 1=hp, 2=pot, 3=rel_on, 4=rel_off, 5=mhp, 6=gold, 7=upg, 8=clost, 9=pgain
@@ -29,6 +29,7 @@ def compute_shadow_goals(
     dev: torch.device = DEV,
     amp: bool = True,
     batch: int = 1024,
+    runner: CompiledMacroRunner | None = None,
 ) -> dict[str, np.ndarray]:
     """Compute per-fight entity-attached combat goals for `idxs` directly from Rust `encode_shadow`."""
     n = len(idxs)
@@ -74,16 +75,19 @@ def compute_shadow_goals(
                 pot_keep[i, :int(n_pots[i])] = 0.14
         return dict(hp_knots=hp_knots, global_w=global_w, pot_keep=pot_keep, relic_goals=relic_goals)
 
-    # Batched GPU V_macro(state_only=True) over all counterfactuals
-    nq = int(obs_dict["glob"].shape[0])
-    v_win = np.empty(nq, np.float32)
-    use_amp = bool(amp and dev.type == "cuda")
-    for s0 in range(0, nq, batch):
-        s1 = min(s0 + batch, nq)
-        bt = to_device({k: v[s0:s1] for k, v in obs_dict.items()}, dev)
-        with amp_ctx(use_amp, dev):
-            _, vl = macro_net(bt, policy=False, state_only=True)
-        v_win[s0:s1] = torch.sigmoid(vl.float()).cpu().numpy()
+    # Batched GPU V_macro(state_only=True) over all counterfactuals (uses compiled runner when provided)
+    if runner is not None:
+        v_win = runner.eval_state(obs_dict, batch=batch)
+    else:
+        nq = int(obs_dict["glob"].shape[0])
+        v_win = np.empty(nq, np.float32)
+        use_amp = bool(amp and dev.type == "cuda")
+        for s0 in range(0, nq, batch):
+            s1 = min(s0 + batch, nq)
+            bt = to_device({k: v[s0:s1] for k, v in obs_dict.items()}, dev)
+            with amp_ctx(use_amp, dev):
+                _, vl = macro_net(bt, policy=False, state_only=True)
+            v_win[s0:s1] = torch.sigmoid(vl.float()).cpu().numpy()
 
     v_base = np.full(n, 0.5, np.float32)
     v_hp = np.full((n, H.HP_KNOTS), np.nan, np.float32)

@@ -92,26 +92,28 @@ def eval_greedy(
     seeds = np.array([np.uint64(seed) * np.uint64(1_000_003) + np.uint64(i) for i in range(n)], dtype=np.uint64)
     active, _, E_max, L_max, n_dec = q.enqueue(scenarios, np.arange(n, dtype=np.int32), seeds)
 
-    def _step_fn(obs_b, mask_b, hp_k=None, gw=None, pk=None, rg=None, E_s=4, L_s=32, has_dec=False):
-        gs = dict(hp_knots=hp_k, global_w=gw, pot_keep=pk, relic_goals=rg) if hp_k is not None else None
-        lg = net(obs_b, mask_b, value=False, goals=gs, E=E_s, L=L_s, has_dec=has_dec)[0]
-        return lg.argmax(dim=-1).to(torch.int32)
-
     use_amp = bool(amp and DEV.type == "cuda")
-    runner = BucketedGraphRunner(lambda *a: a, dev=DEV, amp=use_amp, use_graphs=False)  # eager + compact buckets
-    del runner
-    # Capture per-(E_b, L_b, dec_flag) CUDA graphs when on CUDA
+    # Sparse decision-row CUDA graph buffers (cap=16 matches Rust StreamingCombatQueue.dec_rows!)
+    DEC_CAP = 16
+    s_rows = torch.zeros(DEC_CAP, dtype=torch.long, device=DEV)
+    s_rw = torch.zeros(DEC_CAP, dtype=torch.float32, device=DEV)
+    s_rows_h = torch.zeros(DEC_CAP, dtype=torch.int64, pin_memory=(DEV.type == "cuda"))
+    s_rw_h = torch.zeros(DEC_CAP, dtype=torch.float32, pin_memory=(DEV.type == "cuda"))
     graphs: dict[tuple, BucketedGraphRunner] = {}
 
-    def _get_runner(E_b: int, L_b: int, has_dec: bool) -> BucketedGraphRunner:
-        key = (E_b, L_b, has_dec)
+    def _get_runner(E_b: int, L_b: int, dec_mode: int) -> BucketedGraphRunner:
+        # dec_mode: 0 = no decision rows, 1 = sparse <= 16 decision rows, 2 = full (> 16)
+        key = (E_b, L_b, dec_mode)
         r = graphs.get(key)
         if r is None:
+            shp = dict(E=E_b, L=L_b, has_dec=False) if dec_mode == 0 else (dict(E=E_b, L=L_b, rows=s_rows, rows_w=s_rw) if dec_mode == 1 else dict(E=E_b, L=L_b, has_dec=True))
             if is_eg:
-                fn = lambda o, m, hk, gw, pk, rg: _step_fn(o, m, hk, gw, pk, rg, E_s=E_b, L_s=L_b, has_dec=has_dec)
+                def _fn(o, m, hk, gw, pk, rg, _shp=shp):
+                    return net(o, m, value=False, goals=dict(hp_knots=hk, global_w=gw, pot_keep=pk, relic_goals=rg), **_shp)[0].argmax(dim=-1).to(torch.int32)
             else:
-                fn = lambda o, m: _step_fn(o, m, E_s=E_b, L_s=L_b, has_dec=has_dec)
-            r = BucketedGraphRunner(fn, buckets=(16, 32, 64, 128, 256, 512), dev=DEV, amp=use_amp, use_graphs=(DEV.type == "cuda"))
+                def _fn(o, m, _shp=shp):
+                    return net(o, m, value=False, **_shp)[0].argmax(dim=-1).to(torch.int32)
+            r = BucketedGraphRunner(_fn, buckets=(16, 32, 64, 128, 256, 512), dev=DEV, amp=use_amp, use_graphs=(DEV.type == "cuda"))
             graphs[key] = r
         return r
 
@@ -134,16 +136,27 @@ def eval_greedy(
     while active > 0:
         E_b = 8 if E_max > 4 else 4
         L_b = 64 if L_max > 32 else 32
-        has_dec = n_dec > 0
+        if n_dec == 0:
+            dec_mode = 0
+        elif n_dec <= DEC_CAP:
+            dec_mode = 1
+            s_rows_h.zero_()
+            s_rw_h.zero_()
+            s_rows_h[:n_dec] = torch.from_numpy(q.dec_rows[:n_dec].astype(np.int64))
+            s_rw_h[:n_dec] = 1.0
+            s_rows.copy_(s_rows_h, non_blocking=True)
+            s_rw.copy_(s_rw_h, non_blocking=True)
+        else:
+            dec_mode = 2
         ot = (q.obs_t[:active] if q._pinned else torch.from_numpy(q.obs[:active])).to(DEV, non_blocking=True)
         mt = (q.mask_t[:active] if q._pinned else torch.from_numpy(q.mask[:active])).to(DEV, non_blocking=True)
-        r = _get_runner(E_b, L_b, has_dec)
+        r = _get_runner(E_b, L_b, dec_mode)
         if is_eg:
             jids_t = torch.from_numpy(q.slot_job[:active].astype(np.int64)).to(DEV, non_blocking=True)
             ins = [ot, mt, g_t["hp_knots"][jids_t], g_t["global_w"][jids_t], g_t["pot_keep"][jids_t], g_t["relic_goals"][jids_t]]
         else:
             ins = [ot, mt]
-        acts = r.run((E_b, L_b, has_dec), ins, active)[0].cpu().numpy()
+        acts = r.run((E_b, L_b, dec_mode), ins, active)[0].cpu().numpy()
         active, _, E_max, L_max, n_dec = q.step(acts)
         if q.completed_count() > 0:
             jids, ocs, hps, dts, _, _ = q.drain_done()

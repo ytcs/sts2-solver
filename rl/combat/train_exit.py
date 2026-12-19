@@ -339,8 +339,23 @@ def train(a) -> None:
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4, fused=(DEV.type == "cuda"))
     print(f"cached {len(tr_c['obs']):,} train / {len(ho_c['obs']):,} holdout rows in {time.time() - t0:.1f}s", flush=True)
 
+    use_compile = bool(getattr(a, "compile", True) and DEV.type == "cuda")
+    comp_fns: dict[tuple[int, int, bool], object] = {}
+
+    def _net_fwd(ob, mk, E_b: int, L_b: int, has_dec: bool, allow_compile: bool):
+        if not (use_compile and allow_compile and ob.shape[0] == a.mb):
+            return net(ob, mk, outcome=True, E=E_b, L=L_b, has_dec=has_dec)[:3]
+        key = (E_b, L_b, has_dec)
+        fn = comp_fns.get(key)
+        if fn is None:
+            fn = torch.compile(lambda o, m, _e=E_b, _l=L_b, _hd=has_dec: net(o, m, outcome=True, E=_e, L=_l, has_dec=_hd)[:3], dynamic=False)
+            comp_fns[key] = fn
+        return fn(ob, mk)
+
     def _mb_loss(cd: dict, ib, use_qw: bool):
-        shp = _shp_from_meta(cd["e"][ib], cd["l"][ib], cd["dec"][ib])
+        E_b = 8 if int(cd["e"][ib].max()) > 4 else 4
+        L_b = 64 if int(cd["l"][ib].max()) > 32 else 32
+        has_dec = bool(cd["dec"][ib].any())
         if cd["on_gpu"]:
             ibt = ib if isinstance(ib, slice) else torch.from_numpy(ib).to(DEV, non_blocking=True)
             ob, mk, tp, tv = cd["obs"][ibt], cd["mask"][ibt], cd["tp"][ibt].float(), cd["tv"][ibt].float()
@@ -352,7 +367,7 @@ def train(a) -> None:
             tv = torch.from_numpy(cd["tv"][ib]).to(DEV, non_blocking=True).float()
             qw = torch.from_numpy(cd["qw"][ib]).to(DEV, non_blocking=True) if (use_qw and a.qgap_weight) else None
         with amp_ctx(use_amp, DEV):
-            lg, _, ol = net(ob, mk, outcome=True, **shp)[:3]
+            lg, _, ol = _net_fwd(ob, mk, E_b, L_b, has_dec, allow_compile=use_qw)
         pl_row = -(tp * F.log_softmax(lg.float(), 1).clamp(min=-30)).sum(1)
         pl = (pl_row * qw).sum() / qw.sum().clamp(min=1e-6) if qw is not None else pl_row.mean()
         vl = -(tv * F.log_softmax(ol.float(), 1)).sum(1).mean()
@@ -449,6 +464,7 @@ def main():
     t.add_argument("--holdout", type=float, default=0.05)
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--amp", action="store_true")
+    t.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     t.add_argument("--qgap-weight", action=argparse.BooleanOptionalAction, default=True)
 
     a = ap.parse_args()

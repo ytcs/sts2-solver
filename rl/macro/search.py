@@ -11,7 +11,7 @@ import torch
 import sts2
 from rl.common.device import DEV, amp_ctx, to_device
 from .backends import CombatBackend
-from .models import BASE_GLOBAL_DIM, GLOBAL_DIM, MAX_OPTIONS, SCREEN_REST, MacroNet, pick_actions, rest_group_logp
+from .models import BASE_GLOBAL_DIM, GLOBAL_DIM, MAX_OPTIONS, SCREEN_REST, CompiledMacroRunner, MacroNet, pick_actions, rest_group_logp
 from .oracle import CombatOracle
 
 
@@ -26,6 +26,7 @@ class AfterstateScorer:
         dev: torch.device = DEV,
         amp: bool = True,
         batch: int = 1024,
+        runner: CompiledMacroRunner | None = None,
     ):
         self.net = macro_net.to(dev).eval()
         self.oracle = oracle
@@ -33,18 +34,11 @@ class AfterstateScorer:
         self.dev = dev
         self.amp = bool(amp and dev.type == "cuda")
         self.batch = batch
+        self.runner = runner if runner is not None else CompiledMacroRunner(self.net, dev=dev, amp=self.amp, enable_compile=True)
 
     @torch.no_grad()
     def _eval_v_state(self, obs_dict: dict[str, np.ndarray]) -> np.ndarray:
-        n = int(obs_dict["glob"].shape[0])
-        out = np.empty(n, np.float32)
-        for s0 in range(0, n, self.batch):
-            s1 = min(s0 + self.batch, n)
-            bt = to_device({k: v[s0:s1] for k, v in obs_dict.items()}, self.dev)
-            with amp_ctx(self.amp, self.dev):
-                _, vl = self.net(bt, policy=False, state_only=True)
-            out[s0:s1] = torch.sigmoid(vl.float()).cpu().numpy()
-        return out
+        return self.runner.eval_state(obs_dict, batch=self.batch)
 
     @torch.no_grad()
     def select(self, menv: sts2.BatchMacroEnv, idxs: list[int], obs_cur: dict[str, np.ndarray] | None = None) -> tuple[np.ndarray, np.ndarray]:
@@ -57,14 +51,8 @@ class AfterstateScorer:
         summ = menv.summary()
         screens = summ["screen"][idxs]
 
-        # Prior policy logits at root state `s`
-        pi_logits = np.empty((n, MAX_OPTIONS), np.float32)
-        for s0 in range(0, n, self.batch):
-            s1 = min(s0 + self.batch, n)
-            bt = to_device({k: v[s0:s1] for k, v in obs_cur.items()}, self.dev)
-            with amp_ctx(self.amp, self.dev):
-                lg, _ = self.net(bt, policy=True)
-            pi_logits[s0:s1] = lg.float().cpu().numpy()
+        # Prior policy logits at root state `s` (uses static-bucket compiled runner on GPU)
+        pi_logits = self.runner.eval_policy(obs_cur, batch=min(self.batch, 512))
 
         # Fork all legal deterministic afterstates `s'_a` in Rust (<1 us/state!)
         af_obs, af_pl, af_meta, parents, opts, dones, wons = menv.fork_afterstates(idxs)

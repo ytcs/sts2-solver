@@ -19,7 +19,7 @@ import sts2
 from rl.combat.models import load_combat
 from rl.common.device import DEV, amp_ctx, configure_cuda, to_device
 from .backends import CombatBackend, OracleCombatBackend, RealCombatBackend
-from .models import CHARACTERS, MacroNet, load_macro, load_pred_lite, pick_actions
+from .models import CHARACTERS, CompiledMacroRunner, MacroNet, load_macro, load_pred_lite, pick_actions
 from .oracle import CombatOracle
 from .search import AfterstateScorer, CRNSearch
 from .shadow import compute_shadow_goals
@@ -61,7 +61,8 @@ def eval_macro(
         n = n_runs
         menv = sts2.BatchMacroEnv(n, seed=seed, char_idx=char_idx, single_boss=single_boss)
 
-    af = AfterstateScorer(macro_net, oracle=oracle, prior_weight=afterstate_prior, dev=dev, amp=use_amp) if decision_mode == "afterstate" else None
+    runner = CompiledMacroRunner(macro_net, dev=dev, amp=use_amp, enable_compile=True)
+    af = AfterstateScorer(macro_net, oracle=oracle, prior_weight=afterstate_prior, dev=dev, amp=use_amp, runner=runner) if decision_mode == "afterstate" else None
     crn = CRNSearch(macro_net, backend=backend, oracle=oracle, M=crn_m, K=crn_k, horizon=crn_horizon, dev=dev, amp=use_amp) if decision_mode == "crn" else None
 
     t0 = time.time()
@@ -71,7 +72,7 @@ def eval_macro(
         if len(done) == n:
             break
         if com:
-            goals = compute_shadow_goals(menv, com, macro_net if use_shadow else None, fast=False, dev=dev, amp=use_amp)
+            goals = compute_shadow_goals(menv, com, macro_net if use_shadow else None, fast=False, dev=dev, amp=use_amp, runner=runner if use_shadow else None)
             backend.resolve(menv, com, goals=goals)
         mac, _, done = menv.stages()
         if mac:
@@ -84,8 +85,7 @@ def eval_macro(
             else:
                 obs = menv.encode_indices(mac)
                 summ = menv.summary()
-                with amp_ctx(use_amp, dev):
-                    lg = macro_net(to_device(obs, dev), policy=True)[0].float().cpu().numpy()
+                lg = runner.eval_policy(obs)
                 acts = pick_actions(lg, obs["opt_mask"], obs["opt_kind"], summ["screen"][mac], greedy=True)
             menv.step_indices(mac, acts)
         step += 1

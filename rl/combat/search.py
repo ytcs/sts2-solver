@@ -280,6 +280,7 @@ class FastSearch:
         conf_skip: float = 1.0,
         sh: bool = False,
         force_potions: bool = True,
+        compile_net: bool = False,
     ):
         self.net = net
         self.roll_net = roll_net if roll_net is not None else net
@@ -289,6 +290,7 @@ class FastSearch:
         self.conf_skip = float(conf_skip)
         self.sh = bool(sh)
         self.force_potions = bool(force_potions)
+        self.compile_net = bool(compile_net and DEV.type == "cuda")
         self.exact = None if not exact_turn else {**EXACT_TURN, **(exact_turn if isinstance(exact_turn, dict) else {})}
         self.M, self.K = (sts2.names()["max_m"] if self.cover else M), K
         self.leaf_turns = LEAF_TURNS if leaf_turns is None else leaf_turns
@@ -318,8 +320,11 @@ class FastSearch:
         if with_goals is None:
             with_goals = bool(getattr(self.net, "entity_goals", False))
         g_dim = goals_flat_dim(getattr(self.net, "n_sr", len(sts2.SETUP_RELICS))) if with_goals else 0
-        fns = [self._pol_graph(net, g_dim=g_dim, E_cap=4, L_cap=32) for net in {id(self.net): self.net, id(self.roll_net): self.roll_net}.values()]
-        fns.append(self._val_graph(g_dim=g_dim, leaf_extra=leaf_extra, E_cap=4, L_cap=32))
+        fns = []
+        for E_c, L_c in ((4, 32), (GRAPH_E, 64)):
+            for net in {id(self.net): self.net, id(self.roll_net): self.roll_net}.values():
+                fns.append(self._pol_graph(net, g_dim=g_dim, E_cap=E_c, L_cap=L_c))
+            fns.append(self._val_graph(g_dim=g_dim, leaf_extra=leaf_extra, E_cap=E_c, L_cap=L_c))
         rows = self.roots * (16 if self.cover else self.M) * max(self.K, self.futures, 1)
         top = next((B for B in BUCKETS if B >= rows), BUCKETS[-1])
         for fn in [f.zero_dec for f in fns if f.zero_dec is not None]:
@@ -352,6 +357,8 @@ class FastSearch:
                     tp, ti = pr.topk(M, 1)
                     return torch.cat([ti.float(), tp, act.float().unsqueeze(1)], 1)
 
+                if self.compile_net:
+                    fn_nodec = torch.compile(fn_nodec, dynamic=False)
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, True, self._pool, with_u=True, g_dim=g_dim,
                     full=_SearchGraphFn(fn_dec, True, self._pool, with_u=True, g_dim=g_dim),
@@ -375,6 +382,8 @@ class FastSearch:
                     tp, ti = pr.topk(M, 1)
                     return torch.cat([ti.float(), tp, act.float().unsqueeze(1)], 1)
 
+                if self.compile_net:
+                    fn_nodec = torch.compile(fn_nodec, dynamic=False)
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, True, self._pool, with_u=True,
                     full=_SearchGraphFn(fn_dec, True, self._pool, with_u=True),
@@ -413,6 +422,8 @@ class FastSearch:
                             v = net(o, None, policy=False, goals=gs, E=E_cap, L=L_cap, has_dec=False)[1].float()
                     return v.float() if (self.dist or le) else v.unsqueeze(1)
 
+                if self.compile_net:
+                    fn_nodec = torch.compile(fn_nodec, dynamic=False)
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, False, self._pool, g_dim=g_dim,
                     full=_SearchGraphFn(fn_dec, False, self._pool, g_dim=g_dim),
@@ -430,6 +441,8 @@ class FastSearch:
                         v = torch.softmax(net.heads_out(o, E=E_cap, L=L_cap, has_dec=False), 1) if self.dist else net(o, None, policy=False, E=E_cap, L=L_cap, has_dec=False)[1].float()
                     return v.float() if self.dist else v.unsqueeze(1)
 
+                if self.compile_net:
+                    fn_nodec = torch.compile(fn_nodec, dynamic=False)
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, False, self._pool,
                     full=_SearchGraphFn(fn_dec, False, self._pool),
@@ -611,10 +624,12 @@ class FastSearch:
         return wt, goals_t, g_flat_t, leaf_extra, run_val_w
 
     def _drive_groups(self, groups: list[dict], nj: int, goals_t, g_flat_t, leaf_extra: bool) -> np.ndarray:
-        track_scen = goals_t is not None
+        track_scen = goals_t is not None or any(G.get("goals_t") is not None for G in groups)
         for G in groups:
+            gt_g = G.get("goals_t", goals_t)
+            gf_g = G.get("g_flat_t", g_flat_t)
             G["n_pol"], G["n_val"] = self._advance(G, track_scen=track_scen)
-            self._evaluate(G, G["n_pol"], G["n_val"], goals_t=goals_t, g_flat_t=g_flat_t, leaf_extra=leaf_extra)
+            self._evaluate(G, G["n_pol"], G["n_val"], goals_t=gt_g, g_flat_t=gf_g, leaf_extra=leaf_extra)
         active = list(groups)
         while active:
             for G in list(active):
@@ -626,7 +641,9 @@ class FastSearch:
                     assert G["eng"].finished()
                     active.remove(G)
                     continue
-                self._evaluate(G, G["n_pol"], G["n_val"], goals_t=goals_t, g_flat_t=g_flat_t, leaf_extra=leaf_extra)
+                gt_g = G.get("goals_t", goals_t)
+                gf_g = G.get("g_flat_t", g_flat_t)
+                self._evaluate(G, G["n_pol"], G["n_val"], goals_t=gt_g, g_flat_t=gf_g, leaf_extra=leaf_extra)
         self._runs = [(G["idx"], G["eng"]) for G in groups]
         out = np.zeros((nj, 9), np.float32)
         det = np.zeros((nj, sts2.DETAILS_COLS), np.float32)
@@ -712,17 +729,12 @@ class FastSearch:
                 threads=min(self.threads, min(n_roots, len(sub_idxs))),
                 **kw_g,
             )
-            groups.append(self._wrap_group(gi, eng, local_idx, run_val_w))
-        if goals_t is not None and n_grp > 1:
-            # Each group's pol_scen/val_scen indexes into its own sub_idxs (0..len-1), so gather per-group goals!
-            # Keep single-group when n_grp > 1 and goals_t is present so scenario indices align directly.
-            n_roots = max(1, self.roots)
-            eng = sts2._SearchEngine.from_macro(
-                macro_env, idxs_l, n_roots=n_roots,
-                threads=min(self.threads, min(n_roots, nj)),
-                **kw,
-            )
-            groups = [self._wrap_group(0, eng, np.arange(nj, dtype=np.int64), run_val_w)]
+            G = self._wrap_group(gi, eng, local_idx, run_val_w)
+            if goals_t is not None:
+                li_t = torch.from_numpy(local_idx).to(DEV)
+                G["goals_t"] = {k: v[li_t] for k, v in goals_t.items()}
+                G["g_flat_t"] = g_flat_t[li_t] if g_flat_t is not None else None
+            groups.append(G)
         return self._drive_groups(groups, nj, goals_t, g_flat_t, leaf_extra)
 
     def _wrap_group(self, gi: int, eng, idx: np.ndarray, run_val_w: int) -> dict:

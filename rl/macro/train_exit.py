@@ -30,7 +30,7 @@ from rl.common.ema import EMA
 from rl.common.losses import cosine_lr, kl_anchor_loss, masked_logp, z_loss
 from .backends import OracleCombatBackend, RealCombatBackend
 from .eval import eval_macro, format_macro_report
-from .models import MAX_OPTIONS, load_macro, load_pred_lite, pick_actions
+from .models import MAX_OPTIONS, CompiledMacroRunner, load_macro, load_pred_lite, pick_actions
 from .oracle import CombatOracle
 from .search import AfterstateScorer, CRNSearch
 from .shadow import compute_shadow_goals
@@ -150,6 +150,7 @@ def train(a) -> None:
     )
     ema = EMA(net, decay=a.ema) if a.ema > 0 else None
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-3, fused=(DEV.type == "cuda"))
+    tr_runner = CompiledMacroRunner(net, dev=DEV, amp=use_amp, enable_compile=bool(a.compile))
 
     oracle = CombatOracle(load_pred_lite(a.oracle, DEV), DEV) if a.oracle else None
     if a.combat_mode == "oracle":
@@ -199,7 +200,7 @@ def train(a) -> None:
                 qm = torch.from_numpy(data["q_mat"][ib]).to(DEV, non_blocking=True)
 
                 with amp_ctx(use_amp, DEV):
-                    lg, vl_opt, vl_st = net(bt, policy=True, both=True)
+                    lg, vl_opt, vl_st = tr_runner.train_both(bt, mb=a.mb)
                 v_loss = 0.5 * (F.binary_cross_entropy_with_logits(vl_st, yt) + F.binary_cross_entropy_with_logits(vl_opt, yt))
                 lp = masked_logp(lg, bt["opt_mask"])
 
@@ -281,6 +282,7 @@ def main():
     ap.add_argument("--use-shadow", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--amp", action="store_true")
+    ap.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     train(ap.parse_args())
 
 

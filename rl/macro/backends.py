@@ -45,6 +45,7 @@ class RealCombatBackend:
         conf_skip: float = 1.0,
         sh: bool = False,
         force_potions: bool = True,
+        compile_net: bool = False,
         amp: bool = True,
         dev: torch.device = DEV,
     ):
@@ -55,12 +56,17 @@ class RealCombatBackend:
         self.amp = bool(amp and dev.type == "cuda")
         self.is_eg = bool(getattr(self.net, "entity_goals", False))
         self.q = sts2.StreamingCombatQueue(n_slots=n_slots, max_steps=max_steps, turn_cap=H.TURN_CAP, pin_cuda=(dev.type == "cuda"))
-        self._graphs: dict[tuple[int, int, bool], BucketedGraphRunner] = {}
+        self._dec_cap = 16
+        self._s_rows = torch.zeros(self._dec_cap, dtype=torch.long, device=dev)
+        self._s_rw = torch.zeros(self._dec_cap, dtype=torch.float32, device=dev)
+        self._s_rows_h = torch.zeros(self._dec_cap, dtype=torch.int64, pin_memory=(dev.type == "cuda"))
+        self._s_rw_h = torch.zeros(self._dec_cap, dtype=torch.float32, pin_memory=(dev.type == "cuda"))
+        self._graphs: dict[tuple[int, int, int], BucketedGraphRunner] = {}
         self.fs = (
             FastSearch(
                 self.net, roll_net=roll_net, M=M, K=K, max_steps=max_steps, roots=roots,
                 amp=self.amp, cover=cover, futures=futures, exact_turn=exact_turn,
-                conf_skip=conf_skip, sh=sh, force_potions=force_potions,
+                conf_skip=conf_skip, sh=sh, force_potions=force_potions, compile_net=compile_net,
             )
             if mode in ("adaptive", "search")
             else None
@@ -68,17 +74,18 @@ class RealCombatBackend:
         self.n_greedy = 0
         self.n_search = 0
 
-    def _get_runner(self, E_b: int, L_b: int, has_dec: bool) -> BucketedGraphRunner:
-        key = (E_b, L_b, has_dec)
+    def _get_runner(self, E_b: int, L_b: int, dec_mode: int) -> BucketedGraphRunner:
+        key = (E_b, L_b, dec_mode)
         r = self._graphs.get(key)
         if r is None:
+            shp = dict(E=E_b, L=L_b, has_dec=False) if dec_mode == 0 else (dict(E=E_b, L=L_b, rows=self._s_rows, rows_w=self._s_rw) if dec_mode == 1 else dict(E=E_b, L=L_b, has_dec=True))
             if self.is_eg:
-                def _fn(o, m, hk, gw, pk, rg):
+                def _fn(o, m, hk, gw, pk, rg, _shp=shp):
                     gs = dict(hp_knots=hk, global_w=gw, pot_keep=pk, relic_goals=rg)
-                    return self.net(o, m, value=False, goals=gs, E=E_b, L=L_b, has_dec=has_dec)[0].argmax(dim=-1).to(torch.int32)
+                    return self.net(o, m, value=False, goals=gs, **_shp)[0].argmax(dim=-1).to(torch.int32)
             else:
-                def _fn(o, m):
-                    return self.net(o, m, value=False, E=E_b, L=L_b, has_dec=has_dec)[0].argmax(dim=-1).to(torch.int32)
+                def _fn(o, m, _shp=shp):
+                    return self.net(o, m, value=False, **_shp)[0].argmax(dim=-1).to(torch.int32)
             r = BucketedGraphRunner(_fn, buckets=(16, 32, 64, 128, 256, 512), dev=self.dev, amp=self.amp, use_graphs=(self.dev.type == "cuda"))
             self._graphs[key] = r
         return r
@@ -113,7 +120,18 @@ class RealCombatBackend:
         while active > 0:
             E_b = 8 if E_max > 4 else 4
             L_b = 64 if L_max > 32 else 32
-            has_dec = n_dec > 0
+            if n_dec == 0:
+                dec_mode = 0
+            elif n_dec <= self._dec_cap:
+                dec_mode = 1
+                self._s_rows_h.zero_()
+                self._s_rw_h.zero_()
+                self._s_rows_h[:n_dec] = torch.from_numpy(self.q.dec_rows[:n_dec].astype(np.int64))
+                self._s_rw_h[:n_dec] = 1.0
+                self._s_rows.copy_(self._s_rows_h, non_blocking=True)
+                self._s_rw.copy_(self._s_rw_h, non_blocking=True)
+            else:
+                dec_mode = 2
             ot = (self.q.obs_t[:active] if self.q._pinned else torch.from_numpy(self.q.obs[:active])).to(self.dev, non_blocking=True)
             mt = (self.q.mask_t[:active] if self.q._pinned else torch.from_numpy(self.q.mask[:active])).to(self.dev, non_blocking=True)
             if self.is_eg and g_t is not None:
@@ -122,7 +140,7 @@ class RealCombatBackend:
                 ins = [ot, mt, g_t["hp_knots"][pt], g_t["global_w"][pt], g_t["pot_keep"][pt], g_t["relic_goals"][pt]]
             else:
                 ins = [ot, mt]
-            acts = self._get_runner(E_b, L_b, has_dec).run((E_b, L_b, has_dec), ins, active)[0].cpu().numpy()
+            acts = self._get_runner(E_b, L_b, dec_mode).run((E_b, L_b, dec_mode), ins, active)[0].cpu().numpy()
             active, _, E_max, L_max, n_dec = self.q.step(acts)
             _drain()
 
