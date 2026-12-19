@@ -309,7 +309,7 @@ def distill_macro(net: MacroNet, net_args: dict, obs: dict[str, np.ndarray], pi_
                 bt_r = {k: torch.from_numpy(v).to(DEV, non_blocking=True) for k, v in sub_np.items()}
                 with torch.autocast(DEV.type, dtype=torch.bfloat16, enabled=(amp and DEV.type == "cuda")):
                     rlg, _ = ref_net(bt_r, policy=True)
-                parts.append(F.log_softmax(rlg.float(), dim=-1).cpu().numpy().astype(np.float16))
+                parts.append(F.log_softmax(rlg.float(), dim=-1).clamp(min=-30.0).cpu().numpy().astype(np.float16))
         ref_lp_all = np.concatenate(parts, axis=0)
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=wd, eps=1e-5)
     use_amp = amp and DEV.type == "cuda"
