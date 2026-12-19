@@ -68,7 +68,7 @@ def train(a) -> None:
         backend = RealCombatBackend(
             cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
             cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, sh=a.sh,
-            force_potions=True, dev=DEV,
+            boss_futures=a.boss_futures, force_potions=True, dev=DEV,
         )
 
     snaps = json.load(open(a.backplay)) if a.backplay else None
@@ -161,7 +161,21 @@ def train(a) -> None:
                         ep_tot += 1
                         w = bool(s["won"][ei])
                         ep_wins += int(w)
-                        step_rew[t, ei] += 1.0 if w else 0.0
+                        if w:
+                            r_term = 1.0
+                        elif a.prog_rew > 0.0:
+                            ac = int(s["act"][ei])
+                            bp = int(s["boss_phase"][ei])
+                            fl = int(s["floor"][ei])
+                            if a.act == 2:
+                                r_term = a.prog_rew * (0.75 * min(bp, 1) + 0.25 * min(1.0, max(0.0, (fl - 33) / 14.0)))
+                            elif a.act == 1:
+                                r_term = a.prog_rew * (0.45 * max(0, ac - 1) + 0.35 * min(bp, 1) + 0.20 * min(1.0, max(0.0, (fl - 17) / 31.0)))
+                            else:
+                                r_term = a.prog_rew * (0.30 * ac + 0.25 * min(bp, 1) + 0.15 * min(1.0, max(0.0, fl / 48.0)))
+                        else:
+                            r_term = 0.0
+                        step_rew[t, ei] += r_term
                         step_done[t, ei] = 1.0
                     _reset_envs(done)
                 _, com, done = menv.stages()
@@ -291,6 +305,8 @@ def main():
     ap.add_argument("--roots", type=int, default=256)
     ap.add_argument("--cover", action="store_true")
     ap.add_argument("--futures", type=int, default=32)
+    ap.add_argument("--boss-futures", type=int, default=0, help="Dedicated deep boss_fs futures during PPO (0=use fast search engine)")
+    ap.add_argument("--prog-rew", type=float, default=0.0, help="Dense real-combat progress reward ceiling in [0, 0.5] on losses (0=pure binary win)")
     ap.add_argument("--exact-turn", action="store_true")
     ap.add_argument("--sh", action="store_true")
     ap.add_argument("--eval-afterstate", action="store_true")
