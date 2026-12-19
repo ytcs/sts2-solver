@@ -359,7 +359,7 @@ class FastSearch:
                     tp, ti = pr.topk(M, 1)
                     return torch.cat([ti.float(), tp, act.float().unsqueeze(1)], 1)
 
-                c_min = 512 if self.compile_net else 0
+                c_min = 1024 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, True, self._pool, with_u=True, g_dim=g_dim,
                     full=_SearchGraphFn(fn_dec, True, self._pool, with_u=True, g_dim=g_dim),
@@ -383,7 +383,7 @@ class FastSearch:
                     tp, ti = pr.topk(M, 1)
                     return torch.cat([ti.float(), tp, act.float().unsqueeze(1)], 1)
 
-                c_min = 512 if self.compile_net else 0
+                c_min = 1024 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, True, self._pool, with_u=True,
                     full=_SearchGraphFn(fn_dec, True, self._pool, with_u=True),
@@ -422,7 +422,7 @@ class FastSearch:
                             v = net(o, None, policy=False, goals=gs, E=E_cap, L=L_cap, has_dec=False)[1].float()
                     return v.float() if (self.dist or le) else v.unsqueeze(1)
 
-                c_min = 512 if self.compile_net else 0
+                c_min = 1024 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, False, self._pool, g_dim=g_dim,
                     full=_SearchGraphFn(fn_dec, False, self._pool, g_dim=g_dim),
@@ -440,7 +440,7 @@ class FastSearch:
                         v = torch.softmax(net.heads_out(o, E=E_cap, L=L_cap, has_dec=False), 1) if self.dist else net(o, None, policy=False, E=E_cap, L=L_cap, has_dec=False)[1].float()
                     return v.float() if self.dist else v.unsqueeze(1)
 
-                c_min = 512 if self.compile_net else 0
+                c_min = 1024 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, False, self._pool,
                     full=_SearchGraphFn(fn_dec, False, self._pool),
