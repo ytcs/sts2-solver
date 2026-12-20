@@ -397,7 +397,7 @@ class FastSearch:
 
                 c_min = 32 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
-                    fn_dec, True, self._pool, with_u=True, g_dim=g_dim, compile_min_b=c_min,
+                    fn_dec, True, self._pool, with_u=True, g_dim=g_dim,
                     full=_SearchGraphFn(fn_dec, True, self._pool, with_u=True, g_dim=g_dim),
                     zero_dec=_SearchGraphFn(fn_nodec, True, self._pool, with_u=True, g_dim=g_dim, compile_min_b=c_min),
                 )
@@ -421,7 +421,7 @@ class FastSearch:
 
                 c_min = 32 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
-                    fn_dec, True, self._pool, with_u=True, compile_min_b=c_min,
+                    fn_dec, True, self._pool, with_u=True,
                     full=_SearchGraphFn(fn_dec, True, self._pool, with_u=True),
                     zero_dec=_SearchGraphFn(fn_nodec, True, self._pool, with_u=True, compile_min_b=c_min),
                 )
@@ -460,7 +460,7 @@ class FastSearch:
 
                 c_min = 32 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
-                    fn_dec, False, self._pool, g_dim=g_dim, compile_min_b=c_min,
+                    fn_dec, False, self._pool, g_dim=g_dim,
                     full=_SearchGraphFn(fn_dec, False, self._pool, g_dim=g_dim),
                     zero_dec=_SearchGraphFn(fn_nodec, False, self._pool, g_dim=g_dim, compile_min_b=c_min),
                 )
@@ -478,7 +478,7 @@ class FastSearch:
 
                 c_min = 32 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
-                    fn_dec, False, self._pool, compile_min_b=c_min,
+                    fn_dec, False, self._pool,
                     full=_SearchGraphFn(fn_dec, False, self._pool),
                     zero_dec=_SearchGraphFn(fn_nodec, False, self._pool, compile_min_b=c_min),
                 )
