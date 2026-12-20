@@ -216,7 +216,12 @@ impl Combat {
                 }
                 VarKind::CalcBlock => {
                     if let Some(base) = li.calculated_value(self, c, NO) {
-                        p.block = self.block_with(s, PLAYER, base, props, c).trunc();
+                        let cid = self.cards[c as usize].id;
+                        if base == Dec::ZERO && matches!(cid, crate::ids::card::SOVEREIGN_BLADE | crate::ids::card::SACRIFICE) {
+                            p.block = 0;
+                        } else {
+                            p.block = self.block_with(s, PLAYER, base, props, c).trunc();
+                        }
                     }
                 }
                 _ => {}
@@ -273,7 +278,7 @@ impl Combat {
         match p.id {
             pw::AUTOMATION_POWER => 10 - aux,
             pw::CACOPHONY_POWER => 33 - aux,
-            pw::FERAL_POWER | pw::HARDENED_SHELL_POWER => (p.amount - aux).max(0),
+            pw::FERAL_POWER | pw::HARDENED_SHELL_POWER | pw::ENCORE_POWER => (p.amount - aux).max(0),
             pw::MONOLOGUE_POWER => aux & 0xFFFF,
             pw::ORBIT_POWER => 4 - aux.rem_euclid(4),
             pw::PALE_BLUE_DOT_POWER => (5 - self.hist.cards_finished_this_turn as i32).max(0),
@@ -697,12 +702,13 @@ impl Combat {
     }
 
     /// A power's second number the v2 observation does not show (`power_display` covers others), and a stored card (id + 1, upgrade).
-    pub fn power_aux2(&self, p: &Power) -> (f32, (i32, i32)) {
+    pub fn power_aux2(&self, c: Cid, p: &Power) -> (f32, (i32, i32)) {
         use crate::ids::power as pw;
         let a = p.aux;
         match p.id {
             pw::THE_BOMB_POWER | pw::CRIMSON_MANTLE_POWER | pw::INFERNO_POWER | pw::THIEVERY_POWER | pw::DARK_EMBRACE_POWER
-            | pw::STAMPEDE_POWER => (a as f32, (0, 0)),
+            | pw::STAMPEDE_POWER | pw::ENNUI_POWER => (a as f32, (0, 0)),
+            pw::IMPALED_POWER => (self.impaled_arrows(c) as f32, (0, 0)),
             pw::JUGGLING_POWER => ((a & 0xFFFF) as f32, (0, 0)),
             pw::TORIC_TOUGHNESS_POWER => (a as f32 / 4.0, (0, 0)),
             pw::POSSESS_STRENGTH_POWER | pw::POSSESS_SPEED_POWER => (-(a as f32), (0, 0)),
@@ -765,7 +771,7 @@ impl Combat {
         let n = cr.powers.len().min(OBS_POWERS);
         let mut card_ref = (0, 0);
         for p in &cr.powers.as_slice()[..n] {
-            let (v, r) = self.power_aux2(p);
+            let (v, r) = self.power_aux2(c, p);
             w.f(v);
             if r.0 != 0 {
                 card_ref = r;
@@ -795,13 +801,50 @@ impl Combat {
         let doomed = doom > 0 && hp <= doom;
         let mut d = [if doom > 0 { doom - hp } else { 0 }, doomed as i32, tick, three, (tick > 0 && tick >= hp) as i32, (three > 0 && three >= hp) as i32, 0, 0, 0, 0];
         if c == PLAYER {
-            let (mut block, mut buffer) = (cr.block, cr.power_amount(crate::ids::power::BUFFER_POWER));
+            use crate::ids::{card as cd, power as pw};
+            let (mut block, mut buffer) = (cr.block, cr.power_amount(pw::BUFFER_POWER));
+            let mut osty_hp = self
+                .osty()
+                .filter(|&o| self.cr(o).is_alive() && self.has_power(o, pw::DIE_FOR_YOU_POWER))
+                .map(|o| self.cr(o).hp)
+                .unwrap_or(0);
             let (mut total, mut lost) = (0i64, 0i64);
+            // End-of-player-turn UNPOWERED blockable self-damage (Wither/Burn in hand, DisintegrationPower) hits before enemy attacks and bypasses Osty.
+            let apply_unpowered = |h: i32, block: &mut i32, buffer: &mut i32, total: &mut i64, lost: &mut i64| {
+                if h <= 0 {
+                    return;
+                }
+                *total += h as i64;
+                let a = h.min(*block);
+                *block -= a;
+                let mut x = h - a;
+                if x > 0 && *buffer > 0 {
+                    *buffer -= 1;
+                    x = 0;
+                }
+                *lost += x as i64;
+            };
+            for &hc in self.player.hand.iter() {
+                let id = self.cards[hc as usize].id;
+                if matches!(id, cd::WITHER | cd::BURN) {
+                    apply_unpowered(self.card_base_damage(hc).max(0), &mut block, &mut buffer, &mut total, &mut lost);
+                }
+            }
+            let dis = cr.power_amount(pw::DISINTEGRATION_POWER);
+            if dis > 0 {
+                apply_unpowered(dis, &mut block, &mut buffer, &mut total, &mut lost);
+            }
+            // Enemy powered attacks: Player Block -> Osty (DieForYouPower) -> Player Buffer -> Player HP.
             for &h in &incoming.d[..incoming.n] {
                 total += h as i64;
                 let a = h.min(block);
                 block -= a;
                 let mut x = h - a;
+                if x > 0 && osty_hp > 0 {
+                    let oa = x.min(osty_hp);
+                    osty_hp -= oa;
+                    x -= oa;
+                }
                 if x > 0 && buffer > 0 {
                     buffer -= 1;
                     x = 0;

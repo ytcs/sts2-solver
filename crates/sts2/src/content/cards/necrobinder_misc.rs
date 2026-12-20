@@ -290,7 +290,7 @@ listener!(Wisp {
 
 listener!(TheScythe {
     fn on_play(&self, cx: &mut Combat, p: &CardPlay, _phase: u8) -> Flow {
-        let d = 13 + cx.cards[p.card as usize].counter[0] as i32;
+        let d = cx.card_base_damage(p.card);
         cx.execute_attack(&Attack::from_card(PLAYER, p.card, d, Targeting::Single(p.target)));
         let inc = cx.card_named_var(p.card, var_name::INCREASE);
         let c = &mut cx.cards[p.card as usize];

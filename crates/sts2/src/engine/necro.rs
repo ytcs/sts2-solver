@@ -83,7 +83,9 @@ impl Combat {
         let n = creatures.len().min(MAX_CREATURES);
         list[..n].copy_from_slice(&creatures[..n]);
         for &c in &list[..n] {
-            self.kill(&[c]);
+            if !self.cr(c).is_dead() {
+                self.kill(&[c]);
+            }
         }
         let l = &list[..n];
         self.dispatch_u(hookbit::after_died_to_doom, |cx, me, lis| lis.after_died_to_doom(cx, me, l));

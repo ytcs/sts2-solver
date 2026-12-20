@@ -923,8 +923,8 @@ impl MacroRunEnv {
         let old_ctype = content::card_def(old.cid).ctype;
         let is_non_class = d.card_is_curse[old.cid as usize]
             || matches!(old_ctype, CardType::Curse | CardType::Status)
-            || old_rar == 4 // colorless / event / special
-            || (!d.char_cards[self.char_idx].iter().any(|p| p.contains(&old.cid)) && !d.card_is_basic[old.cid as usize]);
+            || old_rar >= 4 // ancient / colorless / event / special
+            || (old_rar != 0 && !d.char_cards[self.char_idx].iter().any(|p| p.contains(&old.cid)));
         let mut cands: Vec<u16> = Vec::with_capacity(64);
         if is_non_class {
             for rar in 0..3 {

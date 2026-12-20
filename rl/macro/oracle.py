@@ -198,7 +198,7 @@ def collect_oracle_data(a) -> None:
     """Collect zero-JSON `(PredLite inputs, real exit_v16 outcomes, pot_kept)` via streaming self-play rollouts."""
     from rl.combat.models import load_combat
     from .backends import RealCombatBackend
-    from .models import load_macro, snap_k_pack
+    from .models import CHARACTERS, load_macro, snap_k_pack
 
     configure_cuda()
     rng = np.random.default_rng(a.seed)
@@ -215,6 +215,26 @@ def collect_oracle_data(a) -> None:
     snaps_a2 = json.load(open(a.mix_a2)) if a.mix_a2 else None
     snaps_a3 = json.load(open(a.mix_a3)) if a.mix_a3 else None
 
+    def _by_char(s_list):
+        if not s_list:
+            return []
+        by_c = [[] for _ in range(len(CHARACTERS))]
+        cm = {c: i for i, c in enumerate(CHARACTERS)}
+        all_j = []
+        for s in s_list:
+            js = json.dumps(s)
+            all_j.append(js)
+            ci = cm.get(str(s.get("character", "")).upper(), -1)
+            if 0 <= ci < len(CHARACTERS):
+                by_c[ci].append(js)
+        for ci in range(len(CHARACTERS)):
+            if not by_c[ci]:
+                by_c[ci] = all_j
+        return by_c
+
+    a2_by_c = _by_char(snaps_a2)
+    a3_by_c = _by_char(snaps_a3)
+
     N = a.envs
     n_a2 = int(round(N * a.mix_frac_a2)) if snaps_a2 else 0
     n_a3 = int(round(N * a.mix_frac_a3)) if snaps_a3 else 0
@@ -222,6 +242,10 @@ def collect_oracle_data(a) -> None:
     slot_sa = np.zeros(N, dtype=np.int64)
     slot_sa[n_f1:n_f1 + n_a2] = 1
     slot_sa[n_f1 + n_a2:] = 2
+    slot_ch = np.zeros(N, dtype=np.int64)
+    slot_ch[:n_f1] = np.arange(n_f1) % len(CHARACTERS)
+    slot_ch[n_f1:n_f1 + n_a2] = np.arange(n_a2) % len(CHARACTERS)
+    slot_ch[n_f1 + n_a2:] = np.arange(N - n_f1 - n_a2) % len(CHARACTERS)
     slot_m = np.arange(N) % len(macros)
     # Mix greedy (temp=0.0), mild (0.8), and exploratory (1.25) so oracle sees BOTH strong and weak decks!
     temps = np.array([0.0, 0.75, 1.15], dtype=np.float32)
@@ -236,14 +260,14 @@ def collect_oracle_data(a) -> None:
         a2 = [ei for ei in idxs if slot_sa[ei] == 1]
         a3 = [ei for ei in idxs if slot_sa[ei] == 2]
         if f1:
-            menv.reset_indices(f1, [seed_ctr + i for i in range(len(f1))], [-1] * len(f1))
+            menv.reset_indices(f1, [seed_ctr + i for i in range(len(f1))], [int(slot_ch[ei]) for ei in f1])
             seed_ctr += len(f1)
-        if a2 and snaps_a2:
-            ch = [json.dumps(snaps_a2[int(i)]) for i in rng.integers(0, len(snaps_a2), size=len(a2))]
+        if a2 and a2_by_c:
+            ch = [a2_by_c[int(slot_ch[ei])][int(rng.integers(0, len(a2_by_c[int(slot_ch[ei])])))] for ei in a2]
             menv.reset_from_snapshots(a2, ch, [seed_ctr + i for i in range(len(a2))])
             seed_ctr += len(a2)
-        if a3 and snaps_a3:
-            ch = [json.dumps(snaps_a3[int(i)]) for i in rng.integers(0, len(snaps_a3), size=len(a3))]
+        if a3 and a3_by_c:
+            ch = [a3_by_c[int(slot_ch[ei])][int(rng.integers(0, len(a3_by_c[int(slot_ch[ei])])))] for ei in a3]
             menv.reset_from_snapshots(a3, ch, [seed_ctr + i for i in range(len(a3))])
             seed_ctr += len(a3)
 

@@ -126,7 +126,7 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(0, 0, 0, 0), (0, 0, 0, 0)], // COLD_SNAP
     [(0, 0, 0, 0), (0, 0, 0, 0)], // COLLISION_COURSE
     [(37, 1, 1, 1), (0, 0, 0, 0)], // COLOSSUS
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // COMET
+    [(295, 2, 3, 3), (297, 2, 3, 3)], // COMET
     [(0, 0, 0, 0), (0, 0, 0, 0)], // COMPACT
     [(0, 0, 0, 0), (0, 0, 0, 0)], // COMPILE_DRIVER
     [(0, 0, 0, 0), (0, 0, 0, 0)], // COMPOST
@@ -190,7 +190,7 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(0, 0, 0, 0), (0, 0, 0, 0)], // DINGY_DAGGER
     [(0, 0, 0, 0), (0, 0, 0, 0)], // DIRGE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // DISCOVERY
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // DISINTEGRATION
+    [(70, 1, 6, 6), (0, 0, 0, 0)], // DISINTEGRATION
     [(71, 2, 50, 75), (0, 0, 0, 0)], // DISLIKE_YOU
     [(0, 0, 0, 0), (0, 0, 0, 0)], // DISMANTLE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // DISTRACTION
@@ -206,7 +206,7 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(0, 0, 0, 0), (0, 0, 0, 0)], // DRUM_OF_BATTLE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // DUALCAST
     [(0, 0, 0, 0), (0, 0, 0, 0)], // DUAL_WIELD
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // DYING_STAR
+    [(76, 3, 9, 11), (0, 0, 0, 0)], // DYING_STAR
     [(0, 0, 0, 0), (0, 0, 0, 0)], // ECHOING_SLASH
     [(77, 1, 1, 1), (0, 0, 0, 0)], // ECHO_FORM
     [(78, 1, 1, 1), (0, 0, 0, 0)], // ECSTASY
@@ -235,7 +235,7 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(295, 2, 2, 3), (0, 0, 0, 0)], // EXPOSE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // EXTERMINATE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // FADE
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // FALLING_STAR
+    [(295, 2, 1, 1), (297, 2, 1, 1)], // FALLING_STAR
     [(92, 1, 1, 1), (0, 0, 0, 0)], // FAN_OF_KNIVES
     [(93, 1, 4, 6), (0, 0, 0, 0)], // FASTEN
     [(295, 2, 2, 3), (0, 0, 0, 0)], // FEAR
@@ -271,7 +271,7 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(0, 0, 0, 0), (0, 0, 0, 0)], // FUEL
     [(110, 1, 5, 7), (0, 0, 0, 0)], // FURNACE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // FUSION
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // GAMMA_BLAST
+    [(295, 2, 2, 2), (297, 2, 2, 2)], // GAMMA_BLAST
     [(0, 0, 0, 0), (0, 0, 0, 0)], // GANG_UP
     [(0, 0, 0, 0), (0, 0, 0, 0)], // GATHER_LIGHT
     [(112, 1, 2, 3), (0, 0, 0, 0)], // GENESIS
@@ -292,7 +292,7 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(0, 0, 0, 0), (0, 0, 0, 0)], // GREED
     [(0, 0, 0, 0), (0, 0, 0, 0)], // GROWTH
     [(0, 0, 0, 0), (0, 0, 0, 0)], // GUARDS
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // GUIDING_STAR
+    [(74, 1, 2, 3), (0, 0, 0, 0)], // GUIDING_STAR
     [(0, 0, 0, 0), (0, 0, 0, 0)], // GUILTY
     [(0, 0, 0, 0), (0, 0, 0, 0)], // GUNK_UP
     [(117, 1, 6, 8), (0, 0, 0, 0)], // HAILSTORM
@@ -318,7 +318,7 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(0, 0, 0, 0), (0, 0, 0, 0)], // HIDDEN_DAGGERS
     [(0, 0, 0, 0), (0, 0, 0, 0)], // HIDDEN_GEM
     [(130, 1, 3, 4), (0, 0, 0, 0)], // HIDDEN_ROOTS
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // HIGH_FIVE
+    [(295, 3, 2, 3), (0, 0, 0, 0)], // HIGH_FIVE
     [(138, 2, 1, 1), (295, 2, 1, 2)], // HOBBLING_SHOT
     [(0, 0, 0, 0), (0, 0, 0, 0)], // HOLOGRAM
     [(132, 1, 100, 100), (0, 0, 0, 0)], // HONING
@@ -390,14 +390,14 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(138, 2, 1, 1), (0, 0, 0, 0)], // MELODIC_SHOT
     [(0, 0, 0, 0), (0, 0, 0, 0)], // MEMENTO_MORI
     [(0, 0, 0, 0), (0, 0, 0, 0)], // METAMORPHOSIS
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // METEOR_SHOWER
+    [(295, 3, 2, 2), (297, 3, 2, 2)], // METEOR_SHOWER
     [(0, 0, 0, 0), (0, 0, 0, 0)], // METEOR_STRIKE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // MIDNIGHT
     [(0, 0, 0, 0), (0, 0, 0, 0)], // MIGHTY_SHIELD
     [(0, 0, 0, 0), (0, 0, 0, 0)], // MIGHTY_WEAPON
     [(0, 0, 0, 0), (0, 0, 0, 0)], // MIMIC
     [(0, 0, 0, 0), (0, 0, 0, 0)], // MIND_BLAST
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // MIND_ROT
+    [(163, 1, 1, 1), (0, 0, 0, 0)], // MIND_ROT
     [(0, 0, 0, 0), (0, 0, 0, 0)], // MINION_DIVE_BOMB
     [(0, 0, 0, 0), (0, 0, 0, 0)], // MINION_SACRIFICE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // MINION_STRIKE
@@ -420,7 +420,7 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(0, 0, 0, 0), (0, 0, 0, 0)], // NEOWS_FURY
     [(172, 1, 3, 3), (0, 0, 0, 0)], // NEUROSURGE
     [(297, 2, 1, 2), (0, 0, 0, 0)], // NEUTRALIZE
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // NEUTRON_AEGIS
+    [(193, 1, 8, 11), (0, 0, 0, 0)], // NEUTRON_AEGIS
     [(0, 0, 0, 0), (0, 0, 0, 0)], // NIGHTMARE
     [(7, 1, 5, 7), (0, 0, 0, 0)], // NOCK
     [(0, 0, 0, 0), (0, 0, 0, 0)], // NORMALITY
@@ -499,14 +499,14 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(207, 1, 1, 1), (0, 0, 0, 0)], // REBOUND
     [(0, 0, 0, 0), (0, 0, 0, 0)], // RECALL
     [(80, 1, 1, 1), (0, 0, 0, 0)], // REFINE_BLADE
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // REFLECT
+    [(208, 1, 1, 1), (0, 0, 0, 0)], // REFLECT
     [(0, 0, 0, 0), (0, 0, 0, 0)], // REFLEX
     [(0, 0, 0, 0), (0, 0, 0, 0)], // REFRACT
     [(0, 0, 0, 0), (0, 0, 0, 0)], // REGRET
     [(74, 1, 2, 3), (80, 1, 2, 3)], // RELAX
     [(0, 0, 0, 0), (0, 0, 0, 0)], // REND
     [(0, 0, 0, 0), (0, 0, 0, 0)], // REPEAT_SHOT
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // RESONANCE
+    [(258, 1, 1, 2), (258, 3, -1, -1)], // RESONANCE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // RESTLESSNESS
     [(0, 0, 0, 0), (0, 0, 0, 0)], // RHYTHM_STRIKE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // RICOCHET
@@ -561,7 +561,7 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(235, 1, 9, 13), (0, 0, 0, 0)], // SLEIGHT_OF_FLESH
     [(0, 0, 0, 0), (0, 0, 0, 0)], // SLICE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // SLIMED
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // SLOTH
+    [(237, 1, 3, 3), (0, 0, 0, 0)], // SLOTH
     [(241, 1, 5, 7), (0, 0, 0, 0)], // SMOKESTACK
     [(195, 2, 7, 10), (0, 0, 0, 0)], // SNAKEBITE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // SNAP
@@ -645,7 +645,7 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(0, 0, 0, 0), (0, 0, 0, 0)], // THE_MAGICIAN
     [(0, 0, 0, 0), (0, 0, 0, 0)], // THE_MOON
     [(0, 0, 0, 0), (0, 0, 0, 0)], // THE_SCYTHE
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // THE_SEALED_THRONE
+    [(277, 1, 1, 1), (0, 0, 0, 0)], // THE_SEALED_THRONE
     [(138, 2, 1, 1), (0, 0, 0, 0)], // THE_SHOT
     [(0, 0, 0, 0), (0, 0, 0, 0)], // THE_SMITH
     [(74, 1, 3, 4), (80, 1, 3, 4)], // THE_STAR
@@ -703,7 +703,7 @@ pub static CARD_POWERS: [[(u16, u8, i16, i16); 2]; crate::ids::card::COUNT] = [
     [(0, 0, 0, 0), (0, 0, 0, 0)], // WAH_SWEEP
     [(0, 0, 0, 0), (0, 0, 0, 0)], // WAH_SYMPHONY
     [(295, 2, 1, 2), (0, 0, 0, 0)], // WAH_TOUCH
-    [(0, 0, 0, 0), (0, 0, 0, 0)], // WASTE_AWAY
+    [(296, 1, 1, 1), (0, 0, 0, 0)], // WASTE_AWAY
     [(298, 1, 1, 1), (0, 0, 0, 0)], // WELL_LAID_PLANS
     [(0, 0, 0, 0), (0, 0, 0, 0)], // WHEEL_OF_FORTUNE
     [(0, 0, 0, 0), (0, 0, 0, 0)], // WHIRLWIND

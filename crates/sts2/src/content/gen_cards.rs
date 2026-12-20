@@ -709,7 +709,7 @@ pub static CARD_DEFS: [CardDef; 718] = [
     CardDef::new(ids::card::THE_LOVERS, 0, CardType::Skill, CardRarity::Token, TargetType::Self_).kw(kw::EXHAUST),
     CardDef::new(ids::card::THE_MAGICIAN, 0, CardType::Skill, CardRarity::Token, TargetType::Self_).kw(kw::EXHAUST).vars(&[var_p(VarKind::Repeat, 3, 1, 0)]),
     CardDef::new(ids::card::THE_MOON, 0, CardType::Skill, CardRarity::Token, TargetType::Self_).kw(kw::EXHAUST),
-    CardDef::new(ids::card::THE_SCYTHE, 2, CardType::Attack, CardRarity::Rare, TargetType::AnyEnemy).kw(kw::EXHAUST).vars(&[var_p(VarKind::Damage, 0, 0, 8), named_var(8, 5, 2)]),
+    CardDef::new(ids::card::THE_SCYTHE, 2, CardType::Attack, CardRarity::Rare, TargetType::AnyEnemy).kw(kw::EXHAUST).vars(&[var_p(VarKind::Damage, 13, 0, 8), named_var(8, 5, 2)]),
     CardDef::new(ids::card::THE_SEALED_THRONE, 1, CardType::Power, CardRarity::Ancient, TargetType::Self_).star_cost(3).up_cost(-1),
     CardDef::new(ids::card::THE_SHOT, 0, CardType::Attack, CardRarity::Token, TargetType::AnyEnemy).kw(kw::EXHAUST).tags(tag::SHOOT).vars(&[var_p(VarKind::Damage, 20, 5, 40)]),
     CardDef::new(ids::card::THE_SMITH, 1, CardType::Skill, CardRarity::Rare, TargetType::Self_).star_cost(4).vars(&[var_p(VarKind::Forge, 30, 10, 0)]),

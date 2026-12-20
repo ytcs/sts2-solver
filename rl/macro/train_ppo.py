@@ -115,17 +115,49 @@ def train(a) -> None:
     menv = sts2.BatchMacroEnv(N, seed=a.seed, single_boss=a.single_boss)
     seed_ctr = a.seed + 10_000
 
-    # Assign per-slot starting act when mixing Floor-1 + Act-2 + Act-3 backplay
+    # Assign per-slot starting act & balanced character (exact 1/6 per character across F1, A2, A3 — fixes 48% Ironclad / 5% Fool skew!)
     n_a2 = int(round(N * a.mix_frac_a2)) if mix_a2_snaps else 0
     n_a3 = int(round(N * a.mix_frac_a3)) if mix_a3_snaps else 0
     n_f1 = max(0, N - n_a2 - n_a3)
     mixed_mode = (n_a2 > 0 or n_a3 > 0)
     slot_start_act = np.zeros(N, dtype=np.int64)
+    slot_char = np.arange(N, dtype=np.int64) % len(CHARACTERS)
     if mixed_mode:
         slot_start_act[n_f1:n_f1 + n_a2] = 1
         slot_start_act[n_f1 + n_a2:] = 2
+        slot_char[:n_f1] = np.arange(n_f1, dtype=np.int64) % len(CHARACTERS)
+        slot_char[n_f1:n_f1 + n_a2] = np.arange(n_a2, dtype=np.int64) % len(CHARACTERS)
+        slot_char[n_f1 + n_a2:] = np.arange(N - n_f1 - n_a2, dtype=np.int64) % len(CHARACTERS)
     elif a.act is not None:
         slot_start_act[:] = int(a.act)
+
+    def _group_by_char(s_list: list[dict] | None) -> list[list[str]]:
+        if not s_list:
+            return []
+        by_c: list[list[str]] = [[] for _ in range(len(CHARACTERS))]
+        c_idx = {c: i for i, c in enumerate(CHARACTERS)}
+        all_j = []
+        for s in s_list:
+            js = json.dumps(s)
+            all_j.append(js)
+            ci = c_idx.get(str(s.get("character", "")).upper(), -1)
+            if 0 <= ci < len(CHARACTERS):
+                by_c[ci].append(js)
+        for ci in range(len(CHARACTERS)):
+            if not by_c[ci]:
+                by_c[ci] = all_j
+        return by_c
+
+    snaps_by_c = _group_by_char(snaps)
+    a2_by_c = _group_by_char(mix_a2_snaps)
+    a3_by_c = _group_by_char(mix_a3_snaps)
+
+    def _pick_snaps(idxs: list[int], by_c: list[list[str]]) -> list[str]:
+        out = []
+        for ei in idxs:
+            pool = by_c[int(slot_char[ei])]
+            out.append(pool[int(rng.integers(0, len(pool)))])
+        return out
 
     def _reset_envs(idxs: list[int]) -> None:
         nonlocal seed_ctr
@@ -138,28 +170,24 @@ def train(a) -> None:
             if f1_i:
                 seeds = [seed_ctr + i for i in range(len(f1_i))]
                 seed_ctr += len(f1_i)
-                menv.reset_indices(f1_i, seeds, [-1] * len(f1_i))
+                menv.reset_indices(f1_i, seeds, [int(slot_char[ei]) for ei in f1_i])
             if a2_i:
                 seeds = [seed_ctr + i for i in range(len(a2_i))]
                 seed_ctr += len(a2_i)
-                chosen = [json.dumps(mix_a2_snaps[int(i)]) for i in rng.integers(0, len(mix_a2_snaps), size=len(a2_i))]
-                menv.reset_from_snapshots(a2_i, chosen, seeds)
+                menv.reset_from_snapshots(a2_i, _pick_snaps(a2_i, a2_by_c), seeds)
             if a3_i:
                 seeds = [seed_ctr + i for i in range(len(a3_i))]
                 seed_ctr += len(a3_i)
-                chosen = [json.dumps(mix_a3_snaps[int(i)]) for i in rng.integers(0, len(mix_a3_snaps), size=len(a3_i))]
-                menv.reset_from_snapshots(a3_i, chosen, seeds)
+                menv.reset_from_snapshots(a3_i, _pick_snaps(a3_i, a3_by_c), seeds)
             return
         seeds = [seed_ctr + i for i in range(len(idxs))]
         seed_ctr += len(idxs)
-        if snaps:
-            chosen = [json.dumps(snaps[int(i)]) for i in rng.integers(0, len(snaps), size=len(idxs))]
-            menv.reset_from_snapshots(idxs, chosen, seeds)
+        if snaps_by_c:
+            menv.reset_from_snapshots(idxs, _pick_snaps(idxs, snaps_by_c), seeds)
         else:
-            menv.reset_indices(idxs, seeds, [-1] * len(idxs))
+            menv.reset_indices(idxs, seeds, [int(slot_char[ei]) for ei in idxs])
 
-    if snaps or mixed_mode:
-        _reset_envs(list(range(N)))
+    _reset_envs(list(range(N)))
 
     use_stream = bool(getattr(backend, "supports_streaming", False))
     in_flight: set[int] = set()
@@ -412,11 +440,11 @@ def train(a) -> None:
             ret_f = torch.from_numpy(ret_np).to(DEV)
             valid_f = torch.from_numpy(valid_np_all).to(DEV)
             if mixed_mode:
-                sact_f = torch.from_numpy(sact_np_all).to(DEV)
-                adv_norm = branchless_group_norm(adv_t, sact_f, valid_f, n_groups=3, min_count=32, std_floor=0.05)
+                grp_f = torch.from_numpy(cid_np_all * 3 + sact_np_all).to(DEV)
+                adv_norm = branchless_group_norm(adv_t, grp_f, valid_f, n_groups=len(CHARACTERS) * 3, min_count=24, std_floor=0.08)
             else:
                 cid_f = torch.from_numpy(cid_np_all).to(DEV)
-                adv_norm = branchless_group_norm(adv_t, cid_f, valid_f, n_groups=len(CHARACTERS), min_count=16, std_floor=0.05)
+                adv_norm = branchless_group_norm(adv_t, cid_f, valid_f, n_groups=len(CHARACTERS), min_count=16, std_floor=0.08)
 
         act_f = torch.from_numpy(act_np_all).to(DEV)
         old_lp_f = torch.from_numpy(lp_np_all).to(DEV)

@@ -47,10 +47,13 @@ def train(a) -> None:
 
     tr_i = np.flatnonzero(~is_val)
     va_i = np.flatnonzero(is_val)
-    # Inverse-sqrt screen balancing so rare SHOP/REST/ANCIENT screens aren't drowned by MAP/CARD_REWARD
+    # Balance BOTH screens (inverse-sqrt) AND characters (exact 1/6 inverse frequency) so Ironclad (40%) never drowns Fool (8%)/Necro (11%)
     cnt = np.bincount(scr_id[tr_i], minlength=int(scr_id.max()) + 1).astype(np.float32)
     sw = np.where(cnt > 0, (cnt.max() / np.maximum(cnt, 1.0)) ** 0.5, 1.0)
-    sample_w = sw[scr_id]
+    cid_all = obs["char_id"].astype(np.int64)
+    c_cnt = np.bincount(cid_all[tr_i], minlength=6).astype(np.float32)
+    cw = np.where(c_cnt > 0, c_cnt.mean() / np.maximum(c_cnt, 1.0), 1.0)
+    sample_w = sw[scr_id] * cw[cid_all]
     sample_w /= float(sample_w[tr_i].mean())
 
     if a.init:
