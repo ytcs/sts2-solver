@@ -549,14 +549,16 @@ class FastSearch:
                 vfn = self._val_graph(g_dim=g_dim, leaf_extra=leaf_extra, E_cap=Ev, L_cap=Lv)
                 vplan = vfn.rows_plan((vk_arr[::-1] & 2) != 0)
             # Zero-copy fast path when single-bucket & non-split (skips 29 MB GPU obs alloc + D2D copy!)
+            p_rk = calls[0][2][0] if (n_pol > 0 and len(calls) == 1 and len(calls[0][2]) == 1) else False
             pol_fast = (
                 n_pol > 0 and len(calls) == 1 and calls[0][1].all()
                 and len(calls[0][2]) == 1 and calls[0][0].g_dim == 0
-                and (calls[0][2][0] == "zero" or calls[0][2][0] is None)
+                and ((isinstance(p_rk, str) and p_rk == "zero") or p_rk is None)
             )
+            v_rk = vplan[0] if (n_val > 0 and len(vplan) == 1) else False
             val_fast = (
                 n_val > 0 and len(vplan) == 1 and vfn.g_dim == 0
-                and (vplan[0] == "zero" or vplan[0] is None)
+                and ((isinstance(v_rk, str) and v_rk == "zero") or v_rk is None)
             )
             if (n_pol == 0 or pol_fast) and (n_val == 0 or val_fast):
                 ok = True
