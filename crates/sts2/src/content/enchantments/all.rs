@@ -125,7 +125,7 @@ listener!(Momentum {
 
 listener!(Nimble {
     fn can_enchant(&self, cx: &Combat, _me: Me, card: CardIdx) -> bool {
-        cx.base_can_enchant(card, true) && cx.card_def(card).vars.iter().any(|v| v.kind == crate::defs::VarKind::Block)
+        cx.base_can_enchant(card, true) && cx.card_gains_block(card)
     }
     fn enchant_block_additive(&self, _cx: &Combat, me: Me, _original: Dec) -> Dec {
         Dec::int(me.amount as i64)

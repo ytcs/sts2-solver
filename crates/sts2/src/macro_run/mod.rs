@@ -7,7 +7,7 @@ pub mod relics;
 use rayon::prelude::*;
 use serde_json::Value;
 
-use crate::env::{EpisodeDetails, OUTCOME_WIN};
+use crate::env::EpisodeDetails;
 use crate::scenario::{Scenario, ScenarioExtras};
 
 pub use data::*;
@@ -54,26 +54,17 @@ impl BatchMacroEnv {
         }
     }
 
-    /// Step selected decision-stage envs in parallel on Rayon; auto-resolves Fur Coat free wins.
+    /// Step selected decision-stage envs in parallel on Rayon.
     pub fn step_indices(&mut self, idxs: &[usize], actions: &[i32]) {
         // Group disjoint indices or step directly if full/ordered
         if idxs.len() == self.envs.len() && idxs.iter().enumerate().all(|(k, &v)| k == v) {
             self.envs.par_iter_mut().zip(actions.par_iter()).for_each(|(e, &a)| {
                 e.step(a.max(0) as usize);
-                while e.stage == Stage::Combat && !e.done && e.pending_combat.as_ref().is_some_and(|p| p.fur_coat) {
-                    let det = EpisodeDetails { pots_end: pots_to_i32(&e.potions), ..Default::default() };
-                    e.apply_combat_result(OUTCOME_WIN, e.hp, &det);
-                }
             });
         } else {
             for (&i, &a) in idxs.iter().zip(actions.iter()) {
                 if i < self.envs.len() {
-                    let e = &mut self.envs[i];
-                    e.step(a.max(0) as usize);
-                    while e.stage == Stage::Combat && !e.done && e.pending_combat.as_ref().is_some_and(|p| p.fur_coat) {
-                        let det = EpisodeDetails { pots_end: pots_to_i32(&e.potions), ..Default::default() };
-                        e.apply_combat_result(OUTCOME_WIN, e.hp, &det);
-                    }
+                    self.envs[i].step(a.max(0) as usize);
                 }
             }
         }
@@ -151,12 +142,4 @@ impl BatchMacroEnv {
             }
         }
     }
-}
-
-fn pots_to_i32(pots: &[u16]) -> [i32; crate::state::MAX_POTIONS] {
-    let mut out = [-1i32; crate::state::MAX_POTIONS];
-    for (k, &p) in pots.iter().take(crate::state::MAX_POTIONS).enumerate() {
-        out[k] = p as i32;
-    }
-    out
 }

@@ -191,14 +191,14 @@ fn char_pool_idx(name: &str) -> Option<usize> {
     }
 }
 
-/// Exact `CanEnchant` check matching decompiled `EnchantmentModel.CanEnchant(CardModel)`.
+/// Exact `CanEnchant` check matching decompiled `EnchantmentModel.CanEnchant(CardModel)` & subclasses.
 /// `ench_id` is 1-based (`ids::enchantment::* as u8 + 1`, `0` = none).
 pub fn can_enchant_card(cid: u16, cur_enchant: u8, ench_id: u8) -> bool {
     if cur_enchant != 0 || ench_id == 0 {
         return false;
     }
     let d = content::card_def(cid);
-    if d.keywords & kw::ETERNAL != 0 {
+    if d.keywords & kw::UNPLAYABLE != 0 {
         return false;
     }
     if matches!(d.ctype, CardType::Curse | CardType::Status | CardType::Quest) {
@@ -208,10 +208,17 @@ pub fn can_enchant_card(cid: u16, cur_enchant: u8, ench_id: u8) -> bool {
     match (ench_id - 1) as u16 {
         en::GOOPY => d.tags & tag::DEFEND != 0,
         en::NIMBLE => d.gains_block,
-        en::SHARP | en::MOMENTUM | en::INSTINCT | en::VIGOROUS => d.ctype == CardType::Attack,
+        en::SHARP | en::MOMENTUM | en::INSTINCT | en::VIGOROUS | en::CORRUPTED => d.ctype == CardType::Attack,
         en::IMBUED => d.ctype == CardType::Skill,
-        en::ADROIT => d.gains_block || d.ctype == CardType::Skill,
-        en::SWIFT | en::SLITHER | en::SOWN | en::CORRUPTED | en::TEZCATARAS_EMBER => true,
+        en::ROYALLY_APPROVED => matches!(d.ctype, CardType::Attack | CardType::Skill),
+        en::ADROIT => true,
+        en::SLITHER => !d.x_cost,
+        en::SOULS_POWER => d.keywords & kw::EXHAUST != 0,
+        en::SPIRAL => {
+            let nm = ids::card::NAMES.get(cid as usize).copied().unwrap_or("");
+            nm.starts_with("STRIKE_") || nm.starts_with("DEFEND_")
+        }
+        en::SWIFT | en::SOWN | en::TEZCATARAS_EMBER | en::GLAM | en::CLONE => true,
         _ => true,
     }
 }
@@ -263,22 +270,22 @@ fn build_data() -> MacroData {
         StarterSpec {
             deck: mk_deck("STRIKE_DEFECT", 4, "DEFEND_DEFECT", 4, &["ZAP", "DUALCAST"]),
             relic: r_id("CRACKED_CORE"), max_hp: 75, max_energy: 3, orb_slots: 3,
-            archaic_from: c_id("ZAP"), archaic_to: c_id("DUALCAST"),
+            archaic_from: c_id("DUALCAST"), archaic_to: c_id("QUADCAST"),
         },
         StarterSpec {
             deck: mk_deck("STRIKE_REGENT", 4, "DEFEND_REGENT", 4, &["FALLING_STAR", "VENERATE"]),
             relic: r_id("DIVINE_RIGHT"), max_hp: 75, max_energy: 3, orb_slots: 0,
-            archaic_from: c_id("FALLING_STAR"), archaic_to: c_id("VENERATE"),
+            archaic_from: c_id("FALLING_STAR"), archaic_to: c_id("METEOR_SHOWER"),
         },
         StarterSpec {
             deck: mk_deck("STRIKE_NECROBINDER", 4, "DEFEND_NECROBINDER", 4, &["BODYGUARD", "UNLEASH"]),
             relic: r_id("BOUND_PHYLACTERY"), max_hp: 66, max_energy: 3, orb_slots: 0,
-            archaic_from: c_id("UNLEASH"), archaic_to: c_id("BODYGUARD"),
+            archaic_from: c_id("UNLEASH"), archaic_to: c_id("PROTECTOR"),
         },
         StarterSpec {
             deck: mk_deck("STRIKE_FOOL", 5, "DEFEND_FOOL", 4, &["FOOLISH_SHOT"]),
             relic: r_id("SONG_BOW"), max_hp: 77, max_energy: 3, orb_slots: 0,
-            archaic_from: c_id("FOOLISH_SHOT"), archaic_to: c_id("FOOLISH_SHOT"),
+            archaic_from: c_id("FOOLISH_SHOT"), archaic_to: c_id("DIVINE_SHOT"),
         },
     ];
 
@@ -315,6 +322,15 @@ fn build_data() -> MacroData {
     let mut colorless_cards: [Vec<u16>; 3] = Default::default();
     let mut curse_cards: Vec<u16> = Vec::new();
 
+    let archaic_targets = [
+        ids::card::BREAK, ids::card::SUPPRESS, ids::card::QUADCAST,
+        ids::card::METEOR_SHOWER, ids::card::PROTECTOR, ids::card::DIVINE_SHOT,
+    ];
+    let generatable_curses = [
+        ids::card::CLUMSY, ids::card::DECAY, ids::card::DOUBT, ids::card::INJURY,
+        ids::card::NORMALITY, ids::card::POOR_SLEEP, ids::card::REGRET,
+        ids::card::SHAME, ids::card::WRITHE,
+    ];
     if let Some(cmap) = cat["cards"].as_object() {
         for (pool_name, arr) in cmap {
             let Some(rows) = arr.as_array() else { continue };
@@ -339,7 +355,7 @@ fn build_data() -> MacroData {
                         "Common" => char_cards[ci][0].push(cid),
                         "Uncommon" => char_cards[ci][1].push(cid),
                         "Rare" => char_cards[ci][2].push(cid),
-                        "Ancient" => ancient_cards[ci].push(cid),
+                        "Ancient" if !archaic_targets.contains(&cid) => ancient_cards[ci].push(cid),
                         _ => {}
                     }
                 } else if pool_name.eq_ignore_ascii_case("Colorless") {
@@ -349,7 +365,7 @@ fn build_data() -> MacroData {
                         "Rare" => colorless_cards[2].push(cid),
                         _ => {}
                     }
-                } else if pool_name.eq_ignore_ascii_case("Curse") && cid != ids::card::ASCENDERS_BANE {
+                } else if pool_name.eq_ignore_ascii_case("Curse") && generatable_curses.contains(&cid) {
                     curse_cards.push(cid);
                 }
             }
@@ -378,6 +394,18 @@ fn build_data() -> MacroData {
                     }
                 }
             }
+        }
+    }
+
+    // SharedRelicPool.cs includes LASTING_CANDY (Uncommon), RAZOR_TOOTH (Rare), SPARKLING_ROUGE (Uncommon)
+    for (rid, rar) in [
+        (ids::relic::LASTING_CANDY, RAR_UNCOMMON),
+        (ids::relic::RAZOR_TOOTH, RAR_RARE),
+        (ids::relic::SPARKLING_ROUGE, RAR_UNCOMMON),
+    ] {
+        relic_rarity[rid as usize] = rar;
+        if !shared_relics[rar as usize].contains(&rid) {
+            shared_relics[rar as usize].push(rid);
         }
     }
 
@@ -452,10 +480,14 @@ fn build_data() -> MacroData {
     let mut enc_tags = vec![0u16; ids::encounter::NAMES.len()];
     let tag_groups: &[&[u16]] = &[
         &[e::NIBBITS_WEAK, e::NIBBITS_NORMAL],
-        &[e::SLIMES_WEAK, e::SLIMES_NORMAL],
+        &[e::SLIMES_WEAK, e::SLIMES_NORMAL, e::FLYCONID_NORMAL, e::SLITHERING_STRANGLER_NORMAL],
+        &[e::FLYCONID_NORMAL, e::SNAPPING_JAXFRUIT_NORMAL],
+        &[e::SLITHERING_STRANGLER_NORMAL, e::SNAPPING_JAXFRUIT_NORMAL],
+        &[e::SHRINKER_BEETLE_WEAK, e::OVERGROWTH_CRAWLERS],
+        &[e::FUZZY_WURM_CRAWLER_WEAK, e::OVERGROWTH_CRAWLERS],
         &[e::CORPSE_SLUGS_WEAK, e::CORPSE_SLUGS_NORMAL],
         &[e::SEAPUNK_WEAK, e::SEAPUNK_NORMAL],
-        &[e::BOWLBUGS_WEAK, e::BOWLBUGS_NORMAL],
+        &[e::BOWLBUGS_WEAK, e::BOWLBUGS_NORMAL, e::SLUMBERING_BEETLE_NORMAL],
         &[e::EXOSKELETONS_WEAK, e::EXOSKELETONS_NORMAL],
         &[e::SCROLLS_OF_BITING_WEAK, e::SCROLLS_OF_BITING_NORMAL],
     ];

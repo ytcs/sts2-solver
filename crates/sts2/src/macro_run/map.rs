@@ -135,20 +135,22 @@ impl ActMap {
             }
         }
 
-        // Assign remaining rooms matching STS2 ratios (E ~12%, R ~12%, S ~6%, ? ~22%, M rest)
+        // Exact STS2 A10 room counts (`MapPointTypeCounts.cs` + A1 `SwarmingElites`: round(5*1.6)=8 elites!)
         let nf = free_nodes.len();
+        let n_re = (if n_rooms <= 13 { 5 + next_usize(rng, 2) } else { 6 + next_usize(rng, 2) }).min(nf);
+        let n_sh = 3usize.min(nf);
+        let n_el = 8usize.min(nf);
+        let n_un = (if n_rooms >= 15 { 10 + next_usize(rng, 5) } else { 9 + next_usize(rng, 5) }).min(nf);
+        // Priority placement order matching StandardActMap.cs: Rest -> Shop -> Elite -> Unknown
         let mut bag: Vec<u8> = Vec::with_capacity(nf);
-        let n_el = ((nf as f32 * 0.13).round() as usize).max(4);
-        let n_re = ((nf as f32 * 0.12).round() as usize).max(3);
-        let n_sh = ((nf as f32 * 0.065).round() as usize).max(2);
-        let n_un = ((nf as f32 * 0.24).round() as usize).max(6);
-        for _ in 0..n_el.min(nf) { bag.push(ROOM_E); }
-        for _ in 0..n_re.min(nf.saturating_sub(bag.len())) { bag.push(ROOM_R); }
+        for _ in 0..n_re { bag.push(ROOM_R); }
         for _ in 0..n_sh.min(nf.saturating_sub(bag.len())) { bag.push(ROOM_S); }
+        for _ in 0..n_el.min(nf.saturating_sub(bag.len())) { bag.push(ROOM_E); }
         for _ in 0..n_un.min(nf.saturating_sub(bag.len())) { bag.push(ROOM_Q); }
         while bag.len() < nf { bag.push(ROOM_M); }
 
-        // Shuffle free_nodes and place with STS2 placement constraints (E >= row 6, R >= row 5 & != n_rooms-1, no adjacent E/R/S)
+        // Shuffle free_nodes and place with STS2 constraints:
+        // E >= row 6, R >= row 5 & r < n_rooms - 2 (no rests on last 2 rows before final Rest!), no adjacent E/R/S, sibling uniqueness
         for i in (1..free_nodes.len()).rev() {
             let j = next_usize(rng, i + 1);
             free_nodes.swap(i, j);
@@ -161,22 +163,33 @@ impl ActMap {
                 continue;
             }
             let mut placed = false;
+            // Pass 1: enforce all constraints incl. sibling uniqueness
             for &(r, c) in &free_nodes {
-                if rtype[r][c] != ROOM_M {
-                    continue;
-                }
+                if rtype[r][c] != ROOM_M { continue; }
                 if rt == ROOM_E && r < 6 { continue; }
-                if rt == ROOM_R && (r < 5 || r == n_rooms - 1) { continue; }
-                if matches!(rt, ROOM_E | ROOM_R | ROOM_S) && has_adj_same(r, c, rt, &rtype, &edges, rows) {
-                    continue;
-                }
+                if rt == ROOM_R && (r < 5 || r + 2 >= n_rooms) { continue; }
+                if matches!(rt, ROOM_E | ROOM_R | ROOM_S) && has_adj_same(r, c, rt, &rtype, &edges, rows) { continue; }
+                if has_sibling_same(r, c, rt, &rtype, &edges) { continue; }
                 rtype[r][c] = rt;
                 placed = true;
                 break;
             }
+            // Pass 2: relax sibling uniqueness, keep adjacency & row bounds
             if !placed {
                 for &(r, c) in &free_nodes {
-                    if rtype[r][c] == ROOM_M && (rt != ROOM_E || r >= 6) && (rt != ROOM_R || r >= 5) {
+                    if rtype[r][c] != ROOM_M { continue; }
+                    if rt == ROOM_E && r < 6 { continue; }
+                    if rt == ROOM_R && (r < 5 || r + 2 >= n_rooms) { continue; }
+                    if matches!(rt, ROOM_E | ROOM_R | ROOM_S) && has_adj_same(r, c, rt, &rtype, &edges, rows) { continue; }
+                    rtype[r][c] = rt;
+                    placed = true;
+                    break;
+                }
+            }
+            // Pass 3: relax adjacency if needed, keep row bounds
+            if !placed {
+                for &(r, c) in &free_nodes {
+                    if rtype[r][c] == ROOM_M && (rt != ROOM_E || r >= 6) && (rt != ROOM_R || (r >= 5 && r + 1 < n_rooms)) {
                         rtype[r][c] = rt;
                         break;
                     }
@@ -184,6 +197,43 @@ impl ActMap {
             }
         }
 
+        let mut map = ActMap { rows, rtype, edges, sub: [[[0; 7]; MAP_COLS]; MAX_MAP_ROWS] };
+        map.compute_subtrees();
+        map
+    }
+
+    /// Exact `GoldenPathActMap.cs` (for `GoldenCompass`): 16-room single-lane path (4 Rest, 2 Treasure, 2 Elite, 1 Shop, 4 Unknown, 3 Monster).
+    pub fn generate_golden_path(act_idx: usize, rng: &mut u64) -> ActMap {
+        let n_rooms = ACT_ROOMS[act_idx.min(3)];
+        let rows = n_rooms + 1;
+        let mut rtype = [[255u8; MAP_COLS]; MAX_MAP_ROWS];
+        let mut edges = [[0u8; MAP_COLS]; MAX_MAP_ROWS];
+        rtype[0][3] = ROOM_A;
+        let treasure_row = match n_rooms { 15 => 9, 14 => 8, _ => 7 };
+        for r in 1..rows {
+            if r + 1 < rows {
+                edges[r][3] = 2; // straight center column
+            }
+            rtype[r][3] = if r == 1 {
+                ROOM_M
+            } else if r == treasure_row {
+                ROOM_T
+            } else if r == n_rooms {
+                ROOM_R
+            } else {
+                ROOM_M
+            };
+        }
+        // Assign remaining center-lane rooms: 1 extra Treasure, 2 Elite, 3 Rest (4 total), 1 Shop, 4 Unknown, rest Monster
+        let mut free_r: Vec<usize> = (2..n_rooms).filter(|&r| r != treasure_row).collect();
+        for i in (1..free_r.len()).rev() {
+            let j = next_usize(rng, i + 1);
+            free_r.swap(i, j);
+        }
+        let picks = [ROOM_T, ROOM_S, ROOM_E, ROOM_E, ROOM_R, ROOM_R, ROOM_R, ROOM_Q, ROOM_Q, ROOM_Q, ROOM_Q];
+        for (&r, &rt) in free_r.iter().zip(picks.iter()) {
+            rtype[r][3] = rt;
+        }
         let mut map = ActMap { rows, rtype, edges, sub: [[[0; 7]; MAP_COLS]; MAX_MAP_ROWS] };
         map.compute_subtrees();
         map
@@ -298,6 +348,32 @@ impl ActMap {
         }
         self.sub[0][3] = s0;
     }
+}
+
+fn has_sibling_same(r: usize, c: usize, rt: u8, rtype: &[[u8; MAP_COLS]; MAX_MAP_ROWS], edges: &[[u8; MAP_COLS]; MAX_MAP_ROWS]) -> bool {
+    if r <= 1 {
+        return false;
+    }
+    for dc_p in [-1isize, 0, 1] {
+        let pc = c as isize + dc_p;
+        if !(0..MAP_COLS as isize).contains(&pc) {
+            continue;
+        }
+        let bit_to_me = match -dc_p { -1 => 1u8, 0 => 2, _ => 4 };
+        let em = edges[r - 1][pc as usize];
+        if em & bit_to_me == 0 {
+            continue;
+        }
+        for (bit, dc_c) in [(1u8, -1isize), (2, 0), (4, 1)] {
+            if em & bit != 0 {
+                let sib = (pc + dc_c) as usize;
+                if sib != c && sib < MAP_COLS && rtype[r][sib] == rt {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn has_adj_same(r: usize, c: usize, rt: u8, rtype: &[[u8; MAP_COLS]; MAX_MAP_ROWS], edges: &[[u8; MAP_COLS]; MAX_MAP_ROWS], rows: usize) -> bool {

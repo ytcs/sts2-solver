@@ -371,6 +371,28 @@ listener!(GoldenCompass {
 });
 
 listener!(FurCoat {
+    fn before_combat_start(&self, cx: &mut Combat, me: Me) {
+        if !cx.rel(me).flag(0) {
+            return;
+        }
+        for e in cx.enemies.clone().iter().copied() {
+            let cr = cx.cr_mut(e);
+            if cr.hp > 1 {
+                cr.hp = 1;
+            }
+        }
+    }
+    fn after_creature_added_to_combat(&self, cx: &mut Combat, me: Me, c: Cid) {
+        if !cx.rel(me).flag(0) {
+            return;
+        }
+        if cx.cr(c).side == Side::Enemy {
+            let cr = cx.cr_mut(c);
+            if cr.hp > 1 {
+                cr.hp = 1;
+            }
+        }
+    }
     fn meta_props(&self) -> &'static [PropDef] {
         relic_props![
             PropDef::int("FurCoatActIndex", Slot::Counter),
