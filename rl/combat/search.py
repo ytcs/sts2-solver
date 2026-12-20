@@ -923,8 +923,8 @@ class FastSearch:
                 G["need_kick"] = True
         return total
 
-    def stream_step_until_done(self) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray]:
-        """Advance persistent streaming groups until >=1 combat finishes (or all finish), keeping GPU overlapped."""
+    def stream_step_until_done(self, min_done: int = 1) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray]:
+        """Advance persistent streaming groups until >=min_done combats finish (or queue empties), keeping GPU overlapped."""
         assert self._stream_groups is not None
         done_eis: list[int] = []
         done_ocs: list[np.ndarray] = []
@@ -932,6 +932,7 @@ class FastSearch:
         done_det: list[np.ndarray] = []
         track = bool(self._stream_is_eg)
         le = bool(self._stream_leaf_extra)
+        target = max(1, int(min_done))
 
         def _collect(G) -> None:
             eis, ocs, hps, det = G["eng"].drain_done()
@@ -956,7 +957,7 @@ class FastSearch:
                         _eval_g(G)
                         G["in_gpu"] = True
 
-        while not done_eis:
+        while len(done_eis) < target:
             any_work = False
             for G in self._stream_groups:
                 if G["in_gpu"]:
@@ -977,7 +978,7 @@ class FastSearch:
                     if G["n_pol"] > 0 or G["n_val"] > 0:
                         _eval_g(G)
                         G["in_gpu"] = True
-            if not any_work:
+            if not any_work or self.stream_active() == 0:
                 break
 
         if not done_eis:

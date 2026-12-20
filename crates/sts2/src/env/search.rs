@@ -2655,10 +2655,11 @@ impl SearchEngine {
         let n_busy = self.blocks.iter().filter(|b| b.st != RootSt::Idle).count();
         let n_idle = self.blocks.len() - n_busy;
         let max_active = n_busy + n_idle.min(remaining_jobs);
-        let exact_budget = if max_active == 0 {
+        // Only expand exact_budget on true straggler tails (max_active <= 2) so one Exact block never stalls the Rayon barrier!
+        let exact_budget = if max_active == 0 || max_active > 2 {
             slots(&self.cfg)
         } else {
-            (cap / max_active).saturating_sub(1).max(slots(&self.cfg)).min(1024)
+            (cap / max_active).saturating_sub(1).max(slots(&self.cfg)).min(256)
         };
         let sh = Shared { cfg: self.cfg, exact_budget, scen: &self.scen, worth: &self.worth, starts: &self.starts, jobs: &self.jobs, next_job: AtomicUsize::new(self.next_job), results: SendPtr(self.results.as_mut_ptr()), logs: SendPtr(self.logs.as_mut_ptr()), record: self.record };
         let blocks = &mut self.blocks;

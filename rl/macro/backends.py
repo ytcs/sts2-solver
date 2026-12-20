@@ -123,9 +123,9 @@ class RealCombatBackend:
         self.n_search += n
         return n
 
-    def stream_step_until_done(self) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray]:
+    def stream_step_until_done(self, min_done: int = 1) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray]:
         assert self.fs is not None
-        return self.fs.stream_step_until_done()
+        return self.fs.stream_step_until_done(min_done=min_done)
 
     def _get_runner(self, E_b: int, L_b: int, dec_mode: int) -> BucketedGraphRunner:
         key = (E_b, L_b, dec_mode)

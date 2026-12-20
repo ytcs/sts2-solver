@@ -226,7 +226,7 @@ def train(a) -> None:
                         in_flight.update(new_com)
                     if not in_flight:
                         break
-                    done_eis, ocs, hps, det = backend.stream_step_until_done()
+                    done_eis, ocs, hps, det = backend.stream_step_until_done(min_done=max(1, min(16, len(in_flight) // 4)))
                     if done_eis:
                         menv.apply_combat_rows(done_eis, ocs, hps, det)
                         in_flight.difference_update(done_eis)
