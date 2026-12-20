@@ -647,6 +647,10 @@ impl MacroRunEnv {
     }
 
     fn add_card_to_deck(&mut self, mut card: MacroCard) {
+        self.add_card_inner(card, false);
+    }
+
+    fn add_card_inner(&mut self, mut card: MacroCard, cloned: bool) {
         let def = content::card_def(card.cid);
         // Egg relics auto-upgrade on pickup
         if card.upgrade < def.max_upgrade {
@@ -669,7 +673,24 @@ impl MacroRunEnv {
         if card.cid == cid::MAD_SCIENCE && card.props == [0, 0] {
             card.props = [1, 1];
         }
+        let is_curse = data().card_is_curse[card.cid as usize];
         self.deck.push(card);
+        if self.has_relic(rel::LUCKY_FYSH) {
+            self.add_gold_macro(15);
+        }
+        if self.has_relic(rel::BOOK_OF_FIVE_RINGS) {
+            let cnt = *self.relic_props.get(&rel::BOOK_OF_FIVE_RINGS).unwrap_or(&0) + 1;
+            self.relic_props.insert(rel::BOOK_OF_FIVE_RINGS, cnt);
+            if cnt % 5 == 0 {
+                self.heal(20);
+            }
+        }
+        if self.has_relic(rel::DARKSTONE_PERIAPT) && is_curse {
+            self.gain_max_hp(6);
+        }
+        if self.has_relic(rel::BING_BONG) && !cloned {
+            self.add_card_inner(card, true);
+        }
     }
 
     fn draw_card(&mut self, source: u8, forced_rarity: Option<u8>, foreign_char: Option<u8>, colorless: bool, cost0: bool) -> (u16, u8) {
@@ -768,8 +789,22 @@ impl MacroRunEnv {
         self.stage = Stage::Decision;
         self.options.clear();
         self.options.push(MacroOption::skip());
+        let mut force_upg = force_upg;
+        if self.has_relic(rel::SILVER_CRUCIBLE) {
+            let used = *self.relic_props.get(&rel::SILVER_CRUCIBLE).unwrap_or(&0);
+            if used < 3 {
+                self.relic_props.insert(rel::SILVER_CRUCIBLE, used + 1);
+                force_upg = true;
+            }
+        }
+        let glam_all = self.has_relic(rel::GLITTER)
+            || (self.has_relic(rel::SILKEN_TRESS) && *self.relic_props.get(&rel::SILKEN_TRESS).unwrap_or(&1) == 0);
+        if self.has_relic(rel::SILKEN_TRESS) && *self.relic_props.get(&rel::SILKEN_TRESS).unwrap_or(&1) == 0 {
+            self.relic_props.insert(rel::SILKEN_TRESS, 1);
+        }
+        let swift_idx = if self.has_relic(rel::WING_CHARM) { next_usize(&mut self.rng, n_opts) } else { usize::MAX };
         let mut seen = Vec::with_capacity(n_opts);
-        for _ in 0..n_opts {
+        for oi in 0..n_opts {
             let mut pick = self.draw_card(source, forced_rarity, foreign_char, colorless, cost0);
             for _ in 0..8 {
                 if !seen.contains(&pick.0) {
@@ -779,7 +814,11 @@ impl MacroRunEnv {
             }
             seen.push(pick.0);
             let upg = if force_upg { 1 } else { pick.1 };
-            let (en, en_amt) = if self.has_relic(rel::FRESNEL_LENS) && can_enchant_card(pick.0, 0, e1(ench::NIMBLE)) {
+            let (en, en_amt) = if glam_all && can_enchant_card(pick.0, 0, e1(ench::GLAM)) {
+                (e1(ench::GLAM), 1)
+            } else if oi == swift_idx && can_enchant_card(pick.0, 0, e1(ench::SWIFT)) {
+                (e1(ench::SWIFT), 1)
+            } else if self.has_relic(rel::FRESNEL_LENS) && can_enchant_card(pick.0, 0, e1(ench::NIMBLE)) {
                 (e1(ench::NIMBLE), 2)
             } else {
                 (0, 0)
@@ -853,41 +892,97 @@ impl MacroRunEnv {
         self.relics.push(rid);
         self.bag.mark_seen(rid);
         match rid {
+            // ---- Potion slots & instant potions ----
             rel::POTION_BELT => self.max_potion_slots = (self.max_potion_slots + 2).min(MAX_POTIONS),
             rel::ALCHEMICAL_COFFER => {
-                self.max_potion_slots = (self.max_potion_slots + 2).min(MAX_POTIONS);
-                for _ in 0..2 {
+                self.max_potion_slots = (self.max_potion_slots + 4).min(MAX_POTIONS);
+                for _ in 0..4 {
                     let p = self.draw_potion();
-                    if self.potions.len() < self.max_potion_slots && !self.has_relic(rel::SOZU) {
-                        self.potions.push(p);
-                    }
+                    self.queue.push(QueueItem::PotionReward { pid: Some(p) });
                 }
             }
+            rel::PHIAL_HOLSTER => {
+                self.max_potion_slots = (self.max_potion_slots + 1).min(MAX_POTIONS);
+                for _ in 0..2 {
+                    let p = self.draw_potion();
+                    self.queue.push(QueueItem::PotionReward { pid: Some(p) });
+                }
+            }
+            rel::CAULDRON => {
+                for _ in 0..5 {
+                    let p = self.draw_potion();
+                    self.queue.push(QueueItem::PotionReward { pid: Some(p) });
+                }
+            }
+            // ---- Max HP / Heal ----
             rel::PEAR => self.gain_max_hp(10),
             rel::STRAWBERRY => self.gain_max_hp(7),
             rel::MANGO => self.gain_max_hp(14),
+            rel::BIG_MUSHROOM => self.gain_max_hp(20),
+            rel::LOOMING_FRUIT => self.gain_max_hp(31),
             rel::NUTRITIOUS_OYSTER => self.gain_max_hp(11),
             rel::LEES_WAFFLE => { self.gain_max_hp(7); self.hp = self.max_hp; }
+            rel::FRAGRANT_MUSHROOM => {
+                self.take_damage(15);
+                if !self.done {
+                    self.upgrade_random_cards(2);
+                }
+            }
+            // ---- Gold ----
             rel::OLD_COIN => self.add_gold_macro(300),
             rel::GOLDEN_PEARL => self.add_gold_macro(150),
             rel::CURSED_PEARL => { self.add_gold_macro(333); self.add_card_to_deck(MacroCard::new(cid::GREED)); }
-            rel::WINGED_BOOTS => self.winged_charges = 3,
-            rel::FUR_COAT => self.fur_coat_charges = 7,
-            rel::WUPPY => { self.wuppy_hp = 20; self.wuppy_max_hp = 20; }
-            rel::LIZARD_TAIL => { self.relic_props.insert(rel::LIZARD_TAIL, 0); }
-            rel::GIRYA => { self.relic_props.insert(rel::GIRYA, 0); }
-            rel::BYRDPIP => { self.relic_props.insert(rel::BYRDPIP, 0); }
-            rel::SMALL_CAPSULE | rel::LARGE_CAPSULE => {
-                let n = if rid == rel::LARGE_CAPSULE { 2 } else { 1 };
-                for _ in 0..n {
-                    let r2 = self.bag.draw_weighted(&mut self.rng);
-                    self.queue.push(QueueItem::RelicReward { rid: Some(r2) });
+            rel::SIGNET_RING => self.add_gold_macro(888),
+            rel::SILKEN_TRESS => { self.gold = 0; self.relic_props.insert(rel::SILKEN_TRESS, 0); }
+            // ---- Cards / Curses / Rewards ----
+            rel::BLOOD_SOAKED_ROSE => self.add_card_to_deck(MacroCard::new(cid::ENTHRALLED)),
+            rel::PUMPKIN_CANDLE => {
+                let cur = *self.relic_props.get(&rel::PUMPKIN_CANDLE).unwrap_or(&0);
+                self.relic_props.insert(rel::PUMPKIN_CANDLE, cur + 5);
+            }
+            rel::JEWELRY_BOX => self.add_card_to_deck(MacroCard::new(cid::APOTHEOSIS)),
+            rel::ARCANE_SCROLL => {
+                let (c, _) = self.draw_card(0, Some(2), None, false, false);
+                self.add_card_to_deck(MacroCard::new(c));
+            }
+            rel::HEFTY_TABLET => {
+                self.add_card_to_deck(MacroCard::new(cid::INJURY));
+                self.queue.push(QueueItem::CardReward { source: 2, count: 3, forced_rarity: Some(2), foreign_char: None, colorless: false, upgrade: false, cost0: false });
+            }
+            rel::DUSTY_TOME => {
+                let pool = &data().ancient_cards[self.char_idx];
+                if !pool.is_empty() {
+                    let c = pool[next_usize(&mut self.rng, pool.len())];
+                    let up = (content::card_def(c).max_upgrade > 0) as u8;
+                    self.add_card_to_deck(MacroCard { cid: c, upgrade: up, ..MacroCard::new(c) });
                 }
             }
-            rel::CALLING_BELL => {
-                for rar in [RAR_COMMON, RAR_UNCOMMON, RAR_RARE] {
-                    let r2 = self.bag.draw(rar);
-                    self.queue.push(QueueItem::RelicReward { rid: Some(r2) });
+            rel::DISTINGUISHED_CAPE => {
+                for _ in 0..2 { self.add_random_curse(); }
+                for _ in 0..3 { self.add_card_to_deck(MacroCard::new(cid::APPARITION)); }
+            }
+            rel::SERE_TALON => {
+                self.gain_max_hp(-9);
+                for _ in 0..3 { self.add_card_to_deck(MacroCard::new(cid::WISH)); }
+            }
+            rel::STORYBOOK => self.add_card_to_deck(MacroCard::new(cid::BRIGHTEST_FLAME)),
+            rel::TANXS_WHISTLE => self.add_card_to_deck(MacroCard::new(cid::WHISTLE)),
+            rel::NEOWS_TORMENT => self.add_card_to_deck(MacroCard::new(cid::NEOWS_FURY)),
+            rel::PAELS_HORN => {
+                self.add_card_to_deck(MacroCard::new(cid::RELAX));
+                self.add_card_to_deck(MacroCard::new(cid::RELAX));
+            }
+            rel::NEOWS_SACRIFICE => {
+                self.queue.push(QueueItem::PotionReward { pid: Some(pot::AMBERGRIS) });
+                self.add_card_to_deck(MacroCard::new(cid::GUILTY));
+            }
+            rel::LEAD_PAPERWEIGHT => {
+                self.queue.push(QueueItem::CardReward { source: 0, count: 3, forced_rarity: None, foreign_char: None, colorless: true, upgrade: false, cost0: false });
+            }
+            rel::SCROLL_BOXES => {
+                for rar in [0u8, 0, 1] {
+                    let (c, u) = self.draw_card(0, Some(rar), None, false, false);
+                    self.add_card_to_deck(MacroCard { cid: c, upgrade: u, ..MacroCard::new(c) });
                 }
             }
             rel::ORRERY => {
@@ -895,74 +990,50 @@ impl MacroRunEnv {
                     self.queue.push(QueueItem::CardReward { source: 0, count: 3, forced_rarity: None, foreign_char: None, colorless: false, upgrade: false, cost0: false });
                 }
             }
-            rel::ARCANE_SCROLL => {
-                let (c, u) = self.draw_card(0, Some(2), None, false, false);
-                self.add_card_to_deck(MacroCard { cid: c, upgrade: u, ..MacroCard::new(c) });
-            }
-            rel::SEA_GLASS => {
-                // Fidelity fix: 1 foreign card reward (not 3 separate picks)
-                let fc = (self.char_idx + 1 + next_usize(&mut self.rng, N_CHARS - 1)) % N_CHARS;
-                self.queue.push(QueueItem::CardReward { source: 0, count: 5, forced_rarity: None, foreign_char: Some(fc as u8), colorless: false, upgrade: false, cost0: false });
-            }
-            rel::GLASS_EYE | rel::KALEIDOSCOPE | rel::LOST_COFFER => {
-                self.queue.push(QueueItem::CardReward { source: 0, count: 3, forced_rarity: None, foreign_char: None, colorless: false, upgrade: false, cost0: false });
-            }
-            rel::ARCHAIC_TOOTH => {
-                let st = &data().starters[self.char_idx];
-                if let Some(card) = self.deck.iter_mut().find(|c| c.cid == st.archaic_from) {
-                    card.cid = st.archaic_to;
+            rel::GLASS_EYE => {
+                for rar in [0u8, 0, 1, 1, 2] {
+                    self.queue.push(QueueItem::CardReward { source: 0, count: 3, forced_rarity: Some(rar), foreign_char: None, colorless: false, upgrade: false, cost0: false });
                 }
             }
-            rel::PAELS_CLAW => {
-                // Fidelity fix: GOOPY 1 ONLY on Defend-tagged cards
-                for c in &mut self.deck {
-                    if can_enchant_card(c.cid, c.enchant, e1(ench::GOOPY)) {
-                        c.enchant = e1(ench::GOOPY);
-                        c.enchant_amt = 1;
+            rel::LOST_COFFER => {
+                self.queue.push(QueueItem::CardReward { source: 0, count: 3, forced_rarity: None, foreign_char: None, colorless: false, upgrade: false, cost0: false });
+                let p = self.draw_potion();
+                self.queue.push(QueueItem::PotionReward { pid: Some(p) });
+            }
+            rel::KALEIDOSCOPE => {
+                for _ in 0..2 {
+                    let fc = ((self.char_idx + 1 + next_usize(&mut self.rng, N_CHARS - 1)) % N_CHARS) as u8;
+                    self.queue.push(QueueItem::CardReward { source: 0, count: 3, forced_rarity: None, foreign_char: Some(fc), colorless: false, upgrade: false, cost0: false });
+                }
+            }
+            rel::SEA_GLASS => {
+                let fc = ((self.char_idx + 1 + next_usize(&mut self.rng, N_CHARS - 1)) % N_CHARS) as u8;
+                self.queue.push(QueueItem::CardReward { source: 0, count: 5, forced_rarity: None, foreign_char: Some(fc), colorless: false, upgrade: false, cost0: false });
+            }
+            // ---- Relics granting Relics & Starter Upgrades ----
+            rel::SMALL_CAPSULE | rel::LARGE_CAPSULE => {
+                let n = if rid == rel::LARGE_CAPSULE { 2 } else { 1 };
+                for _ in 0..n {
+                    let r2 = self.bag.draw_weighted(&mut self.rng);
+                    self.queue.push(QueueItem::RelicReward { rid: Some(r2) });
+                }
+                if rid == rel::LARGE_CAPSULE {
+                    let st = &data().starters[self.char_idx];
+                    if let Some(&s0) = st.deck.first() { self.add_card_to_deck(MacroCard::new(s0)); }
+                    if let Some(&d0) = st.deck.iter().find(|&&id| content::card_def(id).tags & tag::DEFEND != 0) {
+                        self.add_card_to_deck(MacroCard::new(d0));
                     }
                 }
             }
-            rel::PAELS_TOOTH => {
-                self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Remove, count: 5, cost: 0, ret: ReturnTarget::Queue });
-            }
-            rel::EMPTY_CAGE => {
-                self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Remove, count: 2, cost: 0, ret: ReturnTarget::Queue });
-            }
-            rel::PRECISE_SCISSORS => {
-                self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Remove, count: 1, cost: 0, ret: ReturnTarget::Queue });
-            }
-            rel::ASTROLABE => {
-                self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Transform, count: 3, cost: 0, ret: ReturnTarget::Queue });
-            }
-            rel::CLAWS => {
-                // Fidelity fix: up to 6 transforms to Maul
-                self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::TransformMaul, count: 6, cost: 0, ret: ReturnTarget::Queue });
-            }
-            rel::ELECTRIC_SHRYMP => {
-                self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Enchant(e1(ench::IMBUED), 1), count: 1, cost: 0, ret: ReturnTarget::Queue });
-            }
-            rel::TRI_BOOMERANG => {
-                self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Enchant(e1(ench::INSTINCT), 1), count: 3, cost: 0, ret: ReturnTarget::Queue });
-            }
-            rel::PAELS_GROWTH | rel::GNARLED_HAMMER | rel::KIFUDA | rel::PUNCH_DAGGER => {
-                let (e_id, e_amt) = match rid {
-                    rel::GNARLED_HAMMER => (e1(ench::SHARP), 3),
-                    rel::PUNCH_DAGGER => (e1(ench::MOMENTUM), 5),
-                    rel::KIFUDA => (e1(ench::ADROIT), 3),
-                    _ => (e1(ench::VIGOROUS), 5),
-                };
-                self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Enchant(e_id, e_amt), count: 1, cost: 0, ret: ReturnTarget::Queue });
-            }
-            rel::PANDORAS_BOX => {
-                let idxs: Vec<usize> = self.deck.iter().enumerate().filter(|(_, c)| data().card_is_basic[c.cid as usize]).map(|(i, _)| i).collect();
-                for i in idxs {
-                    let (nc, nu) = self.draw_card(0, None, None, false, false);
-                    self.deck[i] = MacroCard { cid: nc, upgrade: nu, ..MacroCard::new(nc) };
+            rel::CALLING_BELL => {
+                self.add_card_to_deck(MacroCard::new(cid::CURSE_OF_THE_BELL));
+                for rar in [RAR_COMMON, RAR_UNCOMMON, RAR_RARE] {
+                    let r2 = self.bag.draw(rar);
+                    self.queue.push(QueueItem::RelicReward { rid: Some(r2) });
                 }
             }
-            rel::WAR_PAINT => self.upgrade_random_of_type(CardType::Skill, 2),
-            rel::WHETSTONE => self.upgrade_random_of_type(CardType::Attack, 2),
             rel::NEOWS_BONES => {
+                self.add_random_curse();
                 for _ in 0..2 {
                     let r2 = super::relics::NEOW_POSITIVES[next_usize(&mut self.rng, super::relics::NEOW_POSITIVES.len())];
                     if !self.relics.contains(&r2) {
@@ -970,7 +1041,159 @@ impl MacroRunEnv {
                     }
                 }
             }
+            rel::TOY_BOX => {
+                self.relic_props.insert(rel::TOY_BOX, 0);
+                for _ in 0..4 {
+                    let r2 = self.bag.draw_weighted(&mut self.rng);
+                    self.queue.push(QueueItem::RelicReward { rid: Some(r2) });
+                }
+            }
+            rel::TOUCH_OF_OROBAS => {
+                for r in &mut self.relics {
+                    let up = match *r {
+                        rel::BURNING_BLOOD => Some(rel::BLACK_BLOOD),
+                        rel::RING_OF_THE_SNAKE => Some(rel::RING_OF_THE_DRAKE),
+                        rel::CRACKED_CORE => Some(rel::INFUSED_CORE),
+                        rel::DIVINE_RIGHT => Some(rel::DIVINE_DESTINY),
+                        rel::BOUND_PHYLACTERY => Some(rel::PHYLACTERY_UNBOUND),
+                        rel::SONG_BOW => Some(rel::STORYTELLER),
+                        _ => None,
+                    };
+                    if let Some(nr) = up {
+                        *r = nr;
+                        break;
+                    }
+                }
+            }
+            rel::ARCHAIC_TOOTH => {
+                let st = &data().starters[self.char_idx];
+                if let Some(card) = self.deck.iter_mut().find(|c| c.cid == st.archaic_from) {
+                    card.cid = st.archaic_to;
+                }
+            }
+            // ---- Upgrades / Removals / Transforms / Duplicates ----
+            rel::WAR_PAINT => self.upgrade_random_of_type(CardType::Skill, 2),
+            rel::WHETSTONE => self.upgrade_random_of_type(CardType::Attack, 2),
+            rel::SAND_CASTLE => self.upgrade_random_cards(6),
+            rel::NEOWS_TALISMAN => {
+                if let Some(c) = self.deck.iter_mut().find(|c| content::card_def(c.cid).tags & tag::STRIKE != 0 && c.upgrade < content::card_def(c.cid).max_upgrade) {
+                    c.upgrade += 1;
+                }
+                if let Some(c) = self.deck.iter_mut().find(|c| content::card_def(c.cid).tags & tag::DEFEND != 0 && c.upgrade < content::card_def(c.cid).max_upgrade) {
+                    c.upgrade += 1;
+                }
+            }
+            rel::POMANDER => self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Upgrade, count: 1, cost: 0, ret: ReturnTarget::Queue }),
+            rel::YUMMY_COOKIE => self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Upgrade, count: 4, cost: 0, ret: ReturnTarget::Queue }),
+            rel::PRECISE_SCISSORS => self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Remove, count: 1, cost: 0, ret: ReturnTarget::Queue }),
+            rel::EMPTY_CAGE => self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Remove, count: 2, cost: 0, ret: ReturnTarget::Queue }),
+            rel::PRECARIOUS_SHEARS => {
+                self.take_damage(16);
+                if !self.done {
+                    self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Remove, count: 2, cost: 0, ret: ReturnTarget::Queue });
+                }
+            }
+            rel::BIIIG_HUG => self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Remove, count: 4, cost: 0, ret: ReturnTarget::Queue }),
+            rel::PRESERVED_FOG => {
+                self.add_card_to_deck(MacroCard::new(cid::FOLLY));
+                self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Remove, count: 3, cost: 0, ret: ReturnTarget::Queue });
+            }
+            rel::PAELS_TOOTH => self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Remove, count: 5, cost: 0, ret: ReturnTarget::Queue }),
+            rel::NEW_LEAF => self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Transform, count: 1, cost: 0, ret: ReturnTarget::Queue }),
+            rel::LEAFY_POULTICE => {
+                self.gain_max_hp(-12);
+                for tg in [tag::STRIKE, tag::DEFEND] {
+                    if let Some(pos) = self.deck.iter().position(|c| content::card_def(c.cid).tags & tg != 0) {
+                        let (nc, nu) = self.draw_card(0, None, None, false, false);
+                        self.deck[pos] = MacroCard { cid: nc, upgrade: nu, ..MacroCard::new(nc) };
+                    }
+                }
+            }
+            rel::ASTROLABE => self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Transform, count: 3, cost: 0, ret: ReturnTarget::Queue }),
+            rel::DOLLYS_MIRROR => self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Duplicate, count: 1, cost: 0, ret: ReturnTarget::Queue }),
+            rel::CLAWS => self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::TransformMaul, count: 6, cost: 0, ret: ReturnTarget::Queue }),
+            rel::PANDORAS_BOX => {
+                let idxs: Vec<usize> = self.deck.iter().enumerate().filter(|(_, c)| data().card_is_basic[c.cid as usize]).map(|(i, _)| i).collect();
+                for i in idxs {
+                    let (nc, nu) = self.draw_card(0, None, None, false, false);
+                    self.deck[i] = MacroCard { cid: nc, upgrade: nu, ..MacroCard::new(nc) };
+                }
+            }
+            // ---- Enchantment Relics ----
+            rel::BEAUTIFUL_BRACELET => self.enchant_random_cards(4, e1(ench::SWIFT), 2),
+            rel::NUTRITIOUS_SOUP => {
+                for c in &mut self.deck {
+                    if content::card_def(c.cid).tags & tag::STRIKE != 0 && c.enchant == 0 {
+                        c.enchant = e1(ench::TEZCATARAS_EMBER);
+                        c.enchant_amt = 1;
+                    }
+                }
+            }
+            rel::PAELS_CLAW => {
+                for c in &mut self.deck {
+                    if can_enchant_card(c.cid, c.enchant, e1(ench::GOOPY)) {
+                        c.enchant = e1(ench::GOOPY);
+                        c.enchant_amt = 1;
+                    }
+                }
+            }
+            rel::ELECTRIC_SHRYMP => self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Enchant(e1(ench::IMBUED), 1), count: 1, cost: 0, ret: ReturnTarget::Queue }),
+            rel::TRI_BOOMERANG => self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Enchant(e1(ench::INSTINCT), 1), count: 3, cost: 0, ret: ReturnTarget::Queue }),
+            rel::PAELS_GROWTH | rel::GNARLED_HAMMER | rel::KIFUDA | rel::PUNCH_DAGGER | rel::ROYAL_STAMP => {
+                let (e_id, e_amt, n_cnt) = match rid {
+                    rel::GNARLED_HAMMER => (e1(ench::SHARP), 3, 3u8),
+                    rel::PUNCH_DAGGER => (e1(ench::MOMENTUM), 5, 1),
+                    rel::KIFUDA => (e1(ench::ADROIT), 3, 3),
+                    rel::ROYAL_STAMP => (e1(ench::ROYALLY_APPROVED), 1, 1),
+                    _ => (e1(ench::CLONE), 1, 1),
+                };
+                self.queue.push(QueueItem::DeckPick { mode: DeckPickMode::Enchant(e_id, e_amt), count: n_cnt, cost: 0, ret: ReturnTarget::Queue });
+            }
+            // ---- State / Counter / Pet Relics ----
+            rel::WINGED_BOOTS => self.winged_charges = 3,
+            rel::FUR_COAT => self.fur_coat_charges = 7,
+            rel::WUPPY => { self.wuppy_hp = 60; self.wuppy_max_hp = 60; }
+            rel::LIZARD_TAIL | rel::GIRYA | rel::BYRDPIP | rel::SILVER_CRUCIBLE | rel::LAVA_ROCK
+            | rel::BOOK_OF_FIVE_RINGS | rel::FISHING_ROD | rel::WONGOS_MYSTERY_TICKET | rel::VENERABLE_TEA_SET => {
+                self.relic_props.insert(rid, 0);
+            }
             _ => {}
+        }
+    }
+
+    fn add_random_curse(&mut self) {
+        let pool = &data().curse_cards;
+        if !pool.is_empty() {
+            let c = pool[next_usize(&mut self.rng, pool.len())];
+            self.add_card_to_deck(MacroCard::new(c));
+        }
+    }
+
+    fn upgrade_random_cards(&mut self, count: usize) {
+        for _ in 0..count {
+            let cands: Vec<usize> = self.deck.iter().enumerate()
+                .filter(|(_, c)| {
+                    let def = content::card_def(c.cid);
+                    c.upgrade < def.max_upgrade && !matches!(def.ctype, CardType::Curse | CardType::Status)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if cands.is_empty() { break; }
+            let pick = cands[next_usize(&mut self.rng, cands.len())];
+            self.deck[pick].upgrade += 1;
+        }
+    }
+
+    fn enchant_random_cards(&mut self, count: usize, e_id: u8, e_amt: i16) {
+        for _ in 0..count {
+            let cands: Vec<usize> = self.deck.iter().enumerate()
+                .filter(|(_, c)| can_enchant_card(c.cid, c.enchant, e_id))
+                .map(|(i, _)| i)
+                .collect();
+            if cands.is_empty() { break; }
+            let pick = cands[next_usize(&mut self.rng, cands.len())];
+            self.deck[pick].enchant = e_id;
+            self.deck[pick].enchant_amt = e_amt;
         }
     }
 
@@ -1001,6 +1224,12 @@ impl MacroRunEnv {
         }
         if self.has_relic(rel::ETERNAL_FEATHER) && rt == ROOM_R {
             self.heal((self.deck.len() as i32 / 5) * 3);
+        }
+        if self.has_relic(rel::PLANISPHERE) && rt == ROOM_Q {
+            self.heal(4);
+        }
+        if self.has_relic(rel::VENERABLE_TEA_SET) && rt == ROOM_R {
+            self.relic_props.insert(rel::VENERABLE_TEA_SET, 1);
         }
         match rt {
             ROOM_M => self.enter_hallway(),
@@ -1066,7 +1295,7 @@ impl MacroRunEnv {
 
     fn enter_unknown(&mut self) {
         let u = next_f32(&mut self.rng);
-        let pm = self.unknown_odds[0];
+        let pm = if self.has_relic(rel::JUZU_BRACELET) { 0.0 } else { self.unknown_odds[0] };
         let ps = self.unknown_odds[1];
         let pt = self.unknown_odds[2];
         if u < pm {
@@ -1160,6 +1389,7 @@ impl MacroRunEnv {
     }
 
     fn shop_mult(&self) -> f32 {
+        if self.has_relic(rel::LORDS_PARASOL) { return 0.0; }
         let mut m = 1.0f32;
         if self.has_relic(rel::MEMBERSHIP_CARD) { m *= 0.5; }
         if self.has_relic(rel::THE_COURIER) { m *= 0.8; }
@@ -1178,24 +1408,27 @@ impl MacroRunEnv {
             let jitter = 0.95 + 0.10 * next_f32(&mut self.rng);
             let mut pr = base * jitter * mult * if colorless { 1.15 } else { 1.0 };
             if slot == sale_slot { pr *= 0.5; }
-            cards.push(ShopItem { stocked: true, id: cid_i, upgrade: upg, price: pr.round().max(1.0) as i32 });
+            let price = if mult == 0.0 { 0 } else { pr.round().max(1.0) as i32 };
+            cards.push(ShopItem { stocked: true, id: cid_i, upgrade: upg, price });
         }
         let mut relics = Vec::with_capacity(3);
         for slot in 0..3 {
             let rid = if slot == 2 { self.bag.draw(RAR_SHOP) } else { self.bag.draw_weighted(&mut self.rng) };
             let base = match d.relic_rarity[rid as usize] { RAR_RARE => 275.0, RAR_UNCOMMON => 225.0, RAR_SHOP => 200.0, _ => 175.0 };
             let pr = base * (0.85 + 0.30 * next_f32(&mut self.rng)) * mult;
-            relics.push(ShopItem { stocked: true, id: rid, upgrade: 0, price: pr.round().max(1.0) as i32 });
+            let price = if mult == 0.0 { 0 } else { pr.round().max(1.0) as i32 };
+            relics.push(ShopItem { stocked: true, id: rid, upgrade: 0, price });
         }
         let mut potions = Vec::with_capacity(3);
         for _ in 0..3 {
             let pid = self.draw_potion();
             let base = match d.potion_rarity[pid as usize] { RAR_RARE => 100.0, RAR_UNCOMMON => 75.0, _ => 50.0 };
             let pr = base * (0.95 + 0.10 * next_f32(&mut self.rng)) * mult;
-            potions.push(ShopItem { stocked: true, id: pid, upgrade: 0, price: pr.round().max(1.0) as i32 });
+            let price = if mult == 0.0 { 0 } else { pr.round().max(1.0) as i32 };
+            potions.push(ShopItem { stocked: true, id: pid, upgrade: 0, price });
         }
         let rem_base = 100 + 50 * self.removals;
-        let rem_price = (rem_base as f32 * mult).round().max(1.0) as i32;
+        let rem_price = if mult == 0.0 { 0 } else { (rem_base as f32 * mult).round().max(1.0) as i32 };
         self.shop = Some(ShopState { cards, relics, potions, rem_stocked: true, rem_price });
         self.rebuild_shop_options();
     }
@@ -1407,8 +1640,11 @@ impl MacroRunEnv {
                 }
             }
             if ef.get("relic_random").is_some() {
-                let rid = self.bag.draw_weighted(&mut self.rng);
-                self.grant_relic(rid);
+                let n = ef["relic_random"].as_u64().unwrap_or(1);
+                for _ in 0..n {
+                    let rid = self.bag.draw_weighted(&mut self.rng);
+                    self.grant_relic(rid);
+                }
             }
             if let Some(arr) = ef["relic_one_of"].as_array() {
                 let cands: Vec<u16> = arr.iter().filter_map(|x| x.as_str()).filter_map(|s| d.relic_by_name.get(s).copied()).collect();
@@ -1525,6 +1761,18 @@ impl MacroRunEnv {
                     return true;
                 }
             }
+            if let Some(p) = ef["chance"].as_f64() {
+                let branch = if (next_f32(&mut self.rng) as f64) < p {
+                    ef["then"].as_array()
+                } else {
+                    ef["else"].as_array()
+                };
+                if let Some(sub) = branch {
+                    if self.apply_event_effects(sub) {
+                        return true;
+                    }
+                }
+            }
             if let Some(ch) = ef["choice"].as_array() {
                 self.build_event_options(self.active_event_id, ch.clone());
                 return true;
@@ -1607,6 +1855,17 @@ impl MacroRunEnv {
             OptPayload::RestHeal => {
                 let heal_amt = ((self.max_hp as f32) * 0.30).round() as i32 + if self.has_relic(rel::REGAL_PILLOW) { 15 } else { 0 };
                 self.heal(heal_amt);
+                if self.has_relic(rel::STONE_HUMIDIFIER) {
+                    self.gain_max_hp(5);
+                }
+                if self.has_relic(rel::DREAM_CATCHER) {
+                    self.queue.push(QueueItem::CardReward { source: 0, count: 3, forced_rarity: None, foreign_char: None, colorless: false, upgrade: false, cost0: false });
+                }
+                if self.has_relic(rel::TINY_MAILBOX) {
+                    for _ in 0..2 {
+                        self.queue.push(QueueItem::PotionReward { pid: None });
+                    }
+                }
                 self.finish_rest_option(1);
             }
             OptPayload::RestSmith => {
@@ -1835,6 +2094,34 @@ impl MacroRunEnv {
             }
         }
 
+        // Post-combat ongoing relic hooks
+        if self.has_relic(rel::VENERABLE_TEA_SET) {
+            self.relic_props.insert(rel::VENERABLE_TEA_SET, 0);
+        }
+        if self.has_relic(rel::CHOSEN_CHEESE) {
+            self.gain_max_hp(1);
+        }
+        if self.has_relic(rel::WONGOS_MYSTERY_TICKET) {
+            let wt = *self.relic_props.get(&rel::WONGOS_MYSTERY_TICKET).unwrap_or(&0) + 1;
+            self.relic_props.insert(rel::WONGOS_MYSTERY_TICKET, wt);
+            if wt == 5 {
+                for _ in 0..3 {
+                    let r2 = self.bag.draw_weighted(&mut self.rng);
+                    self.grant_relic(r2);
+                }
+            }
+        }
+        if pc.kind == CombatKind::Hallway && self.has_relic(rel::FISHING_ROD) {
+            let fr = *self.relic_props.get(&rel::FISHING_ROD).unwrap_or(&0) + 1;
+            self.relic_props.insert(rel::FISHING_ROD, fr);
+            if fr % 3 == 0 {
+                self.upgrade_random_cards(1);
+            }
+        }
+        if pc.kind == CombatKind::Elite && won && self.has_relic(rel::WAR_HAMMER) {
+            self.upgrade_random_cards(4);
+        }
+
         if pc.kind == CombatKind::Boss {
             if self.act == 2 {
                 // Act 3 Double Boss: ZERO heal, ZERO rewards between Boss #1 and Boss #2 (verified 168/168 vanilla runs!)
@@ -1851,8 +2138,27 @@ impl MacroRunEnv {
             }
             // Act 1 / Act 2 Boss rewards -> pick Boss Rare Card Reward first, then advance Act!
             self.add_gold_macro(75);
+            if self.has_relic(rel::AMETHYST_AUBERGINE) {
+                self.add_gold_macro(15);
+            }
+            if self.act == 0 && self.has_relic(rel::LAVA_ROCK) && *self.relic_props.get(&rel::LAVA_ROCK).unwrap_or(&0) == 0 {
+                self.relic_props.insert(rel::LAVA_ROCK, 1);
+                for _ in 0..2 {
+                    let r2 = self.bag.draw_weighted(&mut self.rng);
+                    self.grant_relic(r2);
+                }
+            }
             let next_act = self.act + 1;
             self.queue.push(QueueItem::AdvanceAct(next_act));
+            if self.has_relic(rel::WHITE_BEAST_STATUE) || next_f32(&mut self.rng) < self.potion_chance {
+                if !self.has_relic(rel::WHITE_BEAST_STATUE) {
+                    self.potion_chance -= 0.10;
+                }
+                let p = self.draw_potion();
+                self.queue.push(QueueItem::PotionReward { pid: Some(p) });
+            } else {
+                self.potion_chance += 0.10;
+            }
             self.queue.push(QueueItem::CardReward { source: 2, count: 3, forced_rarity: Some(2), foreign_char: None, colorless: false, upgrade: false, cost0: false });
             self.drain_queue_or_map();
             return;
@@ -1864,10 +2170,16 @@ impl MacroRunEnv {
         }
 
         // Combat rewards (exact A10 gold + potion drop + elite relic + card reward)
+        if self.has_relic(rel::AMETHYST_AUBERGINE) {
+            self.add_gold_macro(15);
+        }
         match pc.kind {
             CombatKind::Hallway => {
                 let g = next_range_i32(&mut self.rng, 7, 15);
                 self.add_gold_macro(g);
+                if self.has_relic(rel::PRAYER_WHEEL) {
+                    self.queue.push(QueueItem::CardReward { source: 0, count: 3, forced_rarity: None, foreign_char: None, colorless: false, upgrade: false, cost0: false });
+                }
             }
             CombatKind::Elite => {
                 let g = next_range_i32(&mut self.rng, 26, 33);
@@ -1876,6 +2188,9 @@ impl MacroRunEnv {
                 for _ in 0..n_rel {
                     let r_id = self.bag.draw_weighted(&mut self.rng);
                     self.grant_relic(r_id);
+                }
+                if self.has_relic(rel::WHITE_STAR) {
+                    self.queue.push(QueueItem::CardReward { source: 2, count: 3, forced_rarity: Some(2), foreign_char: None, colorless: false, upgrade: false, cost0: false });
                 }
             }
             _ => {}
