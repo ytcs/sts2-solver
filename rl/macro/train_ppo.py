@@ -108,14 +108,47 @@ def train(a) -> None:
     val_snaps = json.load(open(a.val_backplay)) if a.val_backplay else snaps
     if val_snaps is not None and a.act is not None and a.val_backplay:
         val_snaps = [s for s in val_snaps if int(s.get("act", -1)) == a.act]
+    mix_a2_snaps = json.load(open(a.mix_a2)) if a.mix_a2 else None
+    mix_a3_snaps = json.load(open(a.mix_a3)) if a.mix_a3 else None
 
     N, T = a.envs, a.horizon
     menv = sts2.BatchMacroEnv(N, seed=a.seed, single_boss=a.single_boss)
     seed_ctr = a.seed + 10_000
 
+    # Assign per-slot starting act when mixing Floor-1 + Act-2 + Act-3 backplay
+    n_a2 = int(round(N * a.mix_frac_a2)) if mix_a2_snaps else 0
+    n_a3 = int(round(N * a.mix_frac_a3)) if mix_a3_snaps else 0
+    n_f1 = max(0, N - n_a2 - n_a3)
+    mixed_mode = (n_a2 > 0 or n_a3 > 0)
+    slot_start_act = np.zeros(N, dtype=np.int64)
+    if mixed_mode:
+        slot_start_act[n_f1:n_f1 + n_a2] = 1
+        slot_start_act[n_f1 + n_a2:] = 2
+    elif a.act is not None:
+        slot_start_act[:] = int(a.act)
+
     def _reset_envs(idxs: list[int]) -> None:
         nonlocal seed_ctr
         if not idxs:
+            return
+        if mixed_mode:
+            f1_i = [ei for ei in idxs if slot_start_act[ei] == 0]
+            a2_i = [ei for ei in idxs if slot_start_act[ei] == 1]
+            a3_i = [ei for ei in idxs if slot_start_act[ei] == 2]
+            if f1_i:
+                seeds = [seed_ctr + i for i in range(len(f1_i))]
+                seed_ctr += len(f1_i)
+                menv.reset_indices(f1_i, seeds, [-1] * len(f1_i))
+            if a2_i:
+                seeds = [seed_ctr + i for i in range(len(a2_i))]
+                seed_ctr += len(a2_i)
+                chosen = [json.dumps(mix_a2_snaps[int(i)]) for i in rng.integers(0, len(mix_a2_snaps), size=len(a2_i))]
+                menv.reset_from_snapshots(a2_i, chosen, seeds)
+            if a3_i:
+                seeds = [seed_ctr + i for i in range(len(a3_i))]
+                seed_ctr += len(a3_i)
+                chosen = [json.dumps(mix_a3_snaps[int(i)]) for i in rng.integers(0, len(mix_a3_snaps), size=len(a3_i))]
+                menv.reset_from_snapshots(a3_i, chosen, seeds)
             return
         seeds = [seed_ctr + i for i in range(len(idxs))]
         seed_ctr += len(idxs)
@@ -125,7 +158,7 @@ def train(a) -> None:
         else:
             menv.reset_indices(idxs, seeds, [-1] * len(idxs))
 
-    if snaps:
+    if snaps or mixed_mode:
         _reset_envs(list(range(N)))
 
     use_stream = bool(getattr(backend, "supports_streaming", False))
@@ -149,12 +182,14 @@ def train(a) -> None:
         chunks_val: list[np.ndarray] = []
         chunks_valid: list[np.ndarray] = []
         chunks_cid: list[np.ndarray] = []
+        chunks_sact: list[np.ndarray] = []
         env_gidx: list[list[int]] = [[] for _ in range(N)]
         env_rew: list[list[float]] = [[] for _ in range(N)]
         env_done: list[list[float]] = [[] for _ in range(N)]
         env_val: list[list[float]] = [[] for _ in range(N)]
         n_steps = 0
         ep_wins = ep_tot = 0
+        ep_by_act = [[0, 0, 0, 0] for _ in range(3)]  # [tot, win, reach_a2, reach_a3]
 
         def _handle_done(done_idxs: list[int]) -> None:
             nonlocal ep_wins, ep_tot
@@ -162,19 +197,34 @@ def train(a) -> None:
             for ei in done_idxs:
                 ep_tot += 1
                 w = bool(s["won"][ei])
+                ac = int(s["act"][ei])
+                bp = int(s["boss_phase"][ei])
+                fl = int(s["floor"][ei])
+                sa = int(slot_start_act[ei])
                 ep_wins += int(w)
+                ep_by_act[sa][0] += 1
+                ep_by_act[sa][1] += int(w)
+                ep_by_act[sa][2] += int(ac >= 1 or w)
+                ep_by_act[sa][3] += int(ac >= 2 or w)
                 if w:
                     r_term = 1.0
                 elif a.prog_rew > 0.0:
-                    ac = int(s["act"][ei])
-                    bp = int(s["boss_phase"][ei])
-                    fl = int(s["floor"][ei])
-                    if a.act == 2:
-                        r_term = a.prog_rew * (0.75 * min(bp, 1) + 0.25 * min(1.0, max(0.0, (fl - 33) / 14.0)))
-                    elif a.act == 1:
-                        r_term = a.prog_rew * (0.45 * max(0, ac - 1) + 0.35 * min(bp, 1) + 0.20 * min(1.0, max(0.0, (fl - 17) / 31.0)))
+                    if a.prog_mode == "scaling":
+                        # Un-hackable scaling reward: ZERO credit for cowardly Act-1/Act-2 floor survival.
+                        # Only genuine scaling milestones pay: reaching Act 3 (beating Act 2 Boss) or beating A3 Boss #1.
+                        if sa == 2:
+                            r_term = a.prog_rew * (0.60 * min(bp, 1))
+                        elif sa == 1:
+                            r_term = a.prog_rew * (0.35 * int(ac >= 2) + 0.50 * min(bp, 1))
+                        else:
+                            r_term = a.prog_rew * (0.45 * int(ac >= 2) + 0.45 * min(bp, 1))
                     else:
-                        r_term = a.prog_rew * (0.30 * ac + 0.25 * min(bp, 1) + 0.15 * min(1.0, max(0.0, fl / 48.0)))
+                        if sa == 2:
+                            r_term = a.prog_rew * (0.75 * min(bp, 1) + 0.25 * min(1.0, max(0.0, (fl - 33) / 14.0)))
+                        elif sa == 1:
+                            r_term = a.prog_rew * (0.45 * max(0, ac - 1) + 0.35 * min(bp, 1) + 0.20 * min(1.0, max(0.0, (fl - 17) / 31.0)))
+                        else:
+                            r_term = a.prog_rew * (0.30 * ac + 0.25 * min(bp, 1) + 0.15 * min(1.0, max(0.0, fl / 48.0)))
                 else:
                     r_term = 0.0
                 if env_rew[ei]:
@@ -210,6 +260,7 @@ def train(a) -> None:
                 chunks_val.append(val_np)
                 chunks_valid.append(valid_np)
                 chunks_cid.append(cid_np)
+                chunks_sact.append(slot_start_act[mac])
                 for row_k, ei in enumerate(mac):
                     env_gidx[ei].append(base_off + row_k)
                     env_rew[ei].append(0.0)
@@ -249,6 +300,7 @@ def train(a) -> None:
         val_np_all = np.concatenate(chunks_val, axis=0)
         valid_np_all = np.concatenate(chunks_valid, axis=0)
         cid_np_all = np.concatenate(chunks_cid, axis=0)
+        sact_np_all = np.concatenate(chunks_sact, axis=0)
 
         with torch.no_grad():
             all_idx = list(range(N))
@@ -280,8 +332,12 @@ def train(a) -> None:
             adv_t = torch.from_numpy(adv_np).to(DEV)
             ret_f = torch.from_numpy(ret_np).to(DEV)
             valid_f = torch.from_numpy(valid_np_all).to(DEV)
-            cid_f = torch.from_numpy(cid_np_all).to(DEV)
-            adv_norm = branchless_group_norm(adv_t, cid_f, valid_f, n_groups=len(CHARACTERS))
+            if mixed_mode:
+                grp_f = torch.from_numpy(cid_np_all * 3 + sact_np_all).to(DEV)
+                adv_norm = branchless_group_norm(adv_t, grp_f, valid_f, n_groups=len(CHARACTERS) * 3)
+            else:
+                cid_f = torch.from_numpy(cid_np_all).to(DEV)
+                adv_norm = branchless_group_norm(adv_t, cid_f, valid_f, n_groups=len(CHARACTERS))
 
         act_f = torch.from_numpy(act_np_all).to(DEV)
         old_lp_f = torch.from_numpy(lp_np_all).to(DEV)
@@ -327,7 +383,18 @@ def train(a) -> None:
                 nb += 1
 
         wr = ep_wins / max(1, ep_tot)
-        print(f"upd {upd}/{a.updates} eps={ep_tot} win={wr * 100:.1f}% pl={pl_acc / nb:.4f} vl={vl_acc / nb:.4f} vstd={vstd_acc / nb:.3f} kl={kl_acc / max(1, nb):.4f} lr={lr:.2e} ({time.time() - t0:.2f}s)", flush=True)
+        mix_str = ""
+        if mixed_mode:
+            parts = []
+            for sa, lbl in ((0, "F1"), (1, "A2"), (2, "A3")):
+                tot_a, win_a, r2_a, r3_a = ep_by_act[sa]
+                if tot_a > 0:
+                    if sa == 0:
+                        parts.append(f"{lbl}:{win_a}/{tot_a}(A2={100*r2_a/tot_a:.0f}%,A3={100*r3_a/tot_a:.0f}%)")
+                    else:
+                        parts.append(f"{lbl}:{win_a}/{tot_a}({100*win_a/tot_a:.0f}%)")
+            mix_str = " [" + " ".join(parts) + "]"
+        print(f"upd {upd}/{a.updates} eps={ep_tot} win={wr * 100:.1f}%{mix_str} pl={pl_acc / nb:.4f} vl={vl_acc / nb:.4f} vstd={vstd_acc / nb:.3f} kl={kl_acc / max(1, nb):.4f} lr={lr:.2e} ({time.time() - t0:.2f}s)", flush=True)
 
         if upd % a.eval_every == 0 or upd == a.updates:
             ev_net = ema.module if ema is not None else net
@@ -366,6 +433,11 @@ def main():
     ap.add_argument("--oracle", default=None)
     ap.add_argument("--backplay", default=None)
     ap.add_argument("--val-backplay", default=None)
+    ap.add_argument("--mix-a2", default=None, help="Act-2 backplay JSON to mix into Floor-1 PPO")
+    ap.add_argument("--mix-a3", default=None, help="Act-3 backplay JSON to mix into Floor-1 PPO")
+    ap.add_argument("--mix-frac-a2", type=float, default=0.0, help="Fraction of envs running --mix-a2")
+    ap.add_argument("--mix-frac-a3", type=float, default=0.0, help="Fraction of envs running --mix-a3")
+    ap.add_argument("--prog-mode", choices=["legacy", "scaling"], default="legacy", help="Progress reward shape on losses ('scaling' gives 0 for Act-1/Act-2 survival)")
     ap.add_argument("--act", type=int, default=None)
     ap.add_argument("--single-boss", action="store_true")
     ap.add_argument("--out", required=True)
