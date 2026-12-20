@@ -54,14 +54,14 @@ def compute_shadow_goals(
                 hp_knots[i] = 0.01 * H.HP_KNOT_X
             elif k == 2:
                 hp_knots[i] = 0.25 * H.HP_KNOT_X
-                pot_keep[i] = 0.10 if act >= 2 else 0.14
+                pot_keep[i] = 0.14
             elif k == 1:
                 hp_knots[i] = H.DEFAULT_HP_KNOTS
-                pot_keep[i] = 0.16
+                pot_keep[i] = 0.06
             else:
                 hp_knots[i] = H.DEFAULT_HP_KNOTS
                 global_w[i] = H.DEFAULT_MACRO_GLOBAL_W
-                pot_keep[i] = 0.26
+                pot_keep[i] = 0.24
         return dict(hp_knots=hp_knots, global_w=global_w, pot_keep=pot_keep, relic_goals=relic_goals)
 
     obs_dict, meta, flags, n_pots = menv.encode_shadow(idxs, bool(fast))

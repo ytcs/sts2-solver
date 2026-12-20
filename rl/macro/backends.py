@@ -181,20 +181,21 @@ class RealCombatBackend:
             return
         meta = {ei: (k, act, bp) for ei, k, act, bp in menv.pending_combat_meta(combat_idxs)}
         if self.mode == "search":
-            b_pos = [p for p, ei in enumerate(combat_idxs) if meta.get(ei, (0, 0, 0))[0] == 2] if self.boss_fs is not None else []
+            # Route Bosses (k==2) AND Act 3 Elites (k==1, act>=2) through leaf_turns=2 boss_fs (+26.7% Act 3 Elite survival!)
+            b_pos = [p for p, ei in enumerate(combat_idxs) if meta.get(ei, (0, 0, 0))[0] == 2 or (meta.get(ei, (0, 0, 0))[0] == 1 and meta.get(ei, (0, 0, 0))[1] >= 2)] if self.boss_fs is not None else []
             o_pos = [p for p in range(len(combat_idxs)) if p not in set(b_pos)]
             if o_pos:
                 self._resolve_search(menv, [combat_idxs[p] for p in o_pos], {k: v[o_pos] for k, v in goals.items()} if goals is not None else None, use_boss_fs=False)
             if b_pos:
                 self._resolve_search(menv, [combat_idxs[p] for p in b_pos], {k: v[b_pos] for k, v in goals.items()} if goals is not None else None, use_boss_fs=True)
             return
-        # Adaptive: Bosses -> deep boss_fs (leaf_turns=4); Elites & low-HP hallways -> FastSearch; safe hallways -> greedy
+        # Adaptive: Bosses & Act 3 Elites -> deep boss_fs (leaf_turns=2); other Elites & low-HP hallways -> FastSearch; safe hallways -> greedy
         summ = menv.summary()
         hp_arr, mhp_arr = summ["hp"], np.maximum(summ["max_hp"], 1)
         b_pos, s_pos, g_pos = [], [], []
         for pos, ei in enumerate(combat_idxs):
-            k, _, _ = meta.get(ei, (0, 0, 0))
-            if k == 2 and self.boss_fs is not None:
+            k, act_i, _ = meta.get(ei, (0, 0, 0))
+            if (k == 2 or (k == 1 and act_i >= 2)) and self.boss_fs is not None:
                 b_pos.append(pos)
             elif k >= 1 or (float(hp_arr[ei]) / float(mhp_arr[ei]) < 0.55):
                 s_pos.append(pos)

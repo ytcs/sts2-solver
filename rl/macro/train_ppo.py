@@ -68,7 +68,7 @@ def train(a) -> None:
         backend = RealCombatBackend(
             cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
             cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, sh=a.sh,
-            boss_futures=a.boss_futures, force_potions=True, dev=DEV,
+            boss_leaf_turns=a.boss_leaf_turns, boss_futures=a.boss_futures, force_potions=True, dev=DEV,
         )
 
     snaps = json.load(open(a.backplay)) if a.backplay else None
@@ -98,6 +98,8 @@ def train(a) -> None:
         _reset_envs(list(range(N)))
 
     best_win = -1.0
+    best_score = -1.0
+    no_imp = 0
     for upd in range(1, a.updates + 1):
         t0 = time.time()
         net.eval()
@@ -286,10 +288,18 @@ def train(a) -> None:
                 use_shadow=a.use_shadow, dev=DEV, amp=use_amp,
             )
             print("  EVAL " + format_macro_report(ev), flush=True)
-            if ev["win"] >= best_win:
+            score = ev["win"] + 0.05 * ev["reach_a3b2"] + 0.01 * ev["reach_a3"]
+            if ev["win"] > best_win or (ev["win"] == best_win and score > best_score):
                 best_win = ev["win"]
+                best_score = score
+                no_imp = 0
                 save_ckpt(a.out, ev_net, args=m_args, extra={"upd": upd, "eval": ev})
+            else:
+                no_imp += 1
             save_ckpt(a.out.replace(".pt", "_last.pt"), ev_net, args=m_args, extra={"upd": upd, "eval": ev})
+            if a.patience > 0 and no_imp >= a.patience:
+                print(f"EARLY STOP at upd {upd}: no eval improvement for {no_imp} consecutive evals (best_win={best_win * 100:.1f}%)", flush=True)
+                break
 
 
 def main():
@@ -325,6 +335,8 @@ def main():
     ap.add_argument("--cover", action="store_true")
     ap.add_argument("--futures", type=int, default=32)
     ap.add_argument("--boss-futures", type=int, default=0, help="Dedicated deep boss_fs futures during PPO (0=use fast search engine)")
+    ap.add_argument("--boss-leaf-turns", type=int, default=2, help="leaf_turns for boss_fs (Bosses + Act 3 Elites)")
+    ap.add_argument("--patience", type=int, default=0, help="Early stop after N consecutive non-improving evals (0=off)")
     ap.add_argument("--prog-rew", type=float, default=0.0, help="Dense real-combat progress reward ceiling in [0, 0.5] on losses (0=pure binary win)")
     ap.add_argument("--exact-turn", action="store_true")
     ap.add_argument("--sh", action="store_true")
