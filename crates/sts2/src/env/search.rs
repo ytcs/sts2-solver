@@ -1415,7 +1415,7 @@ impl Block {
         let stride = 2 * m + 1;
         match self.st {
             RootSt::Idle => {
-                if inp.is_none() && self.job == NONE {
+                if self.job == NONE && sh.next_job.load(Ordering::Relaxed) < sh.jobs.len() {
                     self.root_next(sh, out);
                 }
             }
@@ -2345,10 +2345,14 @@ fn shared_search_pool(threads: usize) -> Result<&'static rayon::ThreadPool, EnvE
 
 pub struct SearchEngine {
     cfg: SearchCfg,
+    n_roots: usize,
     scen: Vec<(Scenario, ScenarioExtras)>,
     worth: Vec<Worth>,
     starts: Vec<Option<Combat>>,
     jobs: Vec<(u32, u64)>,
+    job_tags: Vec<usize>,
+    drained: Vec<bool>,
+    drain_lo: usize,
     blocks: Vec<Block>,
     results: Vec<JobResult>,
     logs: Vec<Vec<MoveRec>>,
@@ -2379,7 +2383,124 @@ impl SearchEngine {
         let results = vec![JobResult::default(); jobs.len()];
         let logs = if record { vec![Vec::new(); jobs.len()] } else { Vec::new() };
         let worth = vec![Worth::linear(); scen.len()];
-        Ok(SearchEngine { cfg, scen, worth, starts, jobs, blocks: blocks?, results, logs, record, next_job: 0, pool, started: false })
+        let n_jobs = jobs.len();
+        Ok(SearchEngine {
+            cfg, n_roots: n, scen, worth, starts, jobs,
+            job_tags: Vec::new(), drained: vec![false; n_jobs], drain_lo: 0,
+            blocks: blocks?, results, logs, record, next_job: 0, pool, started: false,
+        })
+    }
+
+    /// Persistent streaming search engine for continuous macro-combat pipelining (zero wave barriers!).
+    pub fn new_streaming(n_roots: usize, cfg: SearchCfg, threads: usize) -> Result<SearchEngine, EnvError> {
+        if cfg.m == 0 || cfg.m > MAX_M || cfg.k == 0 || !(cfg.val_w == 1 || cfg.val_w == HEAD_NC || cfg.val_w == HEAD_NC + 1) {
+            return Err(EnvError::Buffer("bad search configuration"));
+        }
+        let pool = shared_search_pool(threads)?;
+        let cap_roots = n_roots.max(1);
+        Ok(SearchEngine {
+            cfg, n_roots: cap_roots,
+            scen: Vec::with_capacity(cap_roots * 2),
+            worth: Vec::with_capacity(cap_roots * 2),
+            starts: Vec::new(),
+            jobs: Vec::with_capacity(cap_roots * 2),
+            job_tags: Vec::with_capacity(cap_roots * 2),
+            drained: Vec::with_capacity(cap_roots * 2),
+            drain_lo: 0,
+            blocks: Vec::with_capacity(cap_roots),
+            results: Vec::with_capacity(cap_roots * 2),
+            logs: Vec::new(),
+            record: false,
+            next_job: 0,
+            pool,
+            started: false,
+        })
+    }
+
+    pub fn enqueue(&mut self, items: Vec<(usize, u64, Scenario, ScenarioExtras, Worth)>) -> Result<usize, EnvError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        if self.cfg.val_w == 1 && items.iter().any(|(_, _, _, _, w)| w.table) {
+            return Err(EnvError::Buffer("a worth table needs the outcome head's value rows (val_w > 1)"));
+        }
+        let added = items.len();
+        for (tag, seed, sc, ex, w) in items {
+            let si = self.scen.len() as u32;
+            self.scen.push((sc, ex));
+            self.worth.push(w);
+            self.jobs.push((si, seed));
+            self.results.push(JobResult::default());
+            self.job_tags.push(tag);
+            self.drained.push(false);
+        }
+        let busy = self.blocks.iter().filter(|b| b.st != RootSt::Idle).count();
+        let queued = self.jobs.len().saturating_sub(self.next_job);
+        let want = (busy + queued).min(self.n_roots);
+        if self.blocks.len() < want && !self.scen.is_empty() {
+            let need = want - self.blocks.len();
+            let (sc0, ex0) = &self.scen[0];
+            let cfg = self.cfg;
+            let new_blocks: Result<Vec<Block>, EnvError> = self.pool.install(|| {
+                (0..need).into_par_iter().map(|_| Block::new(sc0, ex0, &cfg)).collect()
+            });
+            self.blocks.extend(new_blocks?);
+        }
+        Ok(added)
+    }
+
+    pub fn drain_done(&mut self) -> Vec<(usize, JobResult)> {
+        let mut out = Vec::new();
+        for j in self.drain_lo..self.results.len() {
+            if self.results[j].done && !self.drained[j] {
+                self.drained[j] = true;
+                let tag = self.job_tags.get(j).copied().unwrap_or(j);
+                out.push((tag, self.results[j]));
+            }
+        }
+        while self.drain_lo < self.drained.len() && self.drained[self.drain_lo] {
+            self.drain_lo += 1;
+        }
+        if self.drain_lo == self.jobs.len() && self.blocks.iter().all(|b| b.st == RootSt::Idle) {
+            self.scen.clear();
+            self.worth.clear();
+            self.jobs.clear();
+            self.results.clear();
+            self.job_tags.clear();
+            self.drained.clear();
+            self.next_job = 0;
+            self.drain_lo = 0;
+        }
+        out
+    }
+
+    pub fn active_count(&self) -> usize {
+        (self.drain_lo..self.results.len()).filter(|&j| !self.drained[j]).count()
+    }
+
+    pub fn scen_len(&self) -> usize {
+        self.scen.len()
+    }
+
+    pub fn clear_streaming(&mut self) {
+        for b in self.blocks.iter_mut() {
+            b.st = RootSt::Idle;
+            b.job = NONE;
+            b.ex = None;
+            b.carry = None;
+            for s in b.sims.iter_mut() {
+                s.st = SimSt::Idle;
+            }
+        }
+        self.scen.clear();
+        self.worth.clear();
+        self.jobs.clear();
+        self.results.clear();
+        self.job_tags.clear();
+        self.drained.clear();
+        self.next_job = 0;
+        self.drain_lo = 0;
+        self.started = false;
     }
 
     pub fn set_worth(&mut self, worth: Vec<Worth>) -> Result<(), EnvError> {
@@ -2459,7 +2580,7 @@ impl SearchEngine {
     }
 
     pub fn shared_rows(&self) -> usize {
-        let raw = self.blocks.len() * (slots(&self.cfg) + 1);
+        let raw = self.n_roots.max(self.blocks.len()) * (slots(&self.cfg) + 1);
         if self.cfg.exact.on { raw.max(512) } else { raw }
     }
 
@@ -2521,8 +2642,12 @@ impl SearchEngine {
                 return Err(EnvError::Buffer("value answers are not a whole number of rows of val_w floats"));
             }
         }
-        let first = !self.started;
-        if !first && (pol.is_none() || val.is_none()) {
+        let inp = match (pol, val) {
+            (Some(p), Some(v)) => Some(Inputs { pol: p, val: v }),
+            (None, None) => None,
+            _ => return Err(EnvError::Buffer("answers missing")),
+        };
+        if inp.is_none() && self.blocks.iter().any(|b| b.st != RootSt::Idle) {
             return Err(EnvError::Buffer("answers missing"));
         }
         self.started = true;
@@ -2536,7 +2661,6 @@ impl SearchEngine {
             (cap / max_active).saturating_sub(1).max(slots(&self.cfg)).min(1024)
         };
         let sh = Shared { cfg: self.cfg, exact_budget, scen: &self.scen, worth: &self.worth, starts: &self.starts, jobs: &self.jobs, next_job: AtomicUsize::new(self.next_job), results: SendPtr(self.results.as_mut_ptr()), logs: SendPtr(self.logs.as_mut_ptr()), record: self.record };
-        let inp = if first { None } else { Some(Inputs { pol: pol.unwrap(), val: val.unwrap() }) };
         let blocks = &mut self.blocks;
         let step_block = |b: &mut Block| {
             let mut look = b.look.take().expect("the root's look-ahead cache");

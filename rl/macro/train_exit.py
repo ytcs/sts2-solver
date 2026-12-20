@@ -74,52 +74,84 @@ def _collect_round(
     per_env_has_pol: list[list[bool]] = [[] for _ in range(n_runs)]
 
     step = 0
-    while step < 2500:
-        mac, com, done = menv.stages()
-        if len(done) == n_runs:
-            break
-        if mac:
-            if oracle is not None:
-                oracle.attach(menv, mac)
-            obs = menv.encode_indices(mac)
-            summ = menv.summary()
-            q_mat: np.ndarray | None = None
-            if crn is not None and crn_frac > 0 and rng.random() < crn_frac:
-                acts, c_opts, c_q = crn.search(menv, mac, seed=seed + step * 17)
-                q_mat = np.full((len(mac), MAX_OPTIONS), np.nan, np.float32)
-                for row_i in range(len(mac)):
-                    for ci in range(c_opts.shape[1]):
-                        oi = int(c_opts[row_i, ci])
-                        if oi >= 0 and np.isfinite(c_q[row_i, ci]):
-                            q_mat[row_i, oi] = c_q[row_i, ci]
-            elif af is not None:
-                acts, _ = af.select(menv, mac, obs_cur=obs, temp=collect_temp, rng=rng)
-            else:
-                with amp_ctx(amp, dev):
-                    lg = macro_net(to_device(obs, dev), policy=True)[0].float().cpu().numpy()
-                acts = pick_actions(lg / 0.75, obs["opt_mask"], obs["opt_kind"], summ["screen"][mac], greedy=(collect_temp <= 0.0), rng=rng)
+    use_stream = bool(getattr(backend, "supports_streaming", False) and (crn is None or crn_frac <= 0))
+    in_flight: set[int] = set()
+    if use_stream:
+        backend.stream_open()
+    try:
+        while step < (25000 if use_stream else 2500):
+            mac, com, done = menv.stages()
+            if len(done) == n_runs:
+                break
+            if mac:
+                if oracle is not None:
+                    oracle.attach(menv, mac)
+                obs = menv.encode_indices(mac)
+                summ = menv.summary()
+                q_mat: np.ndarray | None = None
+                if crn is not None and crn_frac > 0 and rng.random() < crn_frac:
+                    acts, c_opts, c_q = crn.search(menv, mac, seed=seed + step * 17)
+                    q_mat = np.full((len(mac), MAX_OPTIONS), np.nan, np.float32)
+                    for row_i in range(len(mac)):
+                        for ci in range(c_opts.shape[1]):
+                            oi = int(c_opts[row_i, ci])
+                            if oi >= 0 and np.isfinite(c_q[row_i, ci]):
+                                q_mat[row_i, oi] = c_q[row_i, ci]
+                elif af is not None:
+                    acts, _ = af.select(menv, mac, obs_cur=obs, temp=collect_temp, rng=rng)
+                else:
+                    with amp_ctx(amp, dev):
+                        lg = macro_net(to_device(obs, dev), policy=True)[0].float().cpu().numpy()
+                    acts = pick_actions(lg / 0.75, obs["opt_mask"], obs["opt_kind"], summ["screen"][mac], greedy=(collect_temp <= 0.0), rng=rng)
 
-            # Record single-row slices for non-trivial (>1 legal option) decisions
-            for row_i, ei in enumerate(mac):
-                if int(obs["opt_mask"][row_i].sum()) >= 2:
-                    per_env_obs[ei].append({k: v[row_i:row_i + 1] for k, v in obs.items()})
-                    per_env_act[ei].append(int(acts[row_i]))
-                    per_env_q[ei].append(None if q_mat is None else q_mat[row_i])
-                    per_env_has_pol[ei].append(True)
-            menv.step_indices(mac, acts)
-        elif com:
-            # Also record Stage::Combat entry states for V_macro so AfterstateScorer is 100% in-distribution on Elite/Hallway/Boss map nodes!
-            if oracle is not None:
-                oracle.attach(menv, com)
-            obs_c = menv.encode_indices(com)
-            for row_i, ei in enumerate(com):
-                per_env_obs[ei].append({k: v[row_i:row_i + 1] for k, v in obs_c.items()})
-                per_env_act[ei].append(0)
-                per_env_q[ei].append(None)
-                per_env_has_pol[ei].append(False)
-            goals = compute_shadow_goals(menv, com, macro_net if use_shadow else None, fast=True, dev=dev, amp=amp)
-            backend.resolve(menv, com, goals=goals)
-        step += 1
+                # Record single-row slices for non-trivial (>1 legal option) decisions
+                for row_i, ei in enumerate(mac):
+                    if int(obs["opt_mask"][row_i].sum()) >= 2:
+                        per_env_obs[ei].append({k: v[row_i:row_i + 1] for k, v in obs.items()})
+                        per_env_act[ei].append(int(acts[row_i]))
+                        per_env_q[ei].append(None if q_mat is None else q_mat[row_i])
+                        per_env_has_pol[ei].append(True)
+                menv.step_indices(mac, acts)
+                step += 1
+                if use_stream:
+                    continue
+            elif com:
+                if use_stream:
+                    new_com = [ei for ei in com if ei not in in_flight]
+                    if new_com:
+                        if oracle is not None:
+                            oracle.attach(menv, new_com)
+                        obs_c = menv.encode_indices(new_com)
+                        for row_i, ei in enumerate(new_com):
+                            per_env_obs[ei].append({k: v[row_i:row_i + 1] for k, v in obs_c.items()})
+                            per_env_act[ei].append(0)
+                            per_env_q[ei].append(None)
+                            per_env_has_pol[ei].append(False)
+                        goals = compute_shadow_goals(menv, new_com, macro_net if use_shadow else None, fast=True, dev=dev, amp=amp)
+                        backend.stream_enqueue(menv, new_com, goals=goals)
+                        in_flight.update(new_com)
+                    if not in_flight:
+                        break
+                    done_eis, ocs, hps, det = backend.stream_step_until_done()
+                    if done_eis:
+                        menv.apply_combat_rows(done_eis, ocs, hps, det)
+                        in_flight.difference_update(done_eis)
+                else:
+                    # Also record Stage::Combat entry states for V_macro so AfterstateScorer is 100% in-distribution on Elite/Hallway/Boss map nodes!
+                    if oracle is not None:
+                        oracle.attach(menv, com)
+                    obs_c = menv.encode_indices(com)
+                    for row_i, ei in enumerate(com):
+                        per_env_obs[ei].append({k: v[row_i:row_i + 1] for k, v in obs_c.items()})
+                        per_env_act[ei].append(0)
+                        per_env_q[ei].append(None)
+                        per_env_has_pol[ei].append(False)
+                    goals = compute_shadow_goals(menv, com, macro_net if use_shadow else None, fast=True, dev=dev, amp=amp)
+                    backend.resolve(menv, com, goals=goals)
+            step += 1
+    finally:
+        if use_stream:
+            backend.stream_clear()
 
     s = menv.summary()
     won = s["won"].astype(bool)
@@ -188,16 +220,30 @@ def train(a) -> None:
         backend = RealCombatBackend(
             cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
             cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, conf_skip=a.conf_skip, sh=a.sh,
-            boss_leaf_turns=a.boss_leaf_turns, boss_futures=a.boss_futures,
+            leaf_turns=a.leaf_turns, boss_leaf_turns=a.boss_leaf_turns, boss_futures=a.boss_futures,
             boss_exact_turn=a.boss_exact_turn, boss_conf_skip=a.boss_conf_skip,
-            boss_use_roll_net=a.boss_use_roll_net, force_potions=True, dev=DEV,
+            boss_use_roll_net=a.boss_use_roll_net, compile_net=a.compile_net, force_potions=True, dev=DEV,
         )
         eval_backend = RealCombatBackend(
-            cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
-            cover=True, futures=max(a.futures, 32), exact_turn=True, conf_skip=1.0, sh=False,
-            boss_leaf_turns=2, boss_futures=max(a.boss_futures, 64),
-            boss_exact_turn=True, boss_conf_skip=1.0, boss_use_roll_net=False, force_potions=True, dev=DEV,
+            cnet, mode=a.combat_mode, roll_net=(None if a.strong_eval else rnet), M=a.M, K=a.K, roots=a.roots,
+            cover=(True if a.strong_eval else a.cover),
+            futures=(max(a.futures, 64) if a.strong_eval else a.futures),
+            exact_turn=(True if a.strong_eval else a.exact_turn),
+            conf_skip=(1.0 if a.strong_eval else a.conf_skip), sh=False,
+            leaf_turns=(2 if a.strong_eval else a.leaf_turns),
+            boss_leaf_turns=(2 if a.strong_eval else a.boss_leaf_turns),
+            boss_futures=(max(a.boss_futures, 64) if a.strong_eval else a.boss_futures),
+            boss_exact_turn=(True if a.strong_eval else a.boss_exact_turn),
+            boss_conf_skip=(1.0 if a.strong_eval else a.boss_conf_skip),
+            boss_use_roll_net=(False if a.strong_eval else a.boss_use_roll_net),
+            compile_net=a.compile_net, force_potions=True, dev=DEV,
         ) if a.strong_eval else backend
+        if backend.fs is not None and eval_backend is not backend and eval_backend.fs is not None:
+            eval_backend.fs._graphs = backend.fs._graphs
+            eval_backend.fs._pool = backend.fs._pool
+            if eval_backend.boss_fs is not None:
+                eval_backend.boss_fs._graphs = backend.fs._graphs
+                eval_backend.boss_fs._pool = backend.fs._pool
     crn = CRNSearch(net, backend=backend, oracle=oracle, M=a.crn_m, K=a.crn_k, horizon=a.crn_horizon, dev=DEV, amp=use_amp) if a.crn_frac > 0 else None
 
     all_snaps = json.load(open(a.backplay)) if a.backplay else []
@@ -375,6 +421,8 @@ def main():
     ap.add_argument("--cover", action="store_true")
     ap.add_argument("--futures", type=int, default=32)
     ap.add_argument("--conf-skip", type=float, default=1.0)
+    ap.add_argument("--leaf-turns", type=int, default=2)
+    ap.add_argument("--compile-net", action="store_true")
     ap.add_argument("--boss-futures", type=int, default=0)
     ap.add_argument("--boss-leaf-turns", type=int, default=2)
     ap.add_argument("--boss-exact-turn", action=argparse.BooleanOptionalAction, default=True)

@@ -105,6 +105,28 @@ class RealCombatBackend:
         self.n_greedy = 0
         self.n_search = 0
 
+    @property
+    def supports_streaming(self) -> bool:
+        return self.mode == "search" and self.fs is not None and self.boss_fs is None
+
+    def stream_open(self) -> None:
+        assert self.fs is not None
+        self.fs.stream_open()
+
+    def stream_clear(self) -> None:
+        if self.fs is not None:
+            self.fs.stream_clear()
+
+    def stream_enqueue(self, menv: sts2.BatchMacroEnv, combat_idxs: list[int], goals: dict[str, np.ndarray] | None = None) -> int:
+        assert self.fs is not None
+        n = self.fs.stream_enqueue(menv, combat_idxs, goals=goals)
+        self.n_search += n
+        return n
+
+    def stream_step_until_done(self) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray]:
+        assert self.fs is not None
+        return self.fs.stream_step_until_done()
+
     def _get_runner(self, E_b: int, L_b: int, dec_mode: int) -> BucketedGraphRunner:
         key = (E_b, L_b, dec_mode)
         r = self._graphs.get(key)

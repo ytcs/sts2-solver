@@ -69,27 +69,63 @@ def eval_macro(
 
     t0 = time.time()
     step = 0
-    while step < 2500:
-        mac, com, done = menv.stages()
-        if len(done) == n:
-            break
-        if mac:
-            if oracle is not None:
-                oracle.attach(menv, mac)
-            if decision_mode == "afterstate" and af is not None:
-                acts, _ = af.select(menv, mac)
-            elif decision_mode == "crn" and crn is not None:
-                acts, _, _ = crn.search(menv, mac, seed=seed + step * 31)
-            else:
-                obs = menv.encode_indices(mac)
-                summ = menv.summary()
-                lg = runner.eval_policy(obs)
-                acts = pick_actions(lg, obs["opt_mask"], obs["opt_kind"], summ["screen"][mac], greedy=True)
-            menv.step_indices(mac, acts)
-        elif com:
-            goals = compute_shadow_goals(menv, com, macro_net if use_shadow else None, fast=False, dev=dev, amp=use_amp, runner=runner if use_shadow else None)
-            backend.resolve(menv, com, goals=goals)
-        step += 1
+    if getattr(backend, "supports_streaming", False) and decision_mode != "crn":
+        backend.stream_open()
+        in_flight: set[int] = set()
+        try:
+            while step < 25000:
+                mac, com, done = menv.stages()
+                if len(done) == n:
+                    break
+                if mac:
+                    if oracle is not None:
+                        oracle.attach(menv, mac)
+                    if decision_mode == "afterstate" and af is not None:
+                        acts, _ = af.select(menv, mac)
+                    else:
+                        obs = menv.encode_indices(mac)
+                        summ = menv.summary()
+                        lg = runner.eval_policy(obs)
+                        acts = pick_actions(lg, obs["opt_mask"], obs["opt_kind"], summ["screen"][mac], greedy=True)
+                    menv.step_indices(mac, acts)
+                    step += 1
+                    continue
+                new_com = [ei for ei in com if ei not in in_flight]
+                if new_com:
+                    goals = compute_shadow_goals(menv, new_com, macro_net if use_shadow else None, fast=False, dev=dev, amp=use_amp, runner=runner if use_shadow else None)
+                    backend.stream_enqueue(menv, new_com, goals=goals)
+                    in_flight.update(new_com)
+                if not in_flight:
+                    break
+                done_eis, ocs, hps, det = backend.stream_step_until_done()
+                if done_eis:
+                    menv.apply_combat_rows(done_eis, ocs, hps, det)
+                    in_flight.difference_update(done_eis)
+                step += 1
+        finally:
+            backend.stream_clear()
+    else:
+        while step < 2500:
+            mac, com, done = menv.stages()
+            if len(done) == n:
+                break
+            if mac:
+                if oracle is not None:
+                    oracle.attach(menv, mac)
+                if decision_mode == "afterstate" and af is not None:
+                    acts, _ = af.select(menv, mac)
+                elif decision_mode == "crn" and crn is not None:
+                    acts, _, _ = crn.search(menv, mac, seed=seed + step * 31)
+                else:
+                    obs = menv.encode_indices(mac)
+                    summ = menv.summary()
+                    lg = runner.eval_policy(obs)
+                    acts = pick_actions(lg, obs["opt_mask"], obs["opt_kind"], summ["screen"][mac], greedy=True)
+                menv.step_indices(mac, acts)
+            elif com:
+                goals = compute_shadow_goals(menv, com, macro_net if use_shadow else None, fast=False, dev=dev, amp=use_amp, runner=runner if use_shadow else None)
+                backend.resolve(menv, com, goals=goals)
+            step += 1
 
     dt = time.time() - t0
     s = menv.summary()

@@ -77,16 +77,30 @@ def train(a) -> None:
         backend = RealCombatBackend(
             cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
             cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, conf_skip=a.conf_skip, sh=a.sh,
-            boss_leaf_turns=a.boss_leaf_turns, boss_futures=a.boss_futures,
+            leaf_turns=a.leaf_turns, boss_leaf_turns=a.boss_leaf_turns, boss_futures=a.boss_futures,
             boss_exact_turn=a.boss_exact_turn, boss_conf_skip=a.boss_conf_skip,
-            boss_use_roll_net=a.boss_use_roll_net, force_potions=True, dev=DEV,
+            boss_use_roll_net=a.boss_use_roll_net, compile_net=a.compile_net, force_potions=True, dev=DEV,
         )
         eval_backend = RealCombatBackend(
-            cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
-            cover=True, futures=max(a.futures, 32), exact_turn=True, conf_skip=1.0, sh=False,
-            boss_leaf_turns=2, boss_futures=max(a.boss_futures, 64),
-            boss_exact_turn=True, boss_conf_skip=1.0, boss_use_roll_net=False, force_potions=True, dev=DEV,
-        ) if a.strong_eval else backend
+            cnet, mode=a.combat_mode, roll_net=(None if a.strong_eval else rnet), M=a.M, K=a.K, roots=a.roots,
+            cover=(True if a.strong_eval else a.cover),
+            futures=(max(a.futures, 64) if a.strong_eval else a.futures),
+            exact_turn=(True if a.strong_eval else a.exact_turn),
+            conf_skip=(1.0 if a.strong_eval else a.conf_skip), sh=False,
+            leaf_turns=(2 if a.strong_eval else a.leaf_turns),
+            boss_leaf_turns=(2 if a.strong_eval else a.boss_leaf_turns),
+            boss_futures=(max(a.boss_futures, 64) if a.strong_eval else a.boss_futures),
+            boss_exact_turn=(True if a.strong_eval else a.boss_exact_turn),
+            boss_conf_skip=(1.0 if a.strong_eval else a.boss_conf_skip),
+            boss_use_roll_net=(False if a.strong_eval else a.boss_use_roll_net),
+            compile_net=a.compile_net, force_potions=True, dev=DEV,
+        )
+        if backend.fs is not None and eval_backend.fs is not None:
+            eval_backend.fs._graphs = backend.fs._graphs
+            eval_backend.fs._pool = backend.fs._pool
+            if eval_backend.boss_fs is not None:
+                eval_backend.boss_fs._graphs = backend.fs._graphs
+                eval_backend.boss_fs._pool = backend.fs._pool
 
     snaps = json.load(open(a.backplay)) if a.backplay else None
     if snaps is not None and a.act is not None:
@@ -113,6 +127,11 @@ def train(a) -> None:
 
     if snaps:
         _reset_envs(list(range(N)))
+
+    use_stream = bool(getattr(backend, "supports_streaming", False))
+    in_flight: set[int] = set()
+    if use_stream:
+        backend.stream_open()
 
     best_win = -1.0
     best_score = -1.0
@@ -199,8 +218,21 @@ def train(a) -> None:
                 n_steps += len(mac)
                 menv.step_indices(mac, act_np.astype(np.int32))
             elif com:
-                goals = compute_shadow_goals(menv, com, net if a.use_shadow else None, fast=True, dev=DEV, amp=use_amp)
-                backend.resolve(menv, com, goals=goals)
+                if use_stream:
+                    new_com = [ei for ei in com if ei not in in_flight]
+                    if new_com:
+                        goals = compute_shadow_goals(menv, new_com, net if a.use_shadow else None, fast=True, dev=DEV, amp=use_amp)
+                        backend.stream_enqueue(menv, new_com, goals=goals)
+                        in_flight.update(new_com)
+                    if not in_flight:
+                        break
+                    done_eis, ocs, hps, det = backend.stream_step_until_done()
+                    if done_eis:
+                        menv.apply_combat_rows(done_eis, ocs, hps, det)
+                        in_flight.difference_update(done_eis)
+                else:
+                    goals = compute_shadow_goals(menv, com, net if a.use_shadow else None, fast=True, dev=DEV, amp=use_amp)
+                    backend.resolve(menv, com, goals=goals)
             else:
                 break
 
@@ -364,6 +396,8 @@ def main():
     ap.add_argument("--boss-conf-skip", type=float, default=1.0)
     ap.add_argument("--boss-use-roll-net", action="store_true")
     ap.add_argument("--conf-skip", type=float, default=1.0)
+    ap.add_argument("--leaf-turns", type=int, default=2)
+    ap.add_argument("--compile-net", action="store_true")
     ap.add_argument("--init-logit-scale", type=float, default=1.0, help="Sharpen label-smoothed BC logits on init (>1.0 cuts rollout blunders)")
     ap.add_argument("--strong-eval", action="store_true", help="Evaluate with full exact_turn leaf_turns=2 boss_fs even when train uses fast search")
     ap.add_argument("--eval-afterstate-too", action="store_true", help="Also report Afterstate eval once V_macro vstd >= 0.10")

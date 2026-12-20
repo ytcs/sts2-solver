@@ -117,6 +117,10 @@ class _SearchGraphFn:
         srows = torch.full((self.cap(B),), -1, dtype=torch.long, device=DEV) if self.full is not None else None
         args = (sobs, smask) + ((su,) if self.with_u else ()) + ((sg,) if sg is not None else ()) + ((srows,) if srows is not None else ())
         fn_b = self._compiled_fn if (self._compiled_fn is not None and B >= self.compile_min_b) else self.fn
+        if fn_b is self._compiled_fn:
+            for t in (sobs, smask, su, sg):
+                if t is not None:
+                    torch._dynamo.mark_dynamic(t, 0)
         st = torch.cuda.Stream()
         st.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(st), torch.no_grad():
@@ -158,7 +162,7 @@ class _SearchGraphFn:
         return out
 
     @torch.no_grad()
-    def call_host_direct(self, host_obs, host_mask, host_u, host_out, g_in=None, rk=None, flip_out: bool = False) -> bool:
+    def call_host_direct(self, host_obs, host_mask, host_u, host_out, g_flat_t=None, scen_idx=None, rk=None, flip_out: bool = False) -> bool:
         """Zero-copy single-bucket H2D -> graph sobs -> replay -> D2H (no intermediate GPU obs alloc or D2D copy)."""
         n = len(host_obs)
         if n == 0 or n > self.buckets[-1]:
@@ -181,8 +185,10 @@ class _SearchGraphFn:
             smask[:n].copy_(host_mask, non_blocking=True)
         if su is not None and host_u is not None:
             su[:n].copy_(host_u, non_blocking=True)
-        if sg is not None and g_in is not None:
-            sg[:n].copy_(g_in)
+        if sg is not None:
+            if g_flat_t is None or scen_idx is None:
+                return False
+            torch.index_select(g_flat_t, 0, scen_idx, out=sg[:n])
         g.replay()
         res = out[:n].flip(0) if flip_out else out[:n]
         host_out[:n].copy_(res, non_blocking=True)
@@ -338,6 +344,7 @@ class FastSearch:
         self.val_w = NC if self.dist else 1
         self._runs: list = []
         self._bufs: list[_HostBuffers] = []
+        self._stream_groups: list[dict] | None = None
         self.amp = bool(amp and self.cuda)
         self.clairvoyant = bool(clairvoyant)
         self._graphs: dict = {}
@@ -359,12 +366,14 @@ class FastSearch:
             fns.append(self._val_graph(g_dim=g_dim, leaf_extra=leaf_extra, E_cap=E_c, L_cap=L_c))
         rows = self.roots * (16 if self.cover else self.M) * max(self.K, self.futures, 1)
         top = next((B for B in BUCKETS if B >= rows), BUCKETS[-1])
-        # Warm BOTH zero_dec AND sparse-dec graphs so 0 mid-run 150ms captures occur!
+        # Warm zero_dec, sparse-dec, AND full-dec graphs so 0 mid-run 150ms captures occur!
         targets = []
         for f in fns:
             targets.append(f)
             if f.zero_dec is not None:
                 targets.append(f.zero_dec)
+            if f.full is not None:
+                targets.append(f.full)
         for fn in targets:
             for B in fn.buckets:
                 if B <= top:
@@ -555,30 +564,32 @@ class FastSearch:
                 Ev, Lv = (GRAPH_E, 64) if ((vk_arr & 4) != 0).any() else (4, 32)
                 vfn = self._val_graph(g_dim=g_dim, leaf_extra=leaf_extra, E_cap=Ev, L_cap=Lv)
                 vplan = vfn.rows_plan((vk_arr[::-1] & 2) != 0)
-            # Zero-copy fast path when single-bucket & non-split (skips 29 MB GPU obs alloc + D2D copy!)
+            # Zero-copy fast path when single-bucket & non-split (skips 29 MB GPU obs alloc + D2D copy, incl. entity_goals!)
             p_rk = calls[0][2][0] if (n_pol > 0 and len(calls) == 1 and len(calls[0][2]) == 1) else False
             pol_fast = (
                 n_pol > 0 and len(calls) == 1 and calls[0][1].all()
-                and len(calls[0][2]) == 1 and calls[0][0].g_dim == 0
+                and len(calls[0][2]) == 1
                 and ((isinstance(p_rk, str) and p_rk == "zero") or p_rk is None)
             )
             v_rk = vplan[0] if (n_val > 0 and len(vplan) == 1) else False
             val_fast = (
-                n_val > 0 and len(vplan) == 1 and vfn.g_dim == 0
+                n_val > 0 and len(vplan) == 1
                 and ((isinstance(v_rk, str) and v_rk == "zero") or v_rk is None)
             )
             if (n_pol == 0 or pol_fast) and (n_val == 0 or val_fast):
                 ok = True
                 if n_pol:
+                    p_sc = G["pol_scen_t"][:n_pol].to(DEV, non_blocking=True).long() if (calls[0][0].g_dim > 0 and g_flat_t is not None) else None
                     ok = calls[0][0].call_host_direct(
                         G["obs_t"][:n_pol], G["pol_mask_t"][:n_pol], G["pol_u_t"][:n_pol],
-                        G["pol_out_t"], rk=calls[0][2][0],
+                        G["pol_out_t"], g_flat_t=g_flat_t, scen_idx=p_sc, rk=p_rk,
                     )
                 if ok and n_val:
                     s = G["shared"]
+                    v_sc = G["val_scen_t"][:n_val].to(DEV, non_blocking=True).long().flip(0) if (vfn.g_dim > 0 and g_flat_t is not None) else None
                     ok = vfn.call_host_direct(
                         G["obs_t"][s - n_val:s], None, None,
-                        G["val_out_t"], rk=vplan[0], flip_out=True,
+                        G["val_out_t"], g_flat_t=g_flat_t, scen_idx=v_sc, rk=v_rk, flip_out=True,
                     )
                 if ok:
                     G["event"].record()
@@ -804,6 +815,174 @@ class FastSearch:
                 G["g_flat_t"] = g_flat_t[li_t] if g_flat_t is not None else None
             groups.append(G)
         return self._drive_groups(groups, nj, goals_t, g_flat_t, leaf_extra)
+
+    def stream_open(self, n_groups: int | None = None, leaf_extra: bool | None = None) -> None:
+        """Open (or reset) persistent streaming Rust SearchEngines for zero-wave-barrier macro runs."""
+        ng = max(1, int(self.groups if n_groups is None else n_groups))
+        is_eg = bool(getattr(self.net, "entity_goals", False) or getattr(self.roll_net, "entity_goals", False))
+        if leaf_extra is None:
+            leaf_extra = bool(self.dist and getattr(self.net, "entity_goals", False) and H.WORTH_EXTRA)
+        stream_val_w = (NC + 1) if leaf_extra else self.val_w
+        if (
+            self._stream_groups is not None
+            and len(self._stream_groups) == ng
+            and getattr(self, "_stream_val_w", None) == stream_val_w
+        ):
+            self.stream_clear()
+            return
+        self._stream_val_w = stream_val_w
+        self._stream_leaf_extra = bool(leaf_extra)
+        self._stream_is_eg = is_eg
+        kw = self._engine_kwargs(stream_val_w, None)
+        kw.pop("record", None)
+        kw.pop("worth", None)
+        n_roots = max(1, self.roots // ng)
+        g_dim = goals_flat_dim(getattr(self.net, "n_sr", len(sts2.SETUP_RELICS))) if is_eg else 0
+        groups = []
+        for gi in range(ng):
+            eng = sts2._SearchEngine.streaming(n_roots=n_roots, threads=self.threads, **kw)
+            G = self._wrap_group(gi, eng, np.zeros(0, np.int64), stream_val_w)
+            G["in_gpu"] = False
+            G["need_kick"] = False
+            G["g_dim"] = g_dim
+            G["g_flat_buf"] = torch.zeros((256, g_dim), dtype=torch.float32, device=DEV) if is_eg else None
+            G["goals_buf"] = None
+            groups.append(G)
+        self._stream_groups = groups
+
+    def stream_clear(self) -> None:
+        if not self._stream_groups:
+            return
+        for G in self._stream_groups:
+            if G.get("in_gpu") and self.cuda:
+                G["event"].synchronize()
+            G["eng"].clear_streaming()
+            G["n_pol"] = 0
+            G["n_val"] = 0
+            G["in_gpu"] = False
+            G["need_kick"] = False
+
+    def stream_active(self) -> int:
+        if not self._stream_groups:
+            return 0
+        return sum(int(G["eng"].active_count()) for G in self._stream_groups)
+
+    def stream_enqueue(self, macro_env, idxs, worth=None, goals=None) -> int:
+        """Enqueue macro combats across persistent streaming groups, load-balanced by active count."""
+        idxs_l = [int(i) for i in idxs]
+        nj = len(idxs_l)
+        if nj == 0:
+            return 0
+        if self._stream_groups is None:
+            self.stream_open()
+        assert self._stream_groups is not None
+        max_hps = np.asarray(macro_env.summary()["max_hp"], np.float32)[idxs_l]
+        if goals is None and self._stream_is_eg:
+            goals = H.sample_goals(np.random.default_rng(0), nj, sts2.SETUP_RELICS, mode="macro")
+        wt, goals_t, g_flat_t, _, _ = self._prep_worth_goals(nj, worth, goals, max_hps=max_hps)
+        ng = len(self._stream_groups)
+        counts = [int(G["eng"].active_count()) for G in self._stream_groups]
+        buckets: list[list[int]] = [[] for _ in range(ng)]
+        for pos in range(nj):
+            gi = int(np.argmin(counts))
+            buckets[gi].append(pos)
+            counts[gi] += 1
+        total = 0
+        for gi, pos_list in enumerate(buckets):
+            if not pos_list:
+                continue
+            G = self._stream_groups[gi]
+            si0 = int(G["eng"].scen_len())
+            sub_idxs = [idxs_l[p] for p in pos_list]
+            sub_wt = np.ascontiguousarray(wt[pos_list]) if wt is not None else None
+            added = int(G["eng"].enqueue_from_macro(macro_env, sub_idxs, worth=sub_wt))
+            total += added
+            if self._stream_is_eg and g_flat_t is not None and goals_t is not None:
+                need = si0 + added
+                buf = G["g_flat_buf"]
+                if buf is None or buf.shape[0] < need:
+                    new_cap = max(256, 1 << (need - 1).bit_length())
+                    nb = torch.zeros((new_cap, G["g_dim"]), dtype=torch.float32, device=DEV)
+                    if buf is not None and si0 > 0:
+                        nb[:si0].copy_(buf[:si0])
+                    G["g_flat_buf"] = buf = nb
+                li_t = torch.as_tensor(pos_list, dtype=torch.long, device=DEV)
+                buf[si0:need].copy_(g_flat_t[li_t])
+                if not self.use_graphs:
+                    gb = G["goals_buf"]
+                    if gb is None or next(iter(gb.values())).shape[0] < need:
+                        new_cap = max(256, 1 << (need - 1).bit_length())
+                        ngb = {k: torch.zeros((new_cap,) + v.shape[1:], dtype=v.dtype, device=DEV) for k, v in goals_t.items()}
+                        if gb is not None and si0 > 0:
+                            for k in ngb:
+                                ngb[k][:si0].copy_(gb[k][:si0])
+                        G["goals_buf"] = gb = ngb
+                    for k, v in goals_t.items():
+                        gb[k][si0:need].copy_(v[li_t])
+            if not G["in_gpu"] and G["n_pol"] == 0 and G["n_val"] == 0:
+                G["need_kick"] = True
+        return total
+
+    def stream_step_until_done(self) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray]:
+        """Advance persistent streaming groups until >=1 combat finishes (or all finish), keeping GPU overlapped."""
+        assert self._stream_groups is not None
+        done_eis: list[int] = []
+        done_ocs: list[np.ndarray] = []
+        done_hps: list[np.ndarray] = []
+        done_det: list[np.ndarray] = []
+        track = bool(self._stream_is_eg)
+        le = bool(self._stream_leaf_extra)
+
+        def _collect(G) -> None:
+            eis, ocs, hps, det = G["eng"].drain_done()
+            if eis:
+                done_eis.extend(eis)
+                done_ocs.append(np.asarray(ocs, np.int8))
+                done_hps.append(np.asarray(hps, np.int32))
+                done_det.append(np.asarray(det, np.float32))
+
+        def _eval_g(G) -> None:
+            gf = G["g_flat_buf"] if track else None
+            gt = G["goals_buf"] if (track and not self.use_graphs) else None
+            self._evaluate(G, G["n_pol"], G["n_val"], goals_t=gt, g_flat_t=gf, leaf_extra=le)
+
+        for G in self._stream_groups:
+            if G["need_kick"]:
+                G["need_kick"] = False
+                if G["eng"].active_count() > 0:
+                    G["n_pol"], G["n_val"] = self._advance(G, None, None, track_scen=track)
+                    _collect(G)
+                    if G["n_pol"] > 0 or G["n_val"] > 0:
+                        _eval_g(G)
+                        G["in_gpu"] = True
+
+        while not done_eis:
+            any_work = False
+            for G in self._stream_groups:
+                if G["in_gpu"]:
+                    any_work = True
+                    if self.cuda:
+                        G["event"].synchronize()
+                    G["in_gpu"] = False
+                    npol, nval = G["n_pol"], G["n_val"]
+                    G["n_pol"], G["n_val"] = self._advance(G, G["pol_out"][:npol], G["val_out"][:nval].reshape(-1), track_scen=track)
+                    _collect(G)
+                    if G["n_pol"] > 0 or G["n_val"] > 0:
+                        _eval_g(G)
+                        G["in_gpu"] = True
+                elif G["eng"].active_count() > 0:
+                    any_work = True
+                    G["n_pol"], G["n_val"] = self._advance(G, None, None, track_scen=track)
+                    _collect(G)
+                    if G["n_pol"] > 0 or G["n_val"] > 0:
+                        _eval_g(G)
+                        G["in_gpu"] = True
+            if not any_work:
+                break
+
+        if not done_eis:
+            return [], np.zeros(0, np.int8), np.zeros(0, np.int32), np.zeros((0, sts2.DETAILS_COLS), np.float32)
+        return done_eis, np.concatenate(done_ocs), np.concatenate(done_hps), np.concatenate(done_det, axis=0)
 
     def _wrap_group(self, gi: int, eng, idx: np.ndarray, run_val_w: int) -> dict:
         shared = eng.shared_rows()
