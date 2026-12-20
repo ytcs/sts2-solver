@@ -162,6 +162,12 @@ impl BatchMacroEnvPy {
         Ok((pl_to_pydict(py, pl)?, ProbeMetaBatchPy { metas }))
     }
 
+    fn encode_pending_combats<'py>(&self, py: Python<'py>, idxs: Vec<usize>) -> PyResult<Bound<'py, PyDict>> {
+        let inner = &self.inner;
+        let pl = py.detach(|| inner.encode_pending_combats(&idxs));
+        pl_to_pydict(py, pl)
+    }
+
     /// Fork all deterministic afterstates `s'_a` in Rust (`<1 µs/afterstate`) and return
     /// `(obs_dict, oracle_probes_dict, probe_meta, parent_pos, opt_idx, done_flags, won_flags)`.
     #[allow(clippy::type_complexity)]

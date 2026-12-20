@@ -37,13 +37,13 @@ def ppo_clip_loss(adv: torch.Tensor, new_lp: torch.Tensor, old_lp: torch.Tensor,
     return surr.mean(), kl.mean(), clipfrac.mean()
 
 
-def branchless_group_norm(values: torch.Tensor, group_ids: torch.Tensor, mask: torch.Tensor, n_groups: int = 6, min_count: int = 16) -> torch.Tensor:
+def branchless_group_norm(values: torch.Tensor, group_ids: torch.Tensor, mask: torch.Tensor, n_groups: int = 6, min_count: int = 16, std_floor: float = 0.05) -> torch.Tensor:
     """Zero-sync GPU per-group normalization (eliminates 13 blocking `.item()` CUDA syncs/minibatch!)."""
     m_f = mask.float()
     g_cnt = m_f.sum().clamp(min=1.0)
     g_mean = (values * m_f).sum() / g_cnt
     g_var = (((values - g_mean) ** 2) * m_f).sum() / g_cnt
-    g_std = g_var.sqrt() + 1e-8
+    g_std = g_var.sqrt().clamp(min=std_floor)
 
     gid = group_ids.long().clamp(0, n_groups - 1)
     cnt = torch.zeros(n_groups, device=values.device, dtype=torch.float32)
@@ -55,7 +55,7 @@ def branchless_group_norm(values: torch.Tensor, group_ids: torch.Tensor, mask: t
 
     safe_c = cnt.clamp(min=1.0)
     mean_g = s1 / safe_c
-    std_g = (s2 / safe_c - mean_g * mean_g).clamp(min=0.0).sqrt() + 1e-8
+    std_g = (s2 / safe_c - mean_g * mean_g).clamp(min=0.0).sqrt().clamp(min=std_floor)
     use_g = cnt >= float(min_count)
     eff_mean = torch.where(use_g, mean_g, g_mean)[gid]
     eff_std = torch.where(use_g, std_g, g_std)[gid]

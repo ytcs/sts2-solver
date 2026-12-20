@@ -485,6 +485,16 @@ pub fn encode_oracle_probes(envs: &[&MacroRunEnv]) -> (PredLiteFlat, Vec<ProbeMe
     (out, metas)
 }
 
+/// Encode exact pending-combat `PredLiteFlat` rows (1 row/env, exact `pc.encounter` ID) for zero-JSON oracle calibration & exact surrogate rollouts.
+pub fn encode_pending_combats(envs: &[&MacroRunEnv]) -> PredLiteFlat {
+    let mut out = PredLiteFlat::alloc(envs.len());
+    for (row, e) in envs.iter().enumerate() {
+        let enc_id = e.pending_combat.as_ref().map(|p| p.encounter).unwrap_or(CANON_HALLWAY[e.act_idx as usize]);
+        write_pl_row(&mut out, row, e, enc_id, e.act, e.floor, e.hp, true);
+    }
+    out
+}
+
 /// Build fixed shadow-pricing counterfactuals for combat envs (post-Boss-#1 `boss_phase=1`, post-Act-Boss act/floor advance!).
 pub fn build_shadow_specs(envs: &[&MacroRunEnv], fast: bool) -> (Vec<usize>, Vec<StateOverride>, Vec<(usize, u8, u8)>, Vec<u8>, Vec<u8>) {
     const HP_KNOT_X: [f32; 8] = [0.05, 0.15, 0.25, 0.40, 0.55, 0.70, 0.85, 1.00];

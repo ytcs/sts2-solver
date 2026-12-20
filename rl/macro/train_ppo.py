@@ -25,7 +25,7 @@ from rl.common.ema import EMA
 from rl.common.losses import branchless_group_norm, cosine_lr, kl_anchor_loss, masked_logp, ppo_clip_loss, z_loss
 from .backends import OracleCombatBackend, RealCombatBackend
 from .eval import eval_macro, format_macro_report
-from .models import CHARACTERS, CompiledMacroRunner, load_macro, load_pred_lite
+from .models import CHARACTERS, CompiledMacroRunner, MAX_POTIONS, load_macro, load_pred_lite, snap_k_pack
 from .oracle import CombatOracle
 from .shadow import compute_shadow_goals
 
@@ -166,6 +166,36 @@ def train(a) -> None:
     if use_stream:
         backend.stream_open()
 
+    # Optional zero-JSON real-combat oracle logger (--log-oracle-npz)
+    orac_pending: dict[int, dict[str, np.ndarray]] = {}
+    orac_pl_rows: list[dict[str, np.ndarray]] = []
+    orac_oc_rows: list[np.ndarray] = []
+    orac_hp_rows: list[np.ndarray] = []
+    orac_pk_rows: list[np.ndarray] = []
+    _off_pot = 16 + len(sts2.SETUP_RELICS)
+
+    def _record_oracle_done(done_eis: list[int], ocs: np.ndarray, hps: np.ndarray, det: np.ndarray) -> None:
+        if not a.log_oracle_npz:
+            return
+        for k, ei in enumerate(done_eis):
+            row_pl = orac_pending.pop(ei, None)
+            if row_pl is None:
+                continue
+            orac_pl_rows.append(row_pl)
+            orac_oc_rows.append(np.array([int(ocs[k])], dtype=np.int8))
+            orac_hp_rows.append(np.array([int(hps[k])], dtype=np.int32))
+            # Determine which input potion slots survived (multiset match against det[k, _off_pot:_off_pot+MAX_POTIONS])
+            end_pids = [int(round(float(det[k, _off_pot + j]))) for j in range(MAX_POTIONS)]
+            end_pids = [p for p in end_pids if p >= 0]
+            pk = np.zeros((1, MAX_POTIONS), dtype=np.float32)
+            in_pids = row_pl["pot_id"][0]
+            for j in range(MAX_POTIONS):
+                pid = int(in_pids[j]) - 1
+                if pid >= 0 and pid in end_pids:
+                    pk[0, j] = 1.0
+                    end_pids.remove(pid)
+            orac_pk_rows.append(pk)
+
     # Persistent per-env episode buffers for --episodic (complete-episode MC credit assignment, zero horizon truncation)
     ep_buf: list[list[tuple[dict[str, np.ndarray], int, float, bool, int, int]]] = [[] for _ in range(N)]
 
@@ -263,7 +293,7 @@ def train(a) -> None:
                 obs = menv.encode_indices(mac)
                 with torch.no_grad(), amp_ctx(use_amp, DEV):
                     bt = to_device(obs, DEV)
-                    lg, vl = net(bt, policy=True)
+                    lg, vl = net(bt, policy=True, k_pack=snap_k_pack(obs))
                 lp = masked_logp(lg, bt["opt_mask"])
                 probs = lp.exp().clamp(min=0)
                 act = torch.multinomial(probs, 1).squeeze(1)
@@ -304,6 +334,10 @@ def train(a) -> None:
                 if use_stream:
                     new_com = [ei for ei in com if ei not in in_flight]
                     if new_com:
+                        if a.log_oracle_npz:
+                            pl_c = menv.encode_pending_combats(new_com)
+                            for rk, ei in enumerate(new_com):
+                                orac_pending[ei] = {k: v[rk:rk + 1] for k, v in pl_c.items()}
                         goals = compute_shadow_goals(menv, new_com, net if a.use_shadow else None, fast=True, dev=DEV, amp=use_amp)
                         backend.stream_enqueue(menv, new_com, goals=goals)
                         in_flight.update(new_com)
@@ -311,6 +345,7 @@ def train(a) -> None:
                         break
                     done_eis, ocs, hps, det = backend.stream_step_until_done(min_done=max(1, min(16, len(in_flight) // 4)))
                     if done_eis:
+                        _record_oracle_done(done_eis, ocs, hps, det)
                         menv.apply_combat_rows(done_eis, ocs, hps, det)
                         in_flight.difference_update(done_eis)
                 else:
@@ -377,11 +412,11 @@ def train(a) -> None:
             ret_f = torch.from_numpy(ret_np).to(DEV)
             valid_f = torch.from_numpy(valid_np_all).to(DEV)
             if mixed_mode:
-                grp_f = torch.from_numpy(cid_np_all * 3 + sact_np_all).to(DEV)
-                adv_norm = branchless_group_norm(adv_t, grp_f, valid_f, n_groups=len(CHARACTERS) * 3)
+                sact_f = torch.from_numpy(sact_np_all).to(DEV)
+                adv_norm = branchless_group_norm(adv_t, sact_f, valid_f, n_groups=3, min_count=32, std_floor=0.05)
             else:
                 cid_f = torch.from_numpy(cid_np_all).to(DEV)
-                adv_norm = branchless_group_norm(adv_t, cid_f, valid_f, n_groups=len(CHARACTERS))
+                adv_norm = branchless_group_norm(adv_t, cid_f, valid_f, n_groups=len(CHARACTERS), min_count=16, std_floor=0.05)
 
         act_f = torch.from_numpy(act_np_all).to(DEV)
         old_lp_f = torch.from_numpy(lp_np_all).to(DEV)
@@ -468,6 +503,14 @@ def train(a) -> None:
                 print(f"EARLY STOP at upd {upd}: no eval improvement for {no_imp} consecutive evals (best_win={best_win * 100:.1f}%)", flush=True)
                 break
 
+    if a.log_oracle_npz and orac_pl_rows:
+        out_d = {k: np.concatenate([r[k] for r in orac_pl_rows], axis=0) for k in orac_pl_rows[0].keys()}
+        out_d["oc"] = np.concatenate(orac_oc_rows, axis=0)
+        out_d["hp_end"] = np.concatenate(orac_hp_rows, axis=0)
+        out_d["pot_kept"] = np.concatenate(orac_pk_rows, axis=0)
+        np.savez_compressed(a.log_oracle_npz, **out_d)
+        print(f"logged {len(out_d['oc'])} real combats -> {a.log_oracle_npz}", flush=True)
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -483,6 +526,7 @@ def main():
     ap.add_argument("--mix-frac-a3", type=float, default=0.0, help="Fraction of envs running --mix-a3")
     ap.add_argument("--prog-mode", choices=["legacy", "scaling"], default="legacy", help="Progress reward shape on losses ('scaling' gives 0 for Act-1/Act-2 survival)")
     ap.add_argument("--episodic", action="store_true", help="Buffer complete episodes across updates and train on exact MC terminal returns (zero horizon truncation)")
+    ap.add_argument("--log-oracle-npz", default=None, help="Log real searched combats directly to zero-JSON .npz for PredLite calibration")
     ap.add_argument("--act", type=int, default=None)
     ap.add_argument("--single-boss", action="store_true")
     ap.add_argument("--out", required=True)

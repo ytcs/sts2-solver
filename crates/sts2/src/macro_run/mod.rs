@@ -103,6 +103,11 @@ impl BatchMacroEnv {
         encode_oracle_probes(&refs)
     }
 
+    pub fn encode_pending_combats(&self, idxs: &[usize]) -> PredLiteFlat {
+        let refs: Vec<&MacroRunEnv> = idxs.iter().map(|&i| &self.envs[i]).collect();
+        encode_pending_combats(&refs)
+    }
+
     /// Fork deterministic afterstates `s'_a` for every legal option of each env in `idxs` (`<1 µs/afterstate`!).
     /// Returns `(afterstate_envs, parent_pos, opt_idx)` so caller can evaluate `CombatOracle(s'_a)` + `V_macro(s'_a)`.
     pub fn fork_afterstates(&self, idxs: &[usize]) -> (Vec<MacroRunEnv>, Vec<usize>, Vec<usize>) {

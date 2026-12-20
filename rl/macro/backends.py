@@ -262,11 +262,9 @@ class OracleCombatBackend:
     def resolve(self, menv: sts2.BatchMacroEnv, combat_idxs: list[int], goals: dict[str, np.ndarray] | None = None) -> None:
         if not combat_idxs:
             return
-        pl_dict, _ = menv.encode_oracle_probes(combat_idxs)
-        obs = menv.encode_indices(combat_idxs)
+        pl_dict = menv.encode_pending_combats(combat_idxs)
         n = len(combat_idxs)
         P_all, PK_all, _, _ = self.oracle.predict_batch(pl_dict)
-        meta = {ei: (k, act, bp) for ei, k, act, bp in menv.pending_combat_meta(combat_idxs)}
         summ = menv.summary()
         ocs = np.empty(n, np.int8)
         hps = np.empty(n, np.int32)
@@ -277,22 +275,9 @@ class OracleCombatBackend:
         det[:, 16:off_pot] = -1.0
         det[:, off_pot:off_pot + MAX_POTIONS] = -1.0
         pot_ids = pl_dict["pot_id"]
-        cursor = 0
         for i, ei in enumerate(combat_idxs):
-            k, _, _ = meta.get(ei, (0, 0, 0))
-            el_len = max(1, int((obs["rem_elite_id"][i] > 0).sum()))
-            hp_cur = int(summ["hp"][ei])
             mhp_cur = max(1, int(summ["max_hp"][ei]))
-            has_heal = int(hp_cur < mhp_cur)
-            if k == 0:
-                base_row = cursor
-            elif k == 1:
-                base_row = cursor + 1 + int(self.rng.integers(0, el_len))
-            else:
-                base_row = cursor + 1 + el_len
-            cursor += 3 + el_len + 2 * has_heal
-            base_row = min(len(P_all) - 1, base_row)
-            p = P_all[base_row]
+            p = P_all[i]
             p = p / max(float(p.sum()), 1e-8)
             cls = int(self.rng.choice(len(p), p=p))
             if cls == 0:
@@ -304,8 +289,8 @@ class OracleCombatBackend:
             # Sample per-slot potion survival from calibrated PredLiteNet PK head
             out_slot = 0
             for j in range(MAX_POTIONS):
-                pid = int(pot_ids[base_row, j]) - 1
-                if pid >= 0 and float(self.rng.random()) < float(PK_all[base_row, j]):
+                pid = int(pot_ids[i, j]) - 1
+                if pid >= 0 and float(self.rng.random()) < float(PK_all[i, j]):
                     det[i, off_pot + out_slot] = float(pid)
                     out_slot += 1
         menv.apply_combat_rows(combat_idxs, ocs, hps, det)
