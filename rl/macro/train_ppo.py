@@ -166,6 +166,9 @@ def train(a) -> None:
     if use_stream:
         backend.stream_open()
 
+    # Persistent per-env episode buffers for --episodic (complete-episode MC credit assignment, zero horizon truncation)
+    ep_buf: list[list[tuple[dict[str, np.ndarray], int, float, bool, int, int]]] = [[] for _ in range(N)]
+
     best_win = -1.0
     best_score = -1.0
     no_imp = 0
@@ -183,6 +186,7 @@ def train(a) -> None:
         chunks_valid: list[np.ndarray] = []
         chunks_cid: list[np.ndarray] = []
         chunks_sact: list[np.ndarray] = []
+        done_ep_ret: list[np.ndarray] = []
         env_gidx: list[list[int]] = [[] for _ in range(N)]
         env_rew: list[list[float]] = [[] for _ in range(N)]
         env_done: list[list[float]] = [[] for _ in range(N)]
@@ -192,7 +196,7 @@ def train(a) -> None:
         ep_by_act = [[0, 0, 0, 0] for _ in range(3)]  # [tot, win, reach_a2, reach_a3]
 
         def _handle_done(done_idxs: list[int]) -> None:
-            nonlocal ep_wins, ep_tot
+            nonlocal ep_wins, ep_tot, n_steps
             s = menv.summary()
             for ei in done_idxs:
                 ep_tot += 1
@@ -227,7 +231,23 @@ def train(a) -> None:
                             r_term = a.prog_rew * (0.30 * ac + 0.25 * min(bp, 1) + 0.15 * min(1.0, max(0.0, fl / 48.0)))
                 else:
                     r_term = 0.0
-                if env_rew[ei]:
+                if a.episodic:
+                    buf = ep_buf[ei]
+                    ep_buf[ei] = []
+                    if buf:
+                        L = len(buf)
+                        ep_obs_cat = {k: np.concatenate([st[0][k] for st in buf], axis=0) for k in buf[0][0].keys()}
+                        chunks_obs.append(ep_obs_cat)
+                        chunks_act.append(np.array([st[1] for st in buf], dtype=np.int64))
+                        chunks_lp.append(np.array([st[2] for st in buf], dtype=np.float32))
+                        chunks_valid.append(np.array([st[3] for st in buf], dtype=np.bool_))
+                        chunks_cid.append(np.array([st[4] for st in buf], dtype=np.int64))
+                        chunks_sact.append(np.array([st[5] for st in buf], dtype=np.int64))
+                        # Exact discounted Monte-Carlo terminal return for EVERY step from Floor 1 to terminal!
+                        pows = (a.gamma ** np.arange(L - 1, -1, -1, dtype=np.float32))
+                        done_ep_ret.append((pows * float(r_term)).astype(np.float32))
+                        n_steps += L
+                elif env_rew[ei]:
                     env_rew[ei][-1] += r_term
                     env_done[ei][-1] = 1.0
             _reset_envs(done_idxs)
@@ -253,20 +273,32 @@ def train(a) -> None:
                 valid_np = (obs["opt_mask"].sum(axis=1) >= 2).astype(np.bool_)
                 cid_np = obs["char_id"].astype(np.int64)
 
-                base_off = n_steps
-                chunks_obs.append(obs)
-                chunks_act.append(act_np)
-                chunks_lp.append(lp_np)
-                chunks_val.append(val_np)
-                chunks_valid.append(valid_np)
-                chunks_cid.append(cid_np)
-                chunks_sact.append(slot_start_act[mac])
-                for row_k, ei in enumerate(mac):
-                    env_gidx[ei].append(base_off + row_k)
-                    env_rew[ei].append(0.0)
-                    env_done[ei].append(0.0)
-                    env_val[ei].append(float(val_np[row_k]))
-                n_steps += len(mac)
+                if a.episodic:
+                    for row_k, ei in enumerate(mac):
+                        obs_row = {k: v[row_k:row_k + 1] for k, v in obs.items()}
+                        ep_buf[ei].append((
+                            obs_row,
+                            int(act_np[row_k]),
+                            float(lp_np[row_k]),
+                            bool(valid_np[row_k]),
+                            int(cid_np[row_k]),
+                            int(slot_start_act[ei]),
+                        ))
+                else:
+                    base_off = n_steps
+                    chunks_obs.append(obs)
+                    chunks_act.append(act_np)
+                    chunks_lp.append(lp_np)
+                    chunks_val.append(val_np)
+                    chunks_valid.append(valid_np)
+                    chunks_cid.append(cid_np)
+                    chunks_sact.append(slot_start_act[mac])
+                    for row_k, ei in enumerate(mac):
+                        env_gidx[ei].append(base_off + row_k)
+                        env_rew[ei].append(0.0)
+                        env_done[ei].append(0.0)
+                        env_val[ei].append(float(val_np[row_k]))
+                    n_steps += len(mac)
                 menv.step_indices(mac, act_np.astype(np.int32))
             elif com:
                 if use_stream:
@@ -292,42 +324,54 @@ def train(a) -> None:
         if done:
             _handle_done(done)
 
-        # Bootstrap final value & compute exact per-env GAE
+        # Bootstrap final value & compute exact per-env GAE (or exact full-episode MC in --episodic mode)
         M = n_steps
         flat_obs = {k: np.concatenate([c[k] for c in chunks_obs], axis=0) for k in chunks_obs[0].keys()}
         act_np_all = np.concatenate(chunks_act, axis=0)
         lp_np_all = np.concatenate(chunks_lp, axis=0)
-        val_np_all = np.concatenate(chunks_val, axis=0)
         valid_np_all = np.concatenate(chunks_valid, axis=0)
         cid_np_all = np.concatenate(chunks_cid, axis=0)
         sact_np_all = np.concatenate(chunks_sact, axis=0)
 
         with torch.no_grad():
-            all_idx = list(range(N))
-            if oracle is not None:
-                oracle.attach(menv, all_idx)
-            last_obs = menv.encode_indices(all_idx)
-            with amp_ctx(use_amp, DEV):
-                _, last_vl = net(to_device(last_obs, DEV), policy=False, state_only=True)
-            last_v = torch.sigmoid(last_vl.float()).cpu().numpy()
+            if a.episodic:
+                ret_np = np.clip(np.concatenate(done_ep_ret, axis=0), 0.0, 1.0).astype(np.float32)
+                # Fresh critic baseline V(s_t) under current weights (zero staleness, zero truncation bias)
+                val_curr = np.empty(M, np.float32)
+                for b0 in range(0, M, a.mb):
+                    b1 = min(M, b0 + a.mb)
+                    bt_v = to_device({k: v[b0:b1] for k, v in flat_obs.items()}, DEV)
+                    with amp_ctx(use_amp, DEV):
+                        _, vl_c = net(bt_v, policy=False, state_only=True)
+                    val_curr[b0:b1] = torch.sigmoid(vl_c.float()).cpu().numpy()
+                adv_np = (ret_np - val_curr).astype(np.float32)
+            else:
+                val_np_all = np.concatenate(chunks_val, axis=0)
+                all_idx = list(range(N))
+                if oracle is not None:
+                    oracle.attach(menv, all_idx)
+                last_obs = menv.encode_indices(all_idx)
+                with amp_ctx(use_amp, DEV):
+                    _, last_vl = net(to_device(last_obs, DEV), policy=False, state_only=True)
+                last_v = torch.sigmoid(last_vl.float()).cpu().numpy()
 
-            adv_np = np.zeros(M, np.float32)
-            for ei in range(N):
-                gidxs = env_gidx[ei]
-                if not gidxs:
-                    continue
-                gae = 0.0
-                nv = float(last_v[ei])
-                rews = env_rew[ei]
-                dones = env_done[ei]
-                vals = env_val[ei]
-                for k in range(len(gidxs) - 1, -1, -1):
-                    nt = 1.0 - dones[k]
-                    delta = rews[k] + a.gamma * nv * nt - vals[k]
-                    gae = delta + a.gamma * a.gae_lam * nt * gae
-                    adv_np[gidxs[k]] = gae
-                    nv = vals[k]
-            ret_np = np.clip(adv_np + val_np_all, 0.0, 1.0).astype(np.float32)
+                adv_np = np.zeros(M, np.float32)
+                for ei in range(N):
+                    gidxs = env_gidx[ei]
+                    if not gidxs:
+                        continue
+                    gae = 0.0
+                    nv = float(last_v[ei])
+                    rews = env_rew[ei]
+                    dones = env_done[ei]
+                    vals = env_val[ei]
+                    for k in range(len(gidxs) - 1, -1, -1):
+                        nt = 1.0 - dones[k]
+                        delta = rews[k] + a.gamma * nv * nt - vals[k]
+                        gae = delta + a.gamma * a.gae_lam * nt * gae
+                        adv_np[gidxs[k]] = gae
+                        nv = vals[k]
+                ret_np = np.clip(adv_np + val_np_all, 0.0, 1.0).astype(np.float32)
 
             adv_t = torch.from_numpy(adv_np).to(DEV)
             ret_f = torch.from_numpy(ret_np).to(DEV)
@@ -438,6 +482,7 @@ def main():
     ap.add_argument("--mix-frac-a2", type=float, default=0.0, help="Fraction of envs running --mix-a2")
     ap.add_argument("--mix-frac-a3", type=float, default=0.0, help="Fraction of envs running --mix-a3")
     ap.add_argument("--prog-mode", choices=["legacy", "scaling"], default="legacy", help="Progress reward shape on losses ('scaling' gives 0 for Act-1/Act-2 survival)")
+    ap.add_argument("--episodic", action="store_true", help="Buffer complete episodes across updates and train on exact MC terminal returns (zero horizon truncation)")
     ap.add_argument("--act", type=int, default=None)
     ap.add_argument("--single-boss", action="store_true")
     ap.add_argument("--out", required=True)
