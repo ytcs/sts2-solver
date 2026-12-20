@@ -15,13 +15,13 @@ Oracle (headless game code; .NET 9, Steam app 2868840): `dotnet build -c Release
 - Gate (~10s): `bash tools/gate.sh` (search + env bit-identity checksums, oracle regression traces, RNG goldens, information contract, sync, look-ahead cache exactness, and Rust `macro_run` fidelity tests).
 
 ## Training & Evaluation
-- **Combat Eval**: `python -m rl.combat.eval --ckpt models/exit_v14.pt --fights target/codex/human_a10_bench.json --mode greedy|search`
+- **Combat Eval**: `python -m rl.combat.eval --ckpt models/exit_v16.pt --fights target/codex/human_a10_bench.json --mode greedy|search`
 - **Combat ExIt**: `python -m rl.combat.train_exit collect|train ...` (`--cover --exact-turn --force-potions`)
 - **Combat PPO / Distill**: `python -m rl.combat.train_ppo ...`, `python -m rl.combat.distill ...`
-- **Macro Oracle**: `python -m rl.macro.oracle --cal-json ... --cal-meta ... --out models/pred_lite.pt`
-- **Macro BC**: `python -m rl.macro.train_bc --data target/codex/human_macro_bc_v7.npz --out models/macro_bc.pt`
-- **Macro Reverse-Act ExIt / PPO**: `python -m rl.macro.train_exit ...`, `python -m rl.macro.train_ppo ...`
-- **Full-Run A10 Eval**: `python -m rl.macro.eval --macro models/macro_v7_bc_clean.pt --combat models/exit_v14.pt --mode afterstate --combat-mode adaptive --use-shadow`
+- **Macro Oracle**: `python -m rl.macro.oracle --collect ...` / `python -m rl.macro.oracle --npz ... --out models/pred_lite_v19.pt`
+- **Macro BC**: `python -m rl.macro.train_bc --data target/codex/human_macro_bc_v7.npz --out models/macro_v8_bc_bal.pt` (1/6 char-balanced + screen-balanced)
+- **Macro Reverse-Act ExIt / PPO**: `python -m rl.macro.train_exit ...`, `python -m rl.macro.train_ppo --episodic --prog-mode scaling ...`
+- **Full-Run A10 Eval**: `python -m rl.macro.eval --macro models/macro_v9_dyna2_s3_last.pt --combat models/exit_v16.pt --oracle models/pred_lite_v19.pt --mode policy|afterstate --combat-mode search --cover --exact-turn --futures 64 --leaf-turns 2 --conf-skip 1.0`
 
 ## Layout
 | path | what |
