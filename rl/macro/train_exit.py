@@ -50,6 +50,7 @@ def _collect_round(
     seed: int,
     snaps: list[dict] | None,
     use_afterstate: bool,
+    afterstate_prior: float,
     collect_temp: float,
     crn: CRNSearch | None,
     crn_frac: float,
@@ -66,10 +67,11 @@ def _collect_round(
     else:
         menv = sts2.BatchMacroEnv(n_runs, seed=seed)
 
-    af = AfterstateScorer(macro_net, oracle=oracle, prior_weight=0.08, dev=dev, amp=amp, runner=runner) if use_afterstate else None
+    af = AfterstateScorer(macro_net, oracle=oracle, prior_weight=afterstate_prior, dev=dev, amp=amp, runner=runner) if use_afterstate else None
     per_env_obs: list[list[dict[str, np.ndarray]]] = [[] for _ in range(n_runs)]
     per_env_act: list[list[int]] = [[] for _ in range(n_runs)]
     per_env_q: list[list[np.ndarray | None]] = [[] for _ in range(n_runs)]
+    per_env_has_pol: list[list[bool]] = [[] for _ in range(n_runs)]
 
     step = 0
     while step < 2500:
@@ -95,7 +97,7 @@ def _collect_round(
             else:
                 with amp_ctx(amp, dev):
                     lg = macro_net(to_device(obs, dev), policy=True)[0].float().cpu().numpy()
-                acts = pick_actions(lg, obs["opt_mask"], obs["opt_kind"], summ["screen"][mac], greedy=False, rng=rng)
+                acts = pick_actions(lg / 0.75, obs["opt_mask"], obs["opt_kind"], summ["screen"][mac], greedy=(collect_temp <= 0.0), rng=rng)
 
             # Record single-row slices for non-trivial (>1 legal option) decisions
             for row_i, ei in enumerate(mac):
@@ -103,21 +105,32 @@ def _collect_round(
                     per_env_obs[ei].append({k: v[row_i:row_i + 1] for k, v in obs.items()})
                     per_env_act[ei].append(int(acts[row_i]))
                     per_env_q[ei].append(None if q_mat is None else q_mat[row_i])
+                    per_env_has_pol[ei].append(True)
             menv.step_indices(mac, acts)
         elif com:
+            # Also record Stage::Combat entry states for V_macro so AfterstateScorer is 100% in-distribution on Elite/Hallway/Boss map nodes!
+            if oracle is not None:
+                oracle.attach(menv, com)
+            obs_c = menv.encode_indices(com)
+            for row_i, ei in enumerate(com):
+                per_env_obs[ei].append({k: v[row_i:row_i + 1] for k, v in obs_c.items()})
+                per_env_act[ei].append(0)
+                per_env_q[ei].append(None)
+                per_env_has_pol[ei].append(False)
             goals = compute_shadow_goals(menv, com, macro_net if use_shadow else None, fast=True, dev=dev, amp=amp)
             backend.resolve(menv, com, goals=goals)
         step += 1
 
     s = menv.summary()
     won = s["won"].astype(bool)
-    obs_list, act_list, y_win_list, q_list, has_q_list = [], [], [], [], []
+    obs_list, act_list, y_win_list, q_list, has_q_list, has_pol_list = [], [], [], [], [], []
     for ei in range(n_runs):
         w = 1.0 if won[ei] else 0.0
-        for o_i, a_i, q_i in zip(per_env_obs[ei], per_env_act[ei], per_env_q[ei]):
+        for o_i, a_i, q_i, hp_i in zip(per_env_obs[ei], per_env_act[ei], per_env_q[ei], per_env_has_pol[ei]):
             obs_list.append(o_i)
             act_list.append(a_i)
             y_win_list.append(w)
+            has_pol_list.append(hp_i)
             if q_i is not None and np.isfinite(q_i).sum() >= 2:
                 q_list.append(q_i)
                 has_q_list.append(True)
@@ -131,6 +144,7 @@ def _collect_round(
         y_win=np.array(y_win_list, np.float32),
         q_mat=np.stack(q_list, axis=0) if q_list else np.zeros((0, MAX_OPTIONS), np.float32),
         has_q=np.array(has_q_list, bool),
+        has_pol=np.array(has_pol_list, bool),
         win_rate=float(won.mean()),
         mean_floor=float(s["floor"].mean()),
     )
@@ -167,20 +181,30 @@ def train(a) -> None:
     if a.combat_mode == "oracle":
         assert oracle is not None, "--oracle required for oracle mode"
         backend = OracleCombatBackend(oracle, seed=a.seed)
+        eval_backend = backend
     else:
         cnet = load_combat(a.combat, DEV)
         rnet = load_combat(a.roll_ckpt, DEV) if a.roll_ckpt else None
         backend = RealCombatBackend(
             cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
-            cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, sh=a.sh,
-            force_potions=True, dev=DEV,
+            cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, conf_skip=a.conf_skip, sh=a.sh,
+            boss_leaf_turns=a.boss_leaf_turns, boss_futures=a.boss_futures,
+            boss_exact_turn=a.boss_exact_turn, boss_conf_skip=a.boss_conf_skip,
+            boss_use_roll_net=a.boss_use_roll_net, force_potions=True, dev=DEV,
         )
+        eval_backend = RealCombatBackend(
+            cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
+            cover=True, futures=max(a.futures, 32), exact_turn=True, conf_skip=1.0, sh=False,
+            boss_leaf_turns=2, boss_futures=max(a.boss_futures, 64),
+            boss_exact_turn=True, boss_conf_skip=1.0, boss_use_roll_net=False, force_potions=True, dev=DEV,
+        ) if a.strong_eval else backend
     crn = CRNSearch(net, backend=backend, oracle=oracle, M=a.crn_m, K=a.crn_k, horizon=a.crn_horizon, dev=DEV, amp=use_amp) if a.crn_frac > 0 else None
 
     all_snaps = json.load(open(a.backplay)) if a.backplay else []
     val_all_snaps = json.load(open(a.val_backplay)) if a.val_backplay else all_snaps
     act_sched = [int(x) for x in a.acts.split(",")]
     best_win = -1.0
+    no_imp = 0
     prev_act: int | None = None
     replay: list[dict] = []
 
@@ -189,6 +213,7 @@ def train(a) -> None:
         stage_act = act_sched[min(len(act_sched) - 1, (rnd - 1) * len(act_sched) // max(1, a.rounds))]
         if prev_act is not None and stage_act != prev_act:
             best_win = -1.0
+            no_imp = 0
             replay.clear()
         prev_act = stage_act
         snaps = [s for s in all_snaps if int(s.get("act", -1)) == stage_act] if (stage_act > 0 and all_snaps) else None
@@ -199,7 +224,8 @@ def train(a) -> None:
         ev_runner = CompiledMacroRunner(ev_net, dev=DEV, amp=use_amp, enable_compile=False)
         data = _collect_round(
             ev_net, backend, oracle, n_runs=a.runs_per_round, seed=a.seed + rnd * 1009,
-            snaps=snaps, use_afterstate=(a.afterstate and (rnd > 1 or a.afterstate_rnd1)), collect_temp=a.collect_temp,
+            snaps=snaps, use_afterstate=(a.afterstate and (rnd > 1 or a.afterstate_rnd1)),
+            afterstate_prior=a.afterstate_prior, collect_temp=a.collect_temp,
             crn=crn, crn_frac=a.crn_frac, use_shadow=(a.use_shadow and rnd > 1), dev=DEV, amp=use_amp, runner=ev_runner,
         )
         if len(data["act"]) == 0:
@@ -213,6 +239,7 @@ def train(a) -> None:
             y_win=np.concatenate([r["y_win"] for r in replay], axis=0),
             q_mat=np.concatenate([r["q_mat"] for r in replay], axis=0),
             has_q=np.concatenate([r["has_q"] for r in replay], axis=0),
+            has_pol=np.concatenate([r["has_pol"] for r in replay], axis=0),
         )
         n_rows = len(buf["act"])
 
@@ -232,30 +259,35 @@ def train(a) -> None:
                 at = torch.from_numpy(buf["act"][ib]).to(DEV, non_blocking=True)
                 yt = torch.from_numpy(buf["y_win"][ib]).to(DEV, non_blocking=True)
                 hq = torch.from_numpy(buf["has_q"][ib]).to(DEV, non_blocking=True)
+                hp = torch.from_numpy(buf["has_pol"][ib]).to(DEV, non_blocking=True)
                 qm = torch.from_numpy(buf["q_mat"][ib]).to(DEV, non_blocking=True)
 
                 with amp_ctx(use_amp, DEV):
                     lg, vl_opt, vl_st = tr_runner.train_both(bt, mb=a.mb)
-                v_loss = 0.5 * (F.binary_cross_entropy_with_logits(vl_st, yt) + F.binary_cross_entropy_with_logits(vl_opt, yt))
+                # Train state_only V_macro on ALL states (Decision + Combat entry); train vl_opt on Decision states
+                v_loss_st = F.binary_cross_entropy_with_logits(vl_st, yt)
+                v_loss_opt = F.binary_cross_entropy_with_logits(vl_opt[hp], yt[hp]) if hp.any() else v_loss_st
+                v_loss = 0.5 * (v_loss_st + v_loss_opt)
                 lp = masked_logp(lg, bt["opt_mask"])
 
-                # Policy loss: winning trajectory BC + CRN Q-anchored distribution where available
+                # Policy loss: winning trajectory BC + CRN Q-anchored distribution (Decision rows only!)
                 p_loss = torch.zeros((), device=DEV)
-                win_m = yt > 0.5
+                win_m = (yt > 0.5) & hp
                 if win_m.any():
                     p_loss = p_loss + (-lp[win_m].gather(1, at[win_m].unsqueeze(1)).squeeze(1)).mean()
-                if hq.any():
-                    q_sub = qm[hq]
+                if (hq & hp).any():
+                    hm = hq & hp
+                    q_sub = qm[hm]
                     ok = torch.isfinite(q_sub)
                     q_f = torch.where(ok, q_sub, torch.full_like(q_sub, -1e9))
                     t_p = torch.softmax(q_f / a.q_temp, dim=1)
-                    p_loss = p_loss + (-(t_p * lp[hq].clamp(min=-30.0)).sum(1)).mean()
+                    p_loss = p_loss + (-(t_p * lp[hm].clamp(min=-30.0)).sum(1)).mean()
 
-                loss = v_loss + a.pol_coef * p_loss + 1e-3 * z_loss(lg, bt["opt_mask"])
-                if ref is not None:
+                loss = v_loss + a.pol_coef * p_loss + (1e-3 * z_loss(lg[hp], bt["opt_mask"][hp]) if hp.any() else 0.0)
+                if ref is not None and hp.any():
                     with torch.no_grad(), amp_ctx(use_amp, DEV):
                         ref_lg = ref(bt, policy=True)[0]
-                    loss = loss + a.kl_coef * kl_anchor_loss(lp, masked_logp(ref_lg, bt["opt_mask"]), bt["opt_mask"], mode="forward")
+                    loss = loss + a.kl_coef * kl_anchor_loss(lp, masked_logp(ref_lg, bt["opt_mask"]), bt["opt_mask"], mode="forward", weight=hp)
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -266,7 +298,7 @@ def train(a) -> None:
                 with torch.no_grad():
                     vp = torch.sigmoid(vl_st.float())
                     brier_acc += float(((vp - yt) ** 2).mean().item())
-                    vstd_acc += float(vp.std().item())
+                    vstd_acc += float(vp.std(unbiased=False).item())
                 vl_acc += float(v_loss.item())
                 pl_acc += float(p_loss.item())
                 nb += 1
@@ -281,16 +313,30 @@ def train(a) -> None:
             ev_net = ema.module if ema is not None else net
             ev_runner = CompiledMacroRunner(ev_net, dev=DEV, amp=use_amp, enable_compile=False)
             ev = eval_macro(
-                ev_net, backend, oracle=oracle, n_runs=a.eval_runs, seed=a.seed + 77777,
+                ev_net, eval_backend, oracle=oracle, n_runs=a.eval_runs, seed=a.seed + 77777,
                 backplay_snaps=val_snaps, decision_mode=("afterstate" if a.afterstate else "policy"),
+                afterstate_prior=a.afterstate_prior,
                 use_shadow=a.use_shadow, dev=DEV, amp=use_amp, runner=ev_runner,
             )
-            print("  EVAL " + format_macro_report(ev), flush=True)
-            if ev["win"] >= best_win:
+            print("  EVAL_AS  " + format_macro_report(ev), flush=True)
+            if a.eval_policy_too and a.afterstate:
+                ev_p = eval_macro(
+                    ev_net, eval_backend, oracle=oracle, n_runs=a.eval_runs, seed=a.seed + 77777,
+                    backplay_snaps=val_snaps, decision_mode="policy",
+                    use_shadow=a.use_shadow, dev=DEV, amp=use_amp, runner=ev_runner,
+                )
+                print("  EVAL_POL " + format_macro_report(ev_p), flush=True)
+            if ev["win"] > best_win:
                 best_win = ev["win"]
+                no_imp = 0
                 save_ckpt(a.out, ev_net, args=m_args, extra={"round": rnd, "act": stage_act, "eval": ev})
                 if len(set(act_sched)) > 1:
                     save_ckpt(a.out.replace(".pt", f"_act{stage_act + 1}.pt"), ev_net, args=m_args, extra={"round": rnd, "act": stage_act, "eval": ev})
+            else:
+                no_imp += 1
+            if a.patience > 0 and no_imp >= a.patience:
+                print(f"EARLY STOP at round {rnd}: no eval improvement for {no_imp} evals (best_win={best_win * 100:.1f}%)", flush=True)
+                break
 
 
 def main():
@@ -328,6 +374,16 @@ def main():
     ap.add_argument("--roots", type=int, default=256)
     ap.add_argument("--cover", action="store_true")
     ap.add_argument("--futures", type=int, default=32)
+    ap.add_argument("--conf-skip", type=float, default=1.0)
+    ap.add_argument("--boss-futures", type=int, default=0)
+    ap.add_argument("--boss-leaf-turns", type=int, default=2)
+    ap.add_argument("--boss-exact-turn", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--boss-conf-skip", type=float, default=1.0)
+    ap.add_argument("--boss-use-roll-net", action="store_true")
+    ap.add_argument("--strong-eval", action="store_true")
+    ap.add_argument("--eval-policy-too", action="store_true")
+    ap.add_argument("--afterstate-prior", type=float, default=0.08)
+    ap.add_argument("--patience", type=int, default=0)
     ap.add_argument("--exact-turn", action="store_true")
     ap.add_argument("--sh", action="store_true")
     ap.add_argument("--use-shadow", action="store_true")
