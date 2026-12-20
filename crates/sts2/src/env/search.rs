@@ -467,6 +467,7 @@ struct Inputs<'a> {
 
 struct Shared<'a> {
     cfg: SearchCfg,
+    exact_budget: usize,
     scen: &'a [(Scenario, ScenarioExtras)],
     worth: &'a [Worth],
     starts: &'a [Option<Combat>],
@@ -2111,8 +2112,8 @@ impl Exact {
             let (node, world, i) = (f.node, f.world, f.next);
             f.next += 1;
             let a = f.acts[if chance { 0 } else { i }];
-            let mut c = Self::copy_of(&mut self.pool, &f.cx);
             if chance {
+                let mut c = Self::copy_of(&mut self.pool, &f.cx);
                 det_world(&self.ks, &mut c, cfg, i);
                 if c.step(a) {
                     let kid = self.add(c, i as u32, cfg, w, out, st)?;
@@ -2126,17 +2127,18 @@ impl Exact {
                 let leaf = self.leaf(0.0, if world == NONE { dets as u32 } else { 1 });
                 if world == NONE {
                     for d in 0..dets {
-                        let mut e = Self::copy_of(&mut self.pool, &c);
+                        let mut e = Self::copy_of(&mut self.pool, &self.stack.last().expect("the expanding frame").cx);
                         det_world(&self.ks, &mut e, cfg, d);
                         self.end_turn(leaf, e, cfg, w, out, st);
                     }
-                    self.pool.push(c);
                 } else {
+                    let c = Self::copy_of(&mut self.pool, &self.stack.last().expect("the expanding frame").cx);
                     self.end_turn(leaf, c, cfg, w, out, st);
                 }
                 leaf
             } else {
-                let sig = hidden_sig(&c);
+                let mut c = Self::copy_of(&mut self.pool, &f.cx);
+                let sig = if world == NONE { hidden_sig(&c) } else { ([0; 9], 0) };
                 if !c.step(a) {
                     self.pool.push(c);
                     continue;
@@ -2253,7 +2255,7 @@ impl Block {
         let cfg = &sh.cfg;
         let mut ex = self.ex.take().expect("exact search state");
         let w = &sh.worth[self.scen as usize];
-        let mut r = ex.run(cfg, w, out, &mut self.stats, slots(cfg));
+        let mut r = ex.run(cfg, w, out, &mut self.stats, sh.exact_budget);
         if ex.redo && r == Some(true) {
             ex.rolled();
             if ex.ks.len() > 4 {
@@ -2261,7 +2263,7 @@ impl Block {
             }
             let root = Exact::copy_of(&mut ex.pool, &self.main);
             r = match ex.add(root, NONE, cfg, w, out, &mut self.stats) {
-                Some(0) => ex.run(cfg, w, out, &mut self.stats, slots(cfg)),
+                Some(0) => ex.run(cfg, w, out, &mut self.stats, sh.exact_budget),
                 _ => None,
             };
         }
@@ -2457,7 +2459,8 @@ impl SearchEngine {
     }
 
     pub fn shared_rows(&self) -> usize {
-        self.blocks.len() * (slots(&self.cfg) + 1)
+        let raw = self.blocks.len() * (slots(&self.cfg) + 1);
+        if self.cfg.exact.on { raw.max(512) } else { raw }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2523,20 +2526,38 @@ impl SearchEngine {
             return Err(EnvError::Buffer("answers missing"));
         }
         self.started = true;
-        let sh = Shared { cfg: self.cfg, scen: &self.scen, worth: &self.worth, starts: &self.starts, jobs: &self.jobs, next_job: AtomicUsize::new(self.next_job), results: SendPtr(self.results.as_mut_ptr()), logs: SendPtr(self.logs.as_mut_ptr()), record: self.record };
+        let remaining_jobs = self.jobs.len().saturating_sub(self.next_job);
+        let n_busy = self.blocks.iter().filter(|b| b.st != RootSt::Idle).count();
+        let n_idle = self.blocks.len() - n_busy;
+        let max_active = n_busy + n_idle.min(remaining_jobs);
+        let exact_budget = if max_active == 0 {
+            slots(&self.cfg)
+        } else {
+            (cap / max_active).saturating_sub(1).max(slots(&self.cfg)).min(1024)
+        };
+        let sh = Shared { cfg: self.cfg, exact_budget, scen: &self.scen, worth: &self.worth, starts: &self.starts, jobs: &self.jobs, next_job: AtomicUsize::new(self.next_job), results: SendPtr(self.results.as_mut_ptr()), logs: SendPtr(self.logs.as_mut_ptr()), record: self.record };
         let inp = if first { None } else { Some(Inputs { pol: pol.unwrap(), val: val.unwrap() }) };
         let blocks = &mut self.blocks;
-        self.pool.install(|| {
-            blocks.par_iter_mut().for_each(|b| {
-                let mut look = b.look.take().expect("the root's look-ahead cache");
-                with_look_cache(&mut look, || {
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.advance(inp.as_ref(), &sh, &out))).is_err() {
-                        b.recover(&sh, &out);
-                    }
-                });
-                b.look = Some(look);
+        let step_block = |b: &mut Block| {
+            let mut look = b.look.take().expect("the root's look-ahead cache");
+            with_look_cache(&mut look, || {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.advance(inp.as_ref(), &sh, &out))).is_err() {
+                    b.recover(&sh, &out);
+                }
             });
-        });
+            b.look = Some(look);
+        };
+        if max_active <= 1 {
+            for b in blocks.iter_mut() {
+                if b.st != RootSt::Idle || remaining_jobs > 0 {
+                    step_block(b);
+                }
+            }
+        } else {
+            self.pool.install(|| {
+                blocks.par_iter_mut().for_each(step_block);
+            });
+        }
         self.next_job = sh.next_job.load(Ordering::Relaxed).min(self.jobs.len());
         Ok((out.n_pol.load(Ordering::Relaxed), out.n_val.load(Ordering::Relaxed)))
     }

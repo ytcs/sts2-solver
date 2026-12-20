@@ -45,6 +45,7 @@ class RealCombatBackend:
         conf_skip: float = 1.0,
         sh: bool = False,
         force_potions: bool = True,
+        leaf_turns: int | None = None,
         boss_leaf_turns: int = 2,
         boss_futures: int = 128,
         boss_exact_turn: bool = True,
@@ -71,12 +72,22 @@ class RealCombatBackend:
             FastSearch(
                 self.net, roll_net=roll_net, M=M, K=K, max_steps=max_steps, roots=roots,
                 amp=self.amp, cover=cover, futures=futures, exact_turn=exact_turn,
-                conf_skip=conf_skip, sh=sh, force_potions=force_potions, compile_net=compile_net,
+                conf_skip=conf_skip, sh=sh, force_potions=force_potions,
+                leaf_turns=leaf_turns, compile_net=compile_net,
             )
             if mode in ("adaptive", "search")
             else None
         )
-        # Dedicated boss/Act3-elite search (configurable exact_turn/conf_skip/leaf_turns for fast train vs full eval)
+        # Share CUDA graphs/pool with self.fs and unify into a single call when configs match (zero o_pos/b_pos split!)
+        same_as_fs = (
+            self.fs is not None
+            and self.fs.cover
+            and (self.fs.exact is not None) == bool(boss_exact_turn)
+            and self.fs.futures >= boss_futures
+            and self.fs.leaf_turns >= boss_leaf_turns
+            and self.fs.conf_skip >= boss_conf_skip
+            and (self.fs.roll_net is (roll_net if boss_use_roll_net and roll_net is not None else self.net))
+        )
         self.boss_fs = (
             FastSearch(
                 self.net, roll_net=(roll_net if boss_use_roll_net else None), M=M, K=max(K, 8),
@@ -85,9 +96,12 @@ class RealCombatBackend:
                 conf_skip=boss_conf_skip, sh=False, force_potions=force_potions,
                 leaf_turns=boss_leaf_turns, compile_net=compile_net,
             )
-            if mode in ("adaptive", "search") and boss_futures > 0
+            if mode in ("adaptive", "search") and boss_futures > 0 and not same_as_fs
             else None
         )
+        if self.fs is not None and self.boss_fs is not None:
+            self.boss_fs._graphs = self.fs._graphs
+            self.boss_fs._pool = self.fs._pool
         self.n_greedy = 0
         self.n_search = 0
 
@@ -185,8 +199,11 @@ class RealCombatBackend:
             return
         meta = {ei: (k, act, bp) for ei, k, act, bp in menv.pending_combat_meta(combat_idxs)}
         if self.mode == "search":
-            # Route Bosses (k==2) AND Act 3 Elites (k==1, act>=2) through leaf_turns=2 boss_fs (+26.7% Act 3 Elite survival!)
-            b_pos = [p for p, ei in enumerate(combat_idxs) if meta.get(ei, (0, 0, 0))[0] == 2 or (meta.get(ei, (0, 0, 0))[0] == 1 and meta.get(ei, (0, 0, 0))[1] >= 2)] if self.boss_fs is not None else []
+            if self.boss_fs is None:
+                self._resolve_search(menv, combat_idxs, goals, use_boss_fs=False)
+                return
+            # Route ALL Elites (k==1) and Bosses (k==2) through leaf_turns=2 boss_fs
+            b_pos = [p for p, ei in enumerate(combat_idxs) if meta.get(ei, (0, 0, 0))[0] in (1, 2)]
             o_pos = [p for p in range(len(combat_idxs)) if p not in set(b_pos)]
             if o_pos:
                 self._resolve_search(menv, [combat_idxs[p] for p in o_pos], {k: v[o_pos] for k, v in goals.items()} if goals is not None else None, use_boss_fs=False)

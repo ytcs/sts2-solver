@@ -22,7 +22,7 @@ OBS, ACT = sts2.OBS_SIZE, sts2.ACTIONS
 NC = sts2.names()["head_nc"]
 assert NC == H.NC and sts2.names()["head_bin"] == H.BIN, "rl.combat.heads disagrees with Rust search"
 
-BUCKETS = (32, 64, 128, 256, 512, 1024, 2048)
+BUCKETS = (32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048)
 GRAPH_E = 8
 DEC = SEC["decision"][0]
 LEAF_TURNS = 2
@@ -135,12 +135,8 @@ class _SearchGraphFn:
                 n -= bs[-1]
                 continue
             b = next(x for x in bs if x >= n)
-            if b == bs[0] or b - n <= bs[0]:
-                out.append((n, b))
-                break
-            lo = max(x for x in bs if x <= n)
-            out.append((lo, lo))
-            n -= lo
+            out.append((n, b))
+            break
         return out
 
     def rows_plan(self, dec: np.ndarray) -> list:
@@ -159,6 +155,37 @@ class _SearchGraphFn:
             out.append(r)
             a += m
         return out
+
+    @torch.no_grad()
+    def call_host_direct(self, host_obs, host_mask, host_u, host_out, g_in=None, rk=None, flip_out: bool = False) -> bool:
+        """Zero-copy single-bucket H2D -> graph sobs -> replay -> D2H (no intermediate GPU obs alloc or D2D copy)."""
+        n = len(host_obs)
+        if n == 0 or n > self.buckets[-1]:
+            return False
+        target = self
+        if self.zero_dec is not None and isinstance(rk, str) and rk == "zero":
+            target = self.zero_dec
+        elif self.full is not None and rk is None:
+            target = self.full
+        elif rk is not None and not isinstance(rk, str):
+            return False  # sparse-dec rows path uses standard __call__
+        B = next(x for x in target.buckets if x >= n)
+        if B not in target.graphs:
+            target._capture(B)
+        g, sobs, smask, su, sg, srows, out = target.graphs[B]
+        if srows is not None:
+            return False
+        sobs[:n].copy_(host_obs, non_blocking=True)
+        if smask is not None and host_mask is not None:
+            smask[:n].copy_(host_mask, non_blocking=True)
+        if su is not None and host_u is not None:
+            su[:n].copy_(host_u, non_blocking=True)
+        if sg is not None and g_in is not None:
+            sg[:n].copy_(g_in)
+        g.replay()
+        res = out[:n].flip(0) if flip_out else out[:n]
+        host_out[:n].copy_(res, non_blocking=True)
+        return True
 
     @torch.no_grad()
     def __call__(self, obs, mask, idx=None, u=None, rows=None, g_in=None):
@@ -219,6 +246,8 @@ class _HostBuffers:
         self._reg: list[tuple[str, int]] = []
 
     def ensure(self, rows: int, pol_w: int, val_w: int) -> None:
+        if self.pin:
+            rows = max(rows, 2048)
         want = {
             "obs": (rows, OBS), "pol_mask": (rows, ACT), "pol_kind": (rows,), "pol_u": (rows,),
             "val_kind": (rows,), "pol_scen": (rows,), "val_scen": (rows,),
@@ -359,7 +388,7 @@ class FastSearch:
                     tp, ti = pr.topk(M, 1)
                     return torch.cat([ti.float(), tp, act.float().unsqueeze(1)], 1)
 
-                c_min = 1024 if self.compile_net else 0
+                c_min = 64 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, True, self._pool, with_u=True, g_dim=g_dim,
                     full=_SearchGraphFn(fn_dec, True, self._pool, with_u=True, g_dim=g_dim),
@@ -383,7 +412,7 @@ class FastSearch:
                     tp, ti = pr.topk(M, 1)
                     return torch.cat([ti.float(), tp, act.float().unsqueeze(1)], 1)
 
-                c_min = 1024 if self.compile_net else 0
+                c_min = 64 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, True, self._pool, with_u=True,
                     full=_SearchGraphFn(fn_dec, True, self._pool, with_u=True),
@@ -422,7 +451,7 @@ class FastSearch:
                             v = net(o, None, policy=False, goals=gs, E=E_cap, L=L_cap, has_dec=False)[1].float()
                     return v.float() if (self.dist or le) else v.unsqueeze(1)
 
-                c_min = 1024 if self.compile_net else 0
+                c_min = 64 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, False, self._pool, g_dim=g_dim,
                     full=_SearchGraphFn(fn_dec, False, self._pool, g_dim=g_dim),
@@ -440,7 +469,7 @@ class FastSearch:
                         v = torch.softmax(net.heads_out(o, E=E_cap, L=L_cap, has_dec=False), 1) if self.dist else net(o, None, policy=False, E=E_cap, L=L_cap, has_dec=False)[1].float()
                     return v.float() if self.dist else v.unsqueeze(1)
 
-                c_min = 1024 if self.compile_net else 0
+                c_min = 64 if self.compile_net else 0
                 self._graphs[key] = _SearchGraphFn(
                     fn_dec, False, self._pool,
                     full=_SearchGraphFn(fn_dec, False, self._pool),
@@ -519,6 +548,32 @@ class FastSearch:
                 Ev, Lv = (GRAPH_E, 64) if ((vk_arr & 4) != 0).any() else (4, 32)
                 vfn = self._val_graph(g_dim=g_dim, leaf_extra=leaf_extra, E_cap=Ev, L_cap=Lv)
                 vplan = vfn.rows_plan((vk_arr[::-1] & 2) != 0)
+            # Zero-copy fast path when single-bucket & non-split (skips 29 MB GPU obs alloc + D2D copy!)
+            pol_fast = (
+                n_pol > 0 and len(calls) == 1 and calls[0][1].all()
+                and len(calls[0][2]) == 1 and calls[0][0].g_dim == 0
+                and (calls[0][2][0] == "zero" or calls[0][2][0] is None)
+            )
+            val_fast = (
+                n_val > 0 and len(vplan) == 1 and vfn.g_dim == 0
+                and (vplan[0] == "zero" or vplan[0] is None)
+            )
+            if (n_pol == 0 or pol_fast) and (n_val == 0 or val_fast):
+                ok = True
+                if n_pol:
+                    ok = calls[0][0].call_host_direct(
+                        G["obs_t"][:n_pol], G["pol_mask_t"][:n_pol], G["pol_u_t"][:n_pol],
+                        G["pol_out_t"], rk=calls[0][2][0],
+                    )
+                if ok and n_val:
+                    s = G["shared"]
+                    ok = vfn.call_host_direct(
+                        G["obs_t"][s - n_val:s], None, None,
+                        G["val_out_t"], rk=vplan[0], flip_out=True,
+                    )
+                if ok:
+                    G["event"].record()
+                    return
             (obs, mask, u, vrows), rows, ix_used, p_sc, v_sc = self._upload(G, n_pol, n_val, [c[2] for c in calls] + ([vplan] if n_val else []), track_scen=(g_flat_t is not None))
             pg_flat = g_flat_t[p_sc] if (p_sc is not None and g_flat_t is not None) else None
             vg_flat = g_flat_t[v_sc.flip(0)] if (v_sc is not None and g_flat_t is not None) else None
@@ -690,15 +745,16 @@ class FastSearch:
             order = np.arange(nj)
 
         kw = self._engine_kwargs(run_val_w, wt)
+        n_grp = self.groups if nj >= 32 else 1
         groups = []
-        for gi in range(self.groups):
-            idx = order[gi::self.groups]
+        for gi in range(n_grp):
+            idx = order[gi::n_grp]
             if len(idx) == 0:
                 continue
-            n_roots = max(1, self.roots // self.groups)
+            n_roots = max(1, self.roots // n_grp)
             eng = sts2._SearchEngine(
                 sj, job_scen[idx], job_seed[idx], n_roots=n_roots,
-                threads=min(self.threads, min(n_roots, len(idx))),
+                threads=self.threads,
                 starts=starts, clairvoyant=self.clairvoyant, **kw,
             )
             groups.append(self._wrap_group(gi, eng, idx, run_val_w))
@@ -714,17 +770,22 @@ class FastSearch:
         max_hps = np.asarray(macro_env.summary()["max_hp"], np.float32)[idxs_l]
         wt, goals_t, g_flat_t, leaf_extra, run_val_w = self._prep_worth_goals(nj, worth, goals, max_hps=max_hps)
         kw = self._engine_kwargs(run_val_w, wt)
-        n_grp = min(self.groups, nj)
+        if nj > self.roots:
+            meta = {ei: (k, act) for ei, k, act, _ in macro_env.pending_combat_meta(idxs_l)}
+            order = np.argsort([-(meta.get(ei, (0, 0))[0] * 10 + meta.get(ei, (0, 0))[1]) for ei in idxs_l], kind="stable")
+        else:
+            order = np.arange(nj, dtype=np.int64)
+        n_grp = self.groups if nj >= 32 else 1
         groups = []
         for gi in range(n_grp):
-            local_idx = np.arange(gi, nj, n_grp, dtype=np.int64)
+            local_idx = order[gi::n_grp]
             sub_idxs = [idxs_l[int(i)] for i in local_idx]
             sub_wt = wt[local_idx] if wt is not None else None
             kw_g = {**kw, "worth": sub_wt}
             n_roots = max(1, self.roots // n_grp)
             eng = sts2._SearchEngine.from_macro(
                 macro_env, sub_idxs, n_roots=n_roots,
-                threads=min(self.threads, min(n_roots, len(sub_idxs))),
+                threads=self.threads,
                 **kw_g,
             )
             G = self._wrap_group(gi, eng, local_idx, run_val_w)
