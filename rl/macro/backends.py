@@ -47,6 +47,9 @@ class RealCombatBackend:
         force_potions: bool = True,
         boss_leaf_turns: int = 2,
         boss_futures: int = 128,
+        boss_exact_turn: bool = True,
+        boss_conf_skip: float = 1.0,
+        boss_use_roll_net: bool = False,
         compile_net: bool = False,
         amp: bool = True,
         dev: torch.device = DEV,
@@ -73,13 +76,14 @@ class RealCombatBackend:
             if mode in ("adaptive", "search")
             else None
         )
-        # Dedicated full-cover boss search (leaf_turns=2, futures=128, exact_turn=True, conf_skip=1.0, NO roll_net)
+        # Dedicated boss/Act3-elite search (configurable exact_turn/conf_skip/leaf_turns for fast train vs full eval)
         self.boss_fs = (
             FastSearch(
-                self.net, roll_net=None, M=M, K=max(K, 8), max_steps=max_steps, roots=min(roots, 128),
-                amp=self.amp, cover=True, futures=max(futures, boss_futures), exact_turn=True,
-                conf_skip=1.0, sh=False, force_potions=force_potions, leaf_turns=boss_leaf_turns,
-                compile_net=compile_net,
+                self.net, roll_net=(roll_net if boss_use_roll_net else None), M=M, K=max(K, 8),
+                max_steps=max_steps, roots=min(roots, 128), amp=self.amp, cover=True,
+                futures=max(futures, boss_futures), exact_turn=boss_exact_turn,
+                conf_skip=boss_conf_skip, sh=False, force_potions=force_potions,
+                leaf_turns=boss_leaf_turns, compile_net=compile_net,
             )
             if mode in ("adaptive", "search") and boss_futures > 0
             else None

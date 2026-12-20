@@ -37,7 +37,15 @@ def train(a) -> None:
     use_amp = bool(a.amp and DEV.type == "cuda")
 
     net = load_macro(a.init, DEV).train()
+    if a.init_logit_scale != 1.0:
+        with torch.no_grad():
+            net.opt_head[-1].weight.mul_(a.init_logit_scale)
+            net.opt_head[-1].bias.mul_(a.init_logit_scale)
     ref = load_macro(a.init, DEV).eval() if a.kl_coef > 0 else None
+    if ref is not None and a.init_logit_scale != 1.0:
+        with torch.no_grad():
+            ref.opt_head[-1].weight.mul_(a.init_logit_scale)
+            ref.opt_head[-1].bias.mul_(a.init_logit_scale)
     m_args = dict(
         d=net.d, e=net.e, layers=net.layers, nhead=net.nhead, ffn_mult=net.ffn_mult,
         static_feats=net.static_feats, map_ctx=net.map_ctx, glob_dim=net.glob_dim,
@@ -62,14 +70,23 @@ def train(a) -> None:
     if a.combat_mode == "oracle":
         assert oracle is not None, "--oracle required for oracle combat mode"
         backend = OracleCombatBackend(oracle, seed=a.seed)
+        eval_backend = backend
     else:
         cnet = load_combat(a.combat, DEV)
         rnet = load_combat(a.roll_ckpt, DEV) if a.roll_ckpt else None
         backend = RealCombatBackend(
             cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
-            cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, sh=a.sh,
-            boss_leaf_turns=a.boss_leaf_turns, boss_futures=a.boss_futures, force_potions=True, dev=DEV,
+            cover=a.cover, futures=a.futures, exact_turn=a.exact_turn, conf_skip=a.conf_skip, sh=a.sh,
+            boss_leaf_turns=a.boss_leaf_turns, boss_futures=a.boss_futures,
+            boss_exact_turn=a.boss_exact_turn, boss_conf_skip=a.boss_conf_skip,
+            boss_use_roll_net=a.boss_use_roll_net, force_potions=True, dev=DEV,
         )
+        eval_backend = RealCombatBackend(
+            cnet, mode=a.combat_mode, roll_net=rnet, M=a.M, K=a.K, roots=a.roots,
+            cover=True, futures=max(a.futures, 32), exact_turn=True, conf_skip=1.0, sh=False,
+            boss_leaf_turns=2, boss_futures=max(a.boss_futures, 64),
+            boss_exact_turn=True, boss_conf_skip=1.0, boss_use_roll_net=False, force_potions=True, dev=DEV,
+        ) if a.strong_eval else backend
 
     snaps = json.load(open(a.backplay)) if a.backplay else None
     if snaps is not None and a.act is not None:
@@ -283,11 +300,18 @@ def train(a) -> None:
         if upd % a.eval_every == 0 or upd == a.updates:
             ev_net = ema.module if ema is not None else net
             ev = eval_macro(
-                ev_net, backend, oracle=oracle, n_runs=a.eval_runs, seed=a.seed + 55555,
+                ev_net, eval_backend, oracle=oracle, n_runs=a.eval_runs, seed=a.seed + 55555,
                 backplay_snaps=val_snaps, decision_mode=("afterstate" if a.eval_afterstate else "policy"),
                 use_shadow=a.use_shadow, dev=DEV, amp=use_amp,
             )
             print("  EVAL " + format_macro_report(ev), flush=True)
+            if a.eval_afterstate_too and (vstd_acc / max(1, nb)) >= 0.10:
+                ev_as = eval_macro(
+                    ev_net, eval_backend, oracle=oracle, n_runs=a.eval_runs, seed=a.seed + 55555,
+                    backplay_snaps=val_snaps, decision_mode="afterstate",
+                    use_shadow=a.use_shadow, dev=DEV, amp=use_amp,
+                )
+                print("  AS   " + format_macro_report(ev_as), flush=True)
             score = ev["win"] + 0.05 * ev["reach_a3b2"] + 0.01 * ev["reach_a3"]
             if ev["win"] > best_win or (ev["win"] == best_win and score > best_score):
                 best_win = ev["win"]
@@ -336,6 +360,13 @@ def main():
     ap.add_argument("--futures", type=int, default=32)
     ap.add_argument("--boss-futures", type=int, default=0, help="Dedicated deep boss_fs futures during PPO (0=use fast search engine)")
     ap.add_argument("--boss-leaf-turns", type=int, default=2, help="leaf_turns for boss_fs (Bosses + Act 3 Elites)")
+    ap.add_argument("--boss-exact-turn", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--boss-conf-skip", type=float, default=1.0)
+    ap.add_argument("--boss-use-roll-net", action="store_true")
+    ap.add_argument("--conf-skip", type=float, default=1.0)
+    ap.add_argument("--init-logit-scale", type=float, default=1.0, help="Sharpen label-smoothed BC logits on init (>1.0 cuts rollout blunders)")
+    ap.add_argument("--strong-eval", action="store_true", help="Evaluate with full exact_turn leaf_turns=2 boss_fs even when train uses fast search")
+    ap.add_argument("--eval-afterstate-too", action="store_true", help="Also report Afterstate eval once V_macro vstd >= 0.10")
     ap.add_argument("--patience", type=int, default=0, help="Early stop after N consecutive non-improving evals (0=off)")
     ap.add_argument("--prog-rew", type=float, default=0.0, help="Dense real-combat progress reward ceiling in [0, 0.5] on losses (0=pure binary win)")
     ap.add_argument("--exact-turn", action="store_true")
